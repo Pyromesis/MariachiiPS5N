@@ -3341,7 +3341,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                 const SurfaceViewVariant svar =
                                     (sr.is_srgb && !srgb && sr.view_unorm != VK_NULL_HANDLE)
                                         ? SurfaceViewVariant::Unorm
-                                        : SurfaceViewVariant::Default;
+                                        : (!sr.is_srgb && srgb && sr.view_srgb != VK_NULL_HANDLE
+                                               ? SurfaceViewVariant::Srgb
+                                               : SurfaceViewVariant::Default);
                                 const CachedTexture* stex = GetRtSwizzledView(
                                     sr, svar, swiz_r, tic_fmt, /*allow_create=*/false, tex_gva, b.tex_type == 3u);
                                 if (stex != nullptr) {

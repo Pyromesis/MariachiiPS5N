@@ -1043,6 +1043,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
                         rt_pool_[s].tex.gpu_va = rva;
                         rt_pool_[s].tex_unorm.gpu_va = rva;
+                        rt_pool_[s].tex_srgb.gpu_va = rva;
                         rt_pool_[s].tex_e5b9g9r9.gpu_va = rva;
                         rt_pool_[s].tex_r32_uint.gpu_va = rva;
                     }
@@ -1141,6 +1142,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 rt_pool_[s].scheduled_render_frame = cur_rt_frame;
                 rt_pool_[s].tex.gpu_va = rva;
                 rt_pool_[s].tex_unorm.gpu_va = rva;
+                rt_pool_[s].tex_srgb.gpu_va = rva;
                 rt_pool_[s].tex_e5b9g9r9.gpu_va = rva;
                 rt_pool_[s].tex_r32_uint.gpu_va = rva;
                 rt_ht_rebuild();
@@ -1375,6 +1377,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         sl.rt_cpu_va = 0ull;
                         sl.tex.gpu_va = 0ull;
                         sl.tex_unorm.gpu_va = 0ull;
+                        sl.tex_srgb.gpu_va = 0ull;
                         sl.tex_e5b9g9r9.gpu_va = 0ull;
                         sl.tex_r32_uint.gpu_va = 0ull;
                         if (++rt_struct_epoch_ == 0ull) rt_struct_epoch_ = 1ull;
@@ -1457,6 +1460,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                             sl.ever_rendered = false;
                             sl.tex.gpu_va = 0;
                             sl.tex_unorm.gpu_va = 0;
+                            sl.tex_srgb.gpu_va = 0;
                             sl.tex_e5b9g9r9.gpu_va = 0;
                             sl.tex_r32_uint.gpu_va = 0;
                             unlinked_dst = true;
@@ -3150,6 +3154,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         rt_pool_[ss].last_used_frame = cur_rt_frame;
                         rt_pool_[ss].tex.gpu_va = rva;
                         rt_pool_[ss].tex_unorm.gpu_va = rva;
+                        rt_pool_[ss].tex_srgb.gpu_va = rva;
                         rt_pool_[ss].tex_e5b9g9r9.gpu_va = rva;
                     }
                 }
@@ -3895,12 +3900,15 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 rt_pool_[scratch_s].last_used_frame = cur_rt_frame;
                 rt_pool_[scratch_s].tex.gpu_va = tex_gva;
                 rt_pool_[scratch_s].tex_unorm.gpu_va = tex_gva;
+                rt_pool_[scratch_s].tex_srgb.gpu_va = tex_gva;
                 rt_pool_[scratch_s].tex_e5b9g9r9.gpu_va = tex_gva;
                 const uint32_t scratch_swiz = (tic[0] >> 19) & 0xFFFu;
                 const SurfaceViewVariant scratch_var =
                     (rt_pool_[scratch_s].is_srgb && !srgb && rt_pool_[scratch_s].view_unorm != VK_NULL_HANDLE)
                         ? SurfaceViewVariant::Unorm
-                        : SurfaceViewVariant::Default;
+                        : (!rt_pool_[scratch_s].is_srgb && srgb && rt_pool_[scratch_s].view_srgb != VK_NULL_HANDLE
+                               ? SurfaceViewVariant::Srgb
+                               : SurfaceViewVariant::Default);
                 const CachedTexture* stex = GetRtSwizzledView(
                     rt_pool_[scratch_s], scratch_var, scratch_swiz, tic_fmt, /*allow_create=*/true, tex_gva,
                     b.tex_type == 3u);
@@ -10333,6 +10341,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                                     rt.rt_va = 0ull;
                                     rt.tex.gpu_va = 0ull;
                                     rt.tex_unorm.gpu_va = 0ull;
+                                    rt.tex_srgb.gpu_va = 0ull;
                                     rt.tex_e5b9g9r9.gpu_va = 0ull;
                                     rt.tex_r32_uint.gpu_va = 0ull;
                                     unlinked_rt = true;
@@ -10610,6 +10619,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                         }
                         rt_pool_[s].tex.gpu_va = tex_gva;
                         rt_pool_[s].tex_unorm.gpu_va = tex_gva;
+                        rt_pool_[s].tex_srgb.gpu_va = tex_gva;
                         rt_pool_[s].tex_e5b9g9r9.gpu_va = tex_gva;
                         rt_pool_[s].tex_r32_uint.gpu_va = tex_gva;
                         out_tex = &rt_pool_[s].tex;

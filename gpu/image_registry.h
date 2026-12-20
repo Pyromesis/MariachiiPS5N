@@ -53,6 +53,7 @@ enum class SurfaceViewVariant : uint8_t {
     DepthArray = 6,
     VolMip = 7,
     FormatAlias = 8,
+    Srgb = 9,
 };
 
 struct SurfaceQuery {
@@ -118,6 +119,7 @@ public:
     static constexpr uint16_t kFlagHasDepthArray = 1u << 6;
     static constexpr uint16_t kFlagSupportsStorage = 1u << 7;
     static constexpr uint16_t kFlagHasMutable4Bpp = 1u << 8;
+    static constexpr uint16_t kFlagHasSrgb = 1u << 9;
 
     struct Entry {
         uint64_t gpu_va = 0;
@@ -148,7 +150,8 @@ public:
     void AddRt(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                VkFormat vk_fmt, bool is_srgb, uint64_t last_used_frame,
                bool has_unorm, bool has_e5b9g9r9, bool has_r32_uint, bool supports_storage,
-               uint64_t last_render_frame = UINT64_MAX, uint64_t cpu_va = 0ull);
+               uint64_t last_render_frame = UINT64_MAX, uint64_t cpu_va = 0ull,
+               bool has_srgb = false);
 
     void AddDepth(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                   uint32_t layers, uint32_t mip_levels, uint64_t layer_stride,
