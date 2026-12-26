@@ -46,6 +46,7 @@ bool MariachiiConfig::Load(const char* path) {
     compute_prewarm = false;
     overlay_theme = OverlayTheme::Jardin;
     overlay_size_pct = kMinOverlaySize;
+    fast_compute_compile = false;
     collections.clear();
     artwork.clear();
     last_played.clear();
@@ -99,6 +100,8 @@ bool MariachiiConfig::Load(const char* path) {
         } else if (k == "tex_cache_mib") {
             const uint32_t mb = ParseU32(v, 2750);
             tex_cache_mib = (mb >= 2048 && mb <= 3200) ? mb : 2750u;
+        } else if (k == "fast_compute_compile") {
+            fast_compute_compile = (v == "1");
         } else if (k == "anisotropy_mode") {
             anisotropy_mode = std::min(ParseU32(v, 0), 3u);
         } else if (k == "shader_disk_cache") {
@@ -229,6 +232,7 @@ bool MariachiiConfig::Save(const char* path) const {
     std::fprintf(fp, "frame_gen_mode=%u\n", static_cast<unsigned>(frame_gen_mode));
     std::fprintf(fp, "frame_gen_target_fps=%u\n", SanitizeFrameGenTargetFps(frame_gen_target_fps));
     std::fprintf(fp, "tex_cache_mib=%u\n", tex_cache_mib);
+    std::fprintf(fp, "fast_compute_compile=%u\n", fast_compute_compile ? 1u : 0u);
     std::fprintf(fp, "anisotropy_mode=%u\n", anisotropy_mode);
     std::fprintf(fp, "shader_disk_cache=%u\n", shader_disk_cache ? 1u : 0u);
     std::fprintf(fp, "compute_prewarm=%u\n", compute_prewarm ? 1u : 0u);
