@@ -97,6 +97,7 @@ public:
 private:
     Config cfg_{};
     bool has_prev_ = false;
+    bool current_scheduled_ = false;
     uint64_t prev_real_ns_ = 0;
     uint64_t next_output_ns_ = 0;
 
