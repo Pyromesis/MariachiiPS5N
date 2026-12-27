@@ -273,8 +273,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
     last_known_game_gpu_busy_ns_.store(0ull, std::memory_order_relaxed);
     primary_pool_ = primary_pools_[0];
     primary_cb_ = primary_cbs_[0];
-    upload_pool_ = upload_pools_[0];
-    upload_cb_ = upload_cbs_[0];
+    BindUploadSlot();
     query_pool_ = query_pools_[0];
     occ_query_pool_ = occ_query_pools_[0];
     fence_ = fences_[0];
@@ -665,8 +664,7 @@ void ParallelRecorder::BeginFrameSlot(uint32_t slot, uint32_t ubo_slot) {
     cur_slot_ = slot % kFramesInFlight;
     primary_pool_ = primary_pools_[cur_slot_];
     primary_cb_ = primary_cbs_[cur_slot_];
-    upload_pool_ = upload_pools_[cur_slot_];
-    upload_cb_ = upload_cbs_[cur_slot_];
+    BindUploadSlot();
     has_pending_upload_cb_ = false;
     query_pool_ = query_pools_[cur_slot_];
     occ_query_pool_ = occ_query_pools_[cur_slot_];

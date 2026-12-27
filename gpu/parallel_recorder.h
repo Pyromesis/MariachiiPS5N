@@ -2352,6 +2352,15 @@ private:
     }
     VkCommandPool primary_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer primary_cb_ = VK_NULL_HANDLE;
+    // The final upload buffer and its staging ranges stay with the submitting frame,
+    // including after an odd number of staging overflows.
+    static_assert(kFramesInFlight == 2);
+    uint32_t upload_slots_[kFramesInFlight]{0, 1};
+    void BindUploadSlot() {
+        const uint32_t slot = upload_slots_[cur_slot_];
+        upload_pool_ = upload_pools_[slot];
+        upload_cb_ = upload_cbs_[slot];
+    }
     VkCommandPool upload_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer upload_cb_ = VK_NULL_HANDLE;
     bool has_pending_upload_cb_ = false;

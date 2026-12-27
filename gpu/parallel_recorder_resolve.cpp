@@ -323,7 +323,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         cb_open = true;
     };
     last_any_matched_rt_ = false;
-    tex_cache_.ResetStagingForSlot(cur_slot_);
+    tex_cache_.ResetStagingForSlot(upload_slots_[cur_slot_]);
 
     // Assign each distinct offscreen RT VA in this frame to its own slot in rt_pool_[0..kMaxRtSlots-2]
     // Slot (kMaxRtSlots - 1) is reserved as an overflow scratch RT so offscreen passes NEVER clobber swapchain!
@@ -1967,12 +1967,19 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         }
     }
 
-    auto flush_cb = [&]() {
+    bool overflow_pending = false;
+    auto wait_for_overflow = [&]() {
+        if (!overflow_pending) return;
+        ctx_->WaitFence(fence_);
+        overflow_pending = false;
+    };
+    auto flush_cb = [&](bool allow_overlap = false) {
         if (!cb_open) return;
         tex_cache_.FlushAstcBatch(upload_cb_);
         tex_cache_.FlushStaging();
         const auto end_upload = ctx_->EndCommandBuffer(upload_cb_);
         if (end_upload != VK_SUCCESS) VkContext::StopOnGpuError("end texture upload", end_upload);
+        wait_for_overflow();
         ctx_->ResetFence(fence_);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1982,9 +1989,19 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         const VkResult up_qr = ctx_->QueueSubmit(ctx_->graphics_queue, 1, &si, fence_);
         ctx_->UnlockQueue();
         if (up_qr != VK_SUCCESS) VkContext::StopOnGpuError("submit texture upload", up_qr);
-        ctx_->WaitFence(fence_);
+        overflow_pending = true;
         cb_open = false;
-        tex_cache_.ResetStagingForSlot(cur_slot_);
+        // Only a full staging buffer requires a mid-frame submit. Record the next
+        // batch in the other slot only if the GPU has released its resources.
+        const uint32_t other = cur_slot_ ^ 1u;
+        if (allow_overlap && (!IsSlotFenceSubmitted(other) ||
+            WaitSlotFenceHandle(other, SlotFenceGen(other), 0) == SlotFenceWaitResult::Signaled)) {
+            std::swap(upload_slots_[cur_slot_], upload_slots_[other]);
+            BindUploadSlot();
+        } else {
+            wait_for_overflow();
+        }
+        tex_cache_.ResetStagingForSlot(upload_slots_[cur_slot_]);
     };
     auto flush_cb_async = [&]() {
         if (!cb_open) return;
@@ -5289,7 +5306,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 tws, res_max_mip, static_cast<size_t>(tex_contig), maxwell_gob,
                 {fastmem_base, translate_span, user, capture_reads_});
             if (up == nullptr && staging_full && cb_open) {
-                flush_cb();
+                flush_cb(/*allow_overlap=*/true);
                 ensure_cb();
                 up = tex_cache_.UploadFromTic(
                     upload_cb_, tex_gva, fastmem_base + tex_cpu,
@@ -5341,6 +5358,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             }
         }
     }
+    wait_for_overflow();
     const uint64_t t_tex_ser = TexProfNowNs();
 
     // Resolve Maxwell3D Transform Feedback target buffers into persistent GPU-written ssbo_pool_
@@ -7552,7 +7570,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
         if (up_qr != VK_SUCCESS) VkContext::StopOnGpuError("submit texture upload", up_qr);
         ctx_->WaitFence(fence_);
         cb_open = false;
-        tex_cache_.ResetStagingForSlot(cur_slot_);
+        tex_cache_.ResetStagingForSlot(upload_slots_[cur_slot_]);
     };
 
     auto find_probed_ssbo_sz = [&](uint64_t gva) -> uint32_t {
