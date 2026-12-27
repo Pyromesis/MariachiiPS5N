@@ -1711,8 +1711,26 @@ int RunVkMultiFrameSelfTest(bool force_sw) {
     auto rec_owner = std::make_unique<gpu::ParallelRecorder>();
     auto& rec = *rec_owner;
     rec.SetFastComputeCompile(true);
-    if (!rec.Init(&vk)) {
-        std::fprintf(stderr, "vk-self-test FAIL: ParallelRecorder::Init failed\n");
+    // No guest prewarm here. Only the recorder's built-in pipelines are created during Init.
+    static PFN_vkCreateComputePipelines create;
+    static VkPipelineCache shared;
+    static uint32_t created;
+    create = vk.CreateComputePipelines;
+    created = 0;
+    vk.CreateComputePipelines = [](VkDevice device, VkPipelineCache cache, uint32_t count,
+                                   const VkComputePipelineCreateInfo* info, const VkAllocationCallbacks* alloc,
+                                   VkPipeline* pipelines) {
+        if (!created) shared = cache;
+        if (cache != shared) shared = VK_NULL_HANDLE;
+        created += count;
+        return create(device, cache, count, info, alloc, pipelines);
+    };
+    const bool ready = rec.Init(&vk);
+    vk.CreateComputePipelines = create;
+    if (!ready || created < 2 || !shared) {
+        std::fprintf(stderr, "vk-self-test FAIL: recorder init=%d, built-in pipelines=%u, shared cache=%d\n",
+                     ready, created, shared != VK_NULL_HANDLE);
+        if (ready) rec.Shutdown();
         munmap(raw_mem, kGuestSize);
         vk.Shutdown();
         return 1;

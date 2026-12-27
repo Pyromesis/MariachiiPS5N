@@ -4596,9 +4596,11 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                           cmd_id, args[0], args[1]);
         }
     }
+    const uint32_t log_lvl = HOT_PARAM(hle_log_level);
     static int s_early_cmif = 0;
     static int s_late_cmif = 0;
-    if (svc != ServiceKind::Sm && svc != ServiceKind::NvDrv && svc != ServiceKind::FspSrv &&
+    if (log_lvl >= hot::kHleTraceLevel &&
+        svc != ServiceKind::Sm && svc != ServiceKind::NvDrv && svc != ServiceKind::FspSrv &&
         svc != ServiceKind::AudRen && svc != ServiceKind::AudOut && svc != ServiceKind::Time &&
         !(svc == ServiceKind::Hid && cmd_id == 214) &&
         !(svc == ServiceKind::Am && dom_kind == DomainObjKind::AmCommonStateGetter && cmd_id == 1) &&
@@ -4611,14 +4613,13 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                       is_domain ? "/DOM" : "", handle_name_[slot], session_handle,
                       in_dom_obj_id, static_cast<unsigned>(dom_kind), cmd_id, args[0], args[1]);
     }
-    const uint32_t log_lvl = HOT_PARAM(hle_log_level);
     if (log_lvl >= 1u) {
         static std::atomic<uint64_t> s_hl2{0u}, s_hl3{0u}, s_hl4{0u};
         if ((ipc_calls_ % 2000u) == 1u) {
             platform::Log("ipc: [HOT_LOG L1] calls=%llu svc=%s cmd=%u",
                           static_cast<unsigned long long>(ipc_calls_), handle_name_[slot], cmd_id);
         }
-        if (log_lvl >= 4u) {
+        if (log_lvl >= hot::kHleTraceLevel) {
             if ((s_hl4.fetch_add(1u, std::memory_order_relaxed) % 8u) == 0u) {
                 platform::Log("ipc: [HOT_LOG L4] svc=%s(0x%x obj=%u/%u) cmd=%u args=[0x%x 0x%x]",
                               handle_name_[slot], session_handle, in_dom_obj_id,

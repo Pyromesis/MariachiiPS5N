@@ -73,7 +73,8 @@ public:
         uint32_t count = 0, published = 0, remaining = 2u << 20;
     };
 
-    bool Init(VkContext* ctx, size_t staging_bytes = 4 * 1024 * 1024);
+    bool Init(VkContext* ctx, size_t staging_bytes = 4 * 1024 * 1024,
+              VkPipelineCache pipeline_cache = VK_NULL_HANDLE);
     void Shutdown();
 
     void ResetStaging() {
@@ -642,7 +643,7 @@ private:
     }
     void ReturnImageMem(VkDeviceMemory mem, uint64_t mem_offset, int32_t slab_id,
                         uint64_t alloc_bytes, uint32_t mem_type);
-    bool InitGpuAstc();
+    bool InitGpuAstc(VkPipelineCache pipeline_cache);
     bool AllocateAstcWorkspace();
     void FreeAstcWorkspace();
     bool ReleaseUnusedAstcWorkspace();

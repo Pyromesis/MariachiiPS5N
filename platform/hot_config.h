@@ -16,6 +16,10 @@
 
 namespace mariachii::hot {
 
+// Full per-call startup traces can fill the console's stderr pipe and
+// block guest threads while they hold the service lock.
+inline constexpr uint32_t kHleTraceLevel = 4u;
+
 struct alignas(64) HotConfig {
     // Sync / pacing
     uint32_t sync_mode = 1u;
@@ -663,7 +667,7 @@ private:
         if (k == "aff_workers_mask") { *aff_touched = true; return ParseMask64(v, kPs5CpuMask, &c.aff_workers_mask, err, k.c_str()); }
         if (k == "aff_audio_mask") { *aff_touched = true; return ParseMask64(v, kPs5CpuMask, &c.aff_audio_mask, err, k.c_str()); }
 
-        if (k == "hle_log_level") return ParseU32(v, 0u, 4u, &c.hle_log_level, err, k.c_str());
+        if (k == "hle_log_level") return ParseU32(v, 0u, kHleTraceLevel, &c.hle_log_level, err, k.c_str());
         if (k == "hle_fs_readahead_kb") return ParseU32(v, 0u, 4096u, &c.hle_fs_readahead_kb, err, k.c_str());
         if (k == "hle_audio_latency_ms") return ParseU32(v, 4u, 100u, &c.hle_audio_latency_ms, err, k.c_str());
         if (k == "sim_dm_ballast_mib") return ParseU32(v, 0u, 4096u, &c.sim_dm_ballast_mib, err, k.c_str());

@@ -87,6 +87,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
     }
     pipe_cache_.Init(ctx_, pipe_layout_, rt_format_, program_id, compute_prewarm);
     sw2_pipes_.Reset();
+    const VkPipelineCache driver_cache = pipe_cache_.DriverCache();
 
     // Preserve the full static and dynamic vertex banks. Back touched ranges on demand
     // and retain them for the session so cached offsets always remain resident.
@@ -149,7 +150,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
         !ind_clamp_buf_.Init(ctx_, kIndClampSlotBytes * kFramesInFlight,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT) ||
-        !tex_cache_.Init(ctx_, staging_bytes)) {
+        !tex_cache_.Init(ctx_, staging_bytes, driver_cache)) {
         Shutdown();
         return false;
     }
@@ -423,7 +424,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
                     cpci.stage.module = sm;
                     cpci.stage.pName = "main";
                     cpci.layout = mesh_ind_prep_layout_;
-                    (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &mesh_ind_prep_pipe_);
+                    (void)ctx_->CreateComputePipelines(ctx_->device, driver_cache, 1u, &cpci, nullptr, &mesh_ind_prep_pipe_);
                     ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
                 }
             }
@@ -479,7 +480,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
                     cpci.stage.module = sm;
                     cpci.stage.pName = "main";
                     cpci.layout = mesh_dist_atomic_layout_;
-                    (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &mesh_dist_atomic_pipe_);
+                    (void)ctx_->CreateComputePipelines(ctx_->device, driver_cache, 1u, &cpci, nullptr, &mesh_dist_atomic_pipe_);
                     ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
                 }
             }
@@ -509,7 +510,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
                 cpci.stage.module = sm;
                 cpci.stage.pName = "main";
                 cpci.layout = ind_clamp_layout_;
-                (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &ind_clamp_pipe_);
+                (void)ctx_->CreateComputePipelines(ctx_->device, driver_cache, 1u, &cpci, nullptr, &ind_clamp_pipe_);
                 ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
             }
         }
@@ -539,7 +540,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
                 cpci.stage.module = sm;
                 cpci.stage.pName = "main";
                 cpci.layout = ssbo_hash_layout_;
-                (void)ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1u, &cpci, nullptr, &ssbo_hash_pipe_);
+                (void)ctx_->CreateComputePipelines(ctx_->device, driver_cache, 1u, &cpci, nullptr, &ssbo_hash_pipe_);
                 ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
             }
         }

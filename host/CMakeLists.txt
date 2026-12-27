@@ -597,3 +597,7 @@ set_tests_properties(mariachii_system_archive PROPERTIES TIMEOUT 15)
 # The validation layer can report an invalid operation even when Vulkan returns success.
 get_property(host_tests DIRECTORY PROPERTY TESTS)
 set_tests_properties(${host_tests} PROPERTIES FAIL_REGULAR_EXPRESSION "Validation Error:|Validation Warning:|VUID-")
+
+# The kernel workload exercises both HLE paths at the default logging level.
+set_property(TEST mariachii_nro_kernel_jit_torture APPEND PROPERTY FAIL_REGULAR_EXPRESSION
+    [[ipc: \[CMIF|kernel\[core [0-9]+\]: SVC ]])
