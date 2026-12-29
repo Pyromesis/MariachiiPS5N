@@ -90,6 +90,8 @@ private:
         uint32_t gx = 1u;
         uint32_t gy = 1u;
         bool barrier_before = true;
+        uint32_t barrier_offset = 0u;
+        uint32_t barrier_count = 0u;
     };
 
     bool CreateImg(Image& img, uint32_t w, uint32_t h, VkFormat fmt);
@@ -148,8 +150,10 @@ private:
     Image occ_fwd_{};
     Image occ_bwd_{};
 
-    // Pre-built static dispatch plans for parity 0 and parity 1 (even/odd frame index)
+    // Pre-built static dispatch plans and image-scoped barriers for parity 0 and parity 1
     std::vector<PassDispatch> analyze_passes_[2];
+    std::vector<VkImageMemoryBarrier> barrier_pool_[2];
+    std::vector<VkImageMemoryBarrier> post_analyze_barriers_[2];
     // Dynamic descriptor ring for Pass 1 (shader 401, external input t0) and Pass 53 (shader 404, external output u0 + cb0)
     VkDescriptorSet pass401_sets_[2][kCbRing]{};
     VkDescriptorSet pass404_sets_[2][kCbRing]{};

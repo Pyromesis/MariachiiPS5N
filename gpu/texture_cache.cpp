@@ -2960,10 +2960,20 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                 dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
                 dst_access |= VK_ACCESS_TRANSFER_READ_BIT;
             }
-            VkMemoryBarrier mb0{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                VK_ACCESS_SHADER_WRITE_BIT, dst_access};
+            // Scope the barrier to astc_scratch_img_ so RADV sees an L2-coherent single-sample
+            // storage image and skips a full L2 writeback/invalidate between ASTC decode and BC3 encode.
+            VkImageMemoryBarrier imb0{};
+            imb0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            imb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            imb0.dstAccessMask = dst_access;
+            imb0.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            imb0.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            imb0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            imb0.image = astc_scratch_img_;
+            imb0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
             ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage,
-                                     0, 1, &mb0, 0, nullptr, 0, nullptr);
+                                     0, 0, nullptr, 0, nullptr, 1, &imb0);
         }
 
         // Phase 2: Encode ALL BC3 jobs in parallel using our ONE static BC3 descriptor (ZERO per-job descriptors!)

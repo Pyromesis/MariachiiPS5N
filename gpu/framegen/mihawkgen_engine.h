@@ -107,6 +107,8 @@ private:
         uint32_t push[16]{};
         uint32_t push_size = 0;
         bool barrier_before = true;
+        uint32_t barrier_offset = 0;
+        uint32_t barrier_count = 0;
     };
 
     struct SlotState {
@@ -116,6 +118,7 @@ private:
         Image flow[kMaxBlocks]{};
         Image mask[kMaxBlocks]{};
         std::vector<Pass> passes;
+        std::vector<VkImageMemoryBarrier> barrier_pool;
         VkDescriptorSet down_sets[kDescriptorRing][2]{};
         VkDescriptorSet final_sets[kDescriptorRing]{};
         uint32_t ring = 0;

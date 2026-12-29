@@ -266,6 +266,7 @@ void MihawkGenEngine::Shutdown() {
         for (auto& img : slots_[s].flow) DestroyImage(img);
         for (auto& img : slots_[s].mask) DestroyImage(img);
         slots_[s].passes.clear();
+        slots_[s].barrier_pool.clear();
         slots_[s].initialized = false;
         slots_[s].ring = 0;
     }
@@ -643,8 +644,12 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
             }
         }
 
+        // Pre-build image-scoped compute barriers per wave so every internal storage image
+        // stays L2-coherent on PS5 RADV (no global VkMemoryBarrier -> no full L2 writeback/invalidate).
+        std::vector<VkImage> wave_written;
         auto add_pass = [&](PassKind kind, VkPipeline pipe, VkDescriptorSet set,
                             uint32_t w, uint32_t h, const void* push, uint32_t push_size,
+                            std::initializer_list<VkImage> writes,
                             int32_t which = -1, bool barrier_before = true) {
             Pass p{};
             p.which = which;
@@ -657,11 +662,37 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
             std::memcpy(p.push, push, push_size);
             p.push_size = push_size;
             p.barrier_before = barrier_before;
+            if (barrier_before) {
+                p.barrier_offset = static_cast<uint32_t>(st.barrier_pool.size());
+                for (VkImage img : wave_written) {
+                    if (img == VK_NULL_HANDLE) continue;
+                    VkImageMemoryBarrier b{};
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                    b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    b.image = img;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, VK_REMAINING_ARRAY_LAYERS};
+                    st.barrier_pool.push_back(b);
+                }
+                p.barrier_count = static_cast<uint32_t>(st.barrier_pool.size()) - p.barrier_offset;
+                wave_written.clear();
+            }
+            for (VkImage img : writes) {
+                if (img != VK_NULL_HANDLE &&
+                    std::find(wave_written.begin(), wave_written.end(), img) == wave_written.end()) {
+                    wave_written.push_back(img);
+                }
+            }
             st.passes.push_back(p);
         };
 
         // Pass 1: Downsample both real frames to working size (288p).
-        // Frame 0 synchronizes against any prior RecordGenerate on this slot; Frame 1 runs in parallel.
+        // Frame 0 emits an execution-only compute barrier against any prior RecordGenerate on this
+        // slot (all prior internal writes were already barriered before kFinal); Frame 1 runs in parallel.
         for (uint32_t f = 0; f < 2u; ++f) {
             for (uint32_t r = 0; r < kDescriptorRing; ++r) {
                 if (!alloc_set(kDownsample, &st.down_sets[r][f])) {
@@ -673,7 +704,7 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
             }
             const int32_t push[2] = {static_cast<int32_t>(work_w_), static_cast<int32_t>(work_h_)};
             add_pass(kDownsample, pipelines_[kDownsample], st.down_sets[0][f], work_w_, work_h_,
-                     push, sizeof(push), static_cast<int32_t>(f), /*barrier_before=*/(f == 0u));
+                     push, sizeof(push), {st.work[f].image}, static_cast<int32_t>(f), /*barrier_before=*/(f == 0u));
         }
 
         // Pass 2: Pool to each block's scale.
@@ -694,7 +725,7 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
                 const int32_t push[3] = {
                     static_cast<int32_t>(blk.w), static_cast<int32_t>(blk.h), static_cast<int32_t>(ratio)};
                 add_pass(kPool, pipelines_[kPool], set, blk.w, blk.h, push, sizeof(push),
-                         -1, /*barrier_before=*/(f == 0u));
+                         {st.pooled[b][f].image}, -1, /*barrier_before=*/(f == 0u));
             }
         }
 
@@ -725,7 +756,8 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
                 static_cast<int32_t>(blk.w), static_cast<int32_t>(blk.h), (b == 0u) ? 1 : 0,
                 0.5f, prev ? (static_cast<float>(prev->scale) / static_cast<float>(blk.scale)) : 1.0f,
                 static_cast<int32_t>(blk.radius)};
-            add_pass(kPrep, pipelines_[kPrep], prep_set, blk.w, blk.h, &pp, sizeof(pp));
+            add_pass(kPrep, pipelines_[kPrep], prep_set, blk.w, blk.h, &pp, sizeof(pp),
+                     {st.features[b][0].image});
 
             uint32_t from = 0u;
             for (const Conv& c : blk.layers) {
@@ -743,7 +775,8 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
                     return false;
                 }
                 const uint32_t push[4] = {blk.w, blk.h, c.weight_base, c.bias_base};
-                add_pass(kConv, cpipe, cset, blk.w, blk.h, push, sizeof(push));
+                add_pass(kConv, cpipe, cset, blk.w, blk.h, push, sizeof(push),
+                         {st.features[b][1u - from].image});
                 from = 1u - from;
             }
 
@@ -761,7 +794,8 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
             const UpdatePush up{
                 static_cast<int32_t>(blk.w), static_cast<int32_t>(blk.h), (b == 0u) ? 1 : 0,
                 prev ? (static_cast<float>(prev->scale) / static_cast<float>(blk.scale)) : 1.0f};
-            add_pass(kUpdate, pipelines_[kUpdate], upd_set, blk.w, blk.h, &up, sizeof(up));
+            add_pass(kUpdate, pipelines_[kUpdate], upd_set, blk.w, blk.h, &up, sizeof(up),
+                     {st.flow[b].image, st.mask[b].image});
         }
 
         // Pass 6: Full-resolution warp + blend + static-region-exact output pass.
@@ -785,7 +819,7 @@ bool MihawkGenEngine::Init(VkContext* ctx, uint32_t width, uint32_t height, uint
             static_cast<int32_t>(width_), static_cast<int32_t>(height_),
             static_cast<float>(work_w_), static_cast<float>(work_h_),
             static_cast<float>(last.scale), 0.5f, 0, 0, 0};
-        add_pass(kFinal, pipelines_[kFinal], st.final_sets[0], width_, height_, &fp, sizeof(fp));
+        add_pass(kFinal, pipelines_[kFinal], st.final_sets[0], width_, height_, &fp, sizeof(fp), {});
     }
 
     ready_ = true;
@@ -861,16 +895,13 @@ void MihawkGenEngine::RecordGenerate(VkCommandBuffer cmd, uint32_t slot,
     ++wcnt;
     ctx_->UpdateDescriptorSets(ctx_->device, wcnt, writes, 0u, nullptr);
 
-    VkMemoryBarrier mb{};
-    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-
     for (const Pass& p : st.passes) {
         if (p.barrier_before) {
+            const VkImageMemoryBarrier* ib =
+                (p.barrier_count > 0u) ? &st.barrier_pool[p.barrier_offset] : nullptr;
             ctx_->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u,
-                                     1u, &mb, 0u, nullptr, 0u, nullptr);
+                                     0u, nullptr, 0u, nullptr, p.barrier_count, ib);
         }
         uint32_t push[16];
         std::memcpy(push, p.push, sizeof(push));

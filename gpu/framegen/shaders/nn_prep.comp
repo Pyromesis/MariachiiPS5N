@@ -9,6 +9,9 @@
 // the order dy, then dx, the mean absolute difference between frame 0 at x + flow0 - t d
 // and frame 1 at x + flow1 + (1 - t) d.
 //
+// Streamed 4 channels at a time directly to features to avoid a dynamically-indexed
+// float[80] private array (which spills to buffer scratch when flat scratch is disabled).
+//
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-or-later
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -25,6 +28,21 @@ layout(push_constant) uniform Params {
 	int radius;
 } params;
 
+void emitChannel(ivec2 p, float val, inout vec4 acc, inout int lane, inout int group)
+{
+	if (lane == 0) acc.x = val;
+	else if (lane == 1) acc.y = val;
+	else if (lane == 2) acc.z = val;
+	else {
+		acc.w = val;
+		imageStore(features, ivec3(p, group), acc);
+		acc = vec4(0.0);
+		group++;
+		lane = -1;
+	}
+	lane++;
+}
+
 void main()
 {
 	const ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -36,22 +54,33 @@ void main()
 	const vec3 a0 = texelFetch(pooled0, p, 0).rgb;
 	const vec3 a1 = texelFetch(pooled1, p, 0).rgb;
 	vec4 flow = vec4(0.0);
-	float mask = 0.0;
-	float ch[80];
-	int n = 0;
-	ch[n++] = a0.r; ch[n++] = a0.g; ch[n++] = a0.b;
-	ch[n++] = a1.r; ch[n++] = a1.g; ch[n++] = a1.b;
-	if (params.first == 0) {
+
+	// Group 0 is always (a0.rgb, a1.r).
+	imageStore(features, ivec3(p, 0), vec4(a0, a1.r));
+	vec4 acc = vec4(0.0);
+	int lane = 0;
+	int group = 1;
+	if (params.first != 0) {
+		// Group 1 starts with (a1.gb, t, ...).
+		acc = vec4(a1.g, a1.b, params.t, 0.0);
+		lane = 3;
+	} else {
 		flow = textureLod(prevFlow, uv, 0.0) * params.ratio;
-		mask = textureLod(prevMask, uv, 0.0).x;
+		const float mask = textureLod(prevMask, uv, 0.0).x;
 		const vec3 w0 = textureLod(pooled0, uv + flow.xy / size, 0.0).rgb;
 		const vec3 w1 = textureLod(pooled1, uv + flow.zw / size, 0.0).rgb;
-		ch[n++] = w0.r; ch[n++] = w0.g; ch[n++] = w0.b;
-		ch[n++] = w1.r; ch[n++] = w1.g; ch[n++] = w1.b;
-		ch[n++] = flow.x; ch[n++] = flow.y; ch[n++] = flow.z; ch[n++] = flow.w;
-		ch[n++] = mask;
+		// Groups 1..4 are exact fixed packs (18 channels total -> 4 full groups + 2 in group 4):
+		//   g1 = (a1.gb, w0.rg)
+		//   g2 = (w0.b, w1.rgb)
+		//   g3 = (flow.xyzw)
+		//   g4 = (mask, t, ...)
+		imageStore(features, ivec3(p, 1), vec4(a1.g, a1.b, w0.r, w0.g));
+		imageStore(features, ivec3(p, 2), vec4(w0.b, w1));
+		imageStore(features, ivec3(p, 3), flow);
+		acc = vec4(mask, params.t, 0.0, 0.0);
+		lane = 2;
+		group = 4;
 	}
-	ch[n++] = params.t;
 	for (int dy = -params.radius; dy <= params.radius; dy++) {
 		for (int dx = -params.radius; dx <= params.radius; dx++) {
 			const vec2 d = vec2(dx, dy);
@@ -60,16 +89,10 @@ void main()
 			const vec3 s0 = textureLod(pooled0, uv + f0 / size, 0.0).rgb;
 			const vec3 s1 = textureLod(pooled1, uv + f1 / size, 0.0).rgb;
 			const vec3 diff = abs(s0 - s1);
-			ch[n++] = (diff.r + diff.g + diff.b) / 3.0;
+			emitChannel(p, (diff.r + diff.g + diff.b) / 3.0, acc, lane, group);
 		}
 	}
-	for (int g = 0; g * 4 < n; g++) {
-		vec4 v = vec4(0.0);
-		for (int k = 0; k < 4; k++) {
-			if (g * 4 + k < n) {
-				v[k] = ch[g * 4 + k];
-			}
-		}
-		imageStore(features, ivec3(p, g), v);
+	if (lane > 0) {
+		imageStore(features, ivec3(p, group), acc);
 	}
 }

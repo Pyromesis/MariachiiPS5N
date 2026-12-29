@@ -117,6 +117,10 @@ void Lsfg4Engine::Shutdown() {
     dynamic_pool_ = VK_NULL_HANDLE;
     analyze_passes_[0].clear();
     analyze_passes_[1].clear();
+    barrier_pool_[0].clear();
+    barrier_pool_[1].clear();
+    post_analyze_barriers_[0].clear();
+    post_analyze_barriers_[1].clear();
 
     DestroyImg(dummy_rgba8_);
     DestroyImg(dummy_rg16f_);
@@ -656,17 +660,104 @@ bool Lsfg4Engine::InitFromBundle(VkContext* ctx, uint32_t width, uint32_t height
         }
     }
 
+    // Map every internal view back to its VkImage so each wave's barrier only synchronizes
+    // the exact single-sample storage images written by the preceding wave (avoiding global
+    // VkMemoryBarrier L2 writeback/invalidates on PS5 RADV).
+    std::unordered_map<VkImageView, VkImage> view_to_image;
+    auto reg_img = [&](const Image& im) {
+        if (im.view != VK_NULL_HANDLE && im.image != VK_NULL_HANDLE) {
+            view_to_image[im.view] = im.image;
+        }
+    };
+    reg_img(dummy_rgba8_);
+    reg_img(dummy_rg16f_);
+    reg_img(dummy_r16f_);
+    reg_img(dummy_r8_);
+    for (const auto& im : frames_) reg_img(im);
+    for (const auto& im : mips_) reg_img(im);
+    for (const auto& f : feat_) for (const auto& l : f) for (const auto& im : l) reg_img(im);
+    for (const auto& f : half_feat_) for (const auto& im : f) reg_img(im);
+    for (const auto& b : scratch_) for (const auto& l : b) for (const auto& im : l) reg_img(im);
+    reg_img(ui_mask_);
+    reg_img(ui_state_);
+    for (const auto& im : flow0_fwd_) reg_img(im);
+    for (const auto& im : flow0_bwd_) reg_img(im);
+    for (const auto& im : flow1_fwd_) reg_img(im);
+    for (const auto& im : flow1_bwd_) reg_img(im);
+    for (const auto& im : alpha0_fwd_) reg_img(im);
+    for (const auto& im : alpha0_bwd_) reg_img(im);
+    for (const auto& im : alpha1_fwd_) reg_img(im);
+    for (const auto& im : alpha1_bwd_) reg_img(im);
+    reg_img(occ_fwd_);
+    reg_img(occ_bwd_);
+
+    auto make_img_barrier = [](VkImage img) -> VkImageMemoryBarrier {
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = img;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        return b;
+    };
+
     // 6. Pre-build the batched LSFG 4 analysis graph (Stages 1B, 2A+2B, 3A+3B+3C, 3D) for both parities.
     // Independent passes (all Stage 2A levels, fwd/bwd flow, 3A/3B, and pipelined 3C[l+1]) share
-    // barriers using disjoint scratch banks, collapsing ~301 full L2 drains down to ~63 barriers
-    // with bit-identical results and 4-6x higher GPU CU occupancy on PS5 Pro RDNA2.
+    // image-scoped barriers using disjoint scratch banks, collapsing ~301 global barriers down to
+    // ~63 L2-preserving barriers with bit-identical results and higher GPU CU occupancy on PS5 RDNA2.
     uint32_t barrier_count_p0 = 0u;
     for (uint32_t parity = 0; parity < 2u; ++parity) {
         const uint32_t cur = parity;
         const uint32_t prev = 1u - parity;
         auto& list = analyze_passes_[parity];
-        bool need_barrier = true;
-        auto begin_wave = [&]() { need_barrier = true; };
+        auto& bpool = barrier_pool_[parity];
+        std::vector<VkImage> prev_wave_images;
+        std::vector<VkImage> curr_wave_images;
+        // Pass 1 (Shader 401) runs immediately before analyze_passes_[parity] and writes frames_[cur] + mips_[0..6].
+        curr_wave_images.push_back(frames_[cur].image);
+        for (uint32_t m = 0; m < 7u; ++m) {
+            if (mips_[m].image != VK_NULL_HANDLE) curr_wave_images.push_back(mips_[m].image);
+        }
+        bool need_barrier = false;
+        auto begin_wave = [&]() {
+            if (!curr_wave_images.empty()) {
+                prev_wave_images = std::move(curr_wave_images);
+                curr_wave_images.clear();
+            }
+            need_barrier = true;
+        };
+        auto record_uav_writes = [&](const ShaderPipe& sp, const VkImageView* uavs, uint32_t uc) {
+            for (uint32_t u = 0; u < DxbcBindingMap::kMaxUavs; ++u) {
+                if ((sp.uav_mask & (1u << u)) == 0u) continue;
+                const VkImageView v = (u < uc && uavs[u] != VK_NULL_HANDLE) ? uavs[u] : dummy_rgba8_.view;
+                auto it = view_to_image.find(v);
+                if (it != view_to_image.end() &&
+                    std::find(curr_wave_images.begin(), curr_wave_images.end(), it->second) == curr_wave_images.end()) {
+                    curr_wave_images.push_back(it->second);
+                }
+            }
+        };
+        auto push_pass_with_barrier = [&](uint32_t sid, VkDescriptorSet set, uint32_t gx, uint32_t gy,
+                                          const VkImageView* uavs, uint32_t uc) {
+            const ShaderPipe& sp = pipes_[sid - kFirstId];
+            uint32_t boff = 0u;
+            uint32_t bcnt = 0u;
+            if (need_barrier) {
+                if (parity == 0u) ++barrier_count_p0;
+                boff = static_cast<uint32_t>(bpool.size());
+                for (VkImage img : prev_wave_images) {
+                    if (img != VK_NULL_HANDLE) bpool.push_back(make_img_barrier(img));
+                }
+                bcnt = static_cast<uint32_t>(bpool.size()) - boff;
+            }
+            list.push_back({sid - kFirstId, set, gx, gy, need_barrier, boff, bcnt});
+            need_barrier = false;
+            record_uav_writes(sp, uavs, uc);
+        };
 
         auto emit = [&](uint32_t sid,
                         std::initializer_list<VkImageView> srvs_il,
@@ -680,9 +771,7 @@ bool Lsfg4Engine::InitFromBundle(VkContext* ctx, uint32_t width, uint32_t height
             VkDescriptorSet set = AllocAndBind(sid, srvs, sc, uavs, uc, 0u);
             if (!set) return false;
             const ShaderPipe& sp = pipes_[sid - kFirstId];
-            if (parity == 0u && need_barrier) ++barrier_count_p0;
-            list.push_back({sid - kFirstId, set, CeilDiv(w, sp.local_x), CeilDiv(h, sp.local_y), need_barrier});
-            need_barrier = false;
+            push_pass_with_barrier(sid, set, CeilDiv(w, sp.local_x), CeilDiv(h, sp.local_y), uavs, uc);
             return true;
         };
 
@@ -698,9 +787,7 @@ bool Lsfg4Engine::InitFromBundle(VkContext* ctx, uint32_t width, uint32_t height
             const uint32_t gy = CeilDiv(flow_h_, 512u);
             VkDescriptorSet set = AllocAndBind(402u, &mips_[6].view, 1u, uavs402, 3u, 0u);
             if (!set) { SetErr(out_error, "lsfg4: bind 402 failed"); Shutdown(); return false; }
-            if (parity == 0u) ++barrier_count_p0;
-            list.push_back({402u - kFirstId, set, gx, gy, true});
-            need_barrier = false;
+            push_pass_with_barrier(402u, set, gx, gy, uavs402, 3u);
         }
 
         // Stage 2A: Feature Encoder (416..421) batched across ALL levels simultaneously (6 barriers total!)
@@ -990,6 +1077,10 @@ bool Lsfg4Engine::InitFromBundle(VkContext* ctx, uint32_t width, uint32_t height
             Shutdown();
             return false;
         }
+        auto& post_bars = post_analyze_barriers_[parity];
+        for (VkImage img : curr_wave_images) {
+            if (img != VK_NULL_HANDLE) post_bars.push_back(make_img_barrier(img));
+        }
     }
 
     ready_ = true;
@@ -1086,14 +1177,13 @@ void Lsfg4Engine::RecordAnalyzeFrame(VkCommandBuffer cmd, VkImageView cur_frame_
     w.pImageInfo = &in_info;
     ctx_->UpdateDescriptorSets(ctx_->device, 1u, &w, 0u, nullptr);
 
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                       VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
-
     if (history_valid_) {
+        const auto& prev_post = post_analyze_barriers_[1u - parity];
         ctx_->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+                                 0u, 0u, nullptr, 0u, nullptr,
+                                 static_cast<uint32_t>(prev_post.size()),
+                                 prev_post.empty() ? nullptr : prev_post.data());
     }
 
     // Pass 1: Shader 401 (MIP 0..6 + copy into frames_[parity])
@@ -1106,12 +1196,15 @@ void Lsfg4Engine::RecordAnalyzeFrame(VkCommandBuffer cmd, VkImageView cur_frame_
     }
 
     // Remaining prebuilt batched LSFG 4 analysis passes (Stages 1B, 2A+2B, 3A+3B+3C, 3D)
+    const auto& bpool = barrier_pool_[parity];
     uint32_t last_shader = 401u - kFirstId;
     for (const PassDispatch& pd : analyze_passes_[parity]) {
         if (pd.barrier_before) {
+            const VkImageMemoryBarrier* ib =
+                (pd.barrier_count > 0u) ? &bpool[pd.barrier_offset] : nullptr;
             ctx_->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+                                     0u, 0u, nullptr, 0u, nullptr, pd.barrier_count, ib);
         }
         const ShaderPipe& sp = pipes_[pd.shader_idx];
         if (pd.shader_idx != last_shader) {
@@ -1153,12 +1246,12 @@ void Lsfg4Engine::RecordSynthesize(VkCommandBuffer cmd, float t, VkImageView out
     w.pImageInfo = &out_info;
     ctx_->UpdateDescriptorSets(ctx_->device, 1u, &w, 0u, nullptr);
 
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                       VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    const auto& post = post_analyze_barriers_[parity];
     ctx_->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                             0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+                             0u, 0u, nullptr, 0u, nullptr,
+                             static_cast<uint32_t>(post.size()),
+                             post.empty() ? nullptr : post.data());
 
     const ShaderPipe& sp = pipes_[404u - kFirstId];
     ctx_->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sp.pipeline);
