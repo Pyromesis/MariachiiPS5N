@@ -164,6 +164,8 @@ def tester_identity(build, app):
 
 
 def check_variant(data, tester_sha256):
+    if b"/home/" in data or b"/Users/" in data:
+        raise ValueError("Build machine path in staged executable")
     if tester_sha256 is None:
         if b'"incident_clock":"monotonic"' in data or b"VerifyServerHandshake" in data:
             raise ValueError("Refusing a tester executable in the generic homebrew ZIP")

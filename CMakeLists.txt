@@ -71,7 +71,6 @@ set(MARIACHII_RUNTIME_PREFIX "" CACHE PATH "Optional replacement LLVM runtime in
 set(MARIACHII_PORTS_LIB "${MARIACHII_PORTS_PREFIX}/lib")
 set(MARIACHII_CURL_DIR "${CMAKE_SOURCE_DIR}/build/artwork-http/install"
     CACHE PATH "Home curl + mbedTLS prefix")
-set(MARIACHII_OPUS_LIB "${_mariachii_dev_deps}/lib/libopus.a")
 set(MARIACHII_OPUS_INC "${MARIACHII_OPUS_SRC}/include")
 
 include(ui/overlay_version.cmake)
@@ -270,6 +269,14 @@ if(MARIACHII_PUBLIC_BUILD)
     target_compile_definitions(mariachii-ps5 PRIVATE MARIACHII_PUBLIC_BUILD=1)
     include(platform/ps5/cmake/source-libraries.cmake)
 else()
+    # The cached audio archive may retain absolute paths in assertions.
+    # Use the same editable source as the public build, including hardening.
+    file(REAL_PATH "${MARIACHII_OPUS_SRC}" opus_source)
+    set(OPUS_PACKAGE_VERSION "0.0.0-a3f0ec02b3")
+    add_subdirectory("${opus_source}" external/opus EXCLUDE_FROM_ALL)
+    target_compile_options(opus PRIVATE "-ffile-prefix-map=${opus_source}=opus")
+    set(MARIACHII_OPUS_LIB opus)
+
     set(MARIACHII_ZBIC_ZSTD_DIR
         "${_mariachii_dev_deps}/cpm/zbic/11b08f2712264bbed731545085cbd9702096ceb7/src"
         CACHE PATH "Path to hexkyz/zstd zstd.c for ZBIC decompression")

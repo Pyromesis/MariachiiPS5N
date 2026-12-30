@@ -208,6 +208,14 @@ class SourcePackageTest(unittest.TestCase):
             with self.subTest(symbol=symbol), self.assertRaisesRegex(ValueError, "tester"):
                 check_public_symbols(f"0001 T mariachii::platform::tester::{symbol}(...)".encode())
 
+    def test_embedded_build_paths(self):
+        for prefix in (b"/home/", b"/Users/"):
+            data = b"\x7fELF\0" + prefix + b"builder/deps/decoder.c\0"
+            for digest in (None, sha256(data).hexdigest()):
+                with self.subTest(prefix=prefix, digest=digest), self.assertRaisesRegex(ValueError, "Build machine path"):
+                    package_homebrew.check_variant(data, digest)
+        package_homebrew.check_variant(b"\x7fELF\0opus/decoder.c\0", None)
+
     def test_private_dist_path(self):
         with patch.dict(os.environ, {"MARIACHII_DIST_DIR": ""}):
             self.assertEqual(package_homebrew.archive_path(), package_homebrew.ARCHIVE)
