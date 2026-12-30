@@ -28,7 +28,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/kit" dist
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/kit/Mariachii-Source.tar.gz" \
             "https://github.com/mihawk-99/PS5_Mariachii/releases/download/01.000.004/Mariachii-Source.tar.gz"
-          echo "3e6cc7b9ca66e273ccaef7dd31de8a7d449631030ce5e108943f6e1d35f482e  $RUNNER_TEMP/kit/Mariachii-Source.tar.gz" \
+          echo "3e6cc7b9ca66e273ccaaef7dd31de8a7d449631030ce5e108943f6e1d35f482e  $RUNNER_TEMP/kit/Mariachii-Source.tar.gz" \
             | sha256sum --check --strict
           tar -xzf "$RUNNER_TEMP/kit/Mariachii-Source.tar.gz" -C "$RUNNER_TEMP/kit"
           curl -fsSL --retry 3 -o dist/ps5-payload-sdk.zip \
