@@ -2287,10 +2287,6 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
         res.xfb = nullptr;
         res.tess = nullptr;
         res.vb_valid_mask = 0u;
-        if (__builtin_expect(res.has_vb_limits, 0)) {
-            res.has_vb_limits = false;
-            std::memset(res.vb_limit_bytes, 0, sizeof(res.vb_limit_bytes));
-        }
         draw_task_va = res.mesh_has_task ? vs_va : 0ull;
         draw_mesh_va = res.mesh_has_task ? te_va : vs_va;
         DrawMeshInfo* mi = draw_arenas_.AllocMesh();
@@ -2772,7 +2768,6 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
         }
         if (__builtin_expect(indirect_gva != 0, 0)) {
             res.has_vb_limits = true;
-            std::memset(res.vb_limit_bytes, 0, sizeof(res.vb_limit_bytes));
             for (uint32_t s = 0; s < vb_ms; ++s) {
                 const uint64_t va = cached_vb_gpu_va_[s];
                 if (va >= 0x100000ull) {
@@ -2790,9 +2785,6 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                     }
                 }
             }
-        } else if (__builtin_expect(res.has_vb_limits, 0)) {
-            res.has_vb_limits = false;
-            std::memset(res.vb_limit_bytes, 0, sizeof(res.vb_limit_bytes));
         }
     }
     const uint64_t tp_st0 = tp_ed0 ? platform::NowNs() : 0ull;

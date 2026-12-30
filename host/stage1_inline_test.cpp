@@ -16,6 +16,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <thread>
 #include <type_traits>
 
@@ -667,6 +668,21 @@ int main() {
             CHECK(parser->Stats().macro_calls == 8);
             CHECK(std::memcmp(guest.data() + address - base, wanted, sizeof(wanted)) == 0);
         }
+    }
+    // Exercise a newly allocated slot as well as a valid slot with its
+    // flag clear and stale tail bytes. Neither has any usable limits.
+    {
+        alignas(DrawResources) unsigned char slot[sizeof(DrawResources)];
+        std::memset(slot, 0xa5, sizeof(slot));
+        auto* dr = ::new (slot) DrawResources;
+        for (unsigned round = 0; round < 2; ++round) {
+            CHECK(!dr->has_vb_limits);
+            for (uint32_t limit : dr->vb_limit_bytes) CHECK(limit == 0u);
+            dr->vb_limit_bytes[3] = 0x1234;
+            dr->~DrawResources();
+            dr = ::new (slot) DrawResources;
+        }
+        dr->~DrawResources();
     }
     // Reused DrawResources slots across frames must never retain stale vb_limit_bytes
     // when Stage1 emits a non-indirect draw (has_vb_limits = false). Otherwise a later

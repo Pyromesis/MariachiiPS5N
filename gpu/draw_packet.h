@@ -251,13 +251,15 @@ struct DrawVbSnapshot {
     uint32_t ib_len = 0u;               // byte length captured for IB
 };
 
-// Compact per-draw bound Switch 2 resources (512B, 64B cache-line aligned; trivially default-constructible).
+// Compact per-draw bound Switch 2 resources (512B, 64B cache-line aligned; trivially copyable).
 // Stage 1 writes only active fields (zero per-draw memset!), and shares immutable
 // DrawRenderState (~98.4% hit) and DrawCbufBlock (~43% hit) via pointer-stable arenas.
 // CL 0..1 (bytes 0..127) pack 100% of Stage-2 direct-draw reads + host_vb_off[0..5]
 // so RecordPassDraws hits only 2 prefetched cache lines instead of 4+ scattered lines.
 struct alignas(64) DrawResources {
-    DrawResources() noexcept {}
+    // A later preflight may fill just a subset of these limits. Never read
+    // the prior occupant's flag or inherit its inactive stream lengths.
+    DrawResources() noexcept : has_vb_limits(false), vb_limit_bytes{} {}
     // --- Cache Line 0 (64 bytes): Stage-2 hot direct-draw header ---
     DrawCbufBlock* cbufs;            // compact bound constant buffers (may be nullptr if none)
     const DrawRenderState* state;    // immutable render/pipeline/dynamic state (nullptr -> default)
