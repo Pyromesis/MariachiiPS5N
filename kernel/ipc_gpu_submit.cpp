@@ -1518,8 +1518,8 @@ void IpcHle::PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user
 }
 
 bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
-    // Keep translations on kPrefixLane. A spare worker may preassign
-    // geometry slots from an older completed batch using host metadata only.
+    // The renderer predicts the next batch. Idle workers can consume
+    // the previous one without waiting for the parser or reading guest RAM.
     cpu_trace::Span task(cpu_trace::Work::Preflight);
     if (!preflight_ || !geometry_ || !preflight_->pass_count ||
         (dbg_state_ && dbg_state_->req_mframe.load(std::memory_order_acquire))) return false;
@@ -1566,19 +1566,28 @@ bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
         for (auto i = first; i < end; ++i) {
             if (i == 0) {
                 PrepareVertices<true>(b.first, b.end, 0, b.ctx);
-            } else {
+            } else if (i == 1) {
                 const auto* predictions = b.ctx->plan->candidates;
                 b.geometry->AppendPrefix(b.prior, [predictions](size_t di) {
                     return predictions[di].geometry && predictions[di].pid != 0u;
                 });
+            } else {
+                auto& prior = *b.ctx->plan;
+                const auto* ipc = b.ctx->ipc;
+                prior.constants.AppendBatch(b.first, gpu::Stage1FrontEnd::kBatchDraws,
+                    b.ctx->input.resources, prior.candidates,
+                    [ipc](uint32_t pid) { return ipc->recorder_->FindPipelineById(pid); },
+                    [ipc](uint64_t gva, uint32_t bytes) -> uint64_t {
+                        uint64_t span = 0;
+                        const auto cpu = ipc->TranslateGpuVaSpanTS(gva, &span, kConstantLane);
+                        return span >= bytes && cpu >= 0x100000ull && cpu <= 0x4000000000ull - bytes ? cpu : 0;
+                    });
             }
         }
     };
     // Never wait for a parser readback. The seal will handle any backlog.
-    if (batch.prior <= geometry_->prefix || geometry_->overflow ||
-        !recorder_->TryRunParallelForExact(2, 2, prepare, &batch)) {
+    if (!batch.first || !recorder_->TryRunParallelForExact(3, 3, prepare, &batch))
         prepare(0, 1, 0, &batch);
-    }
     plan.planned = input.count;
     plan.elapsed_ns += platform::NowNs() - begin;
     return input.count < requested;

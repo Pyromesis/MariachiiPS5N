@@ -1462,11 +1462,12 @@ private:
     mutable GpuVaMap gpu_tlb_[4096]{};
     mutable GpuVaMap ipc_gpu_tlb_[512]{};
     mutable uint64_t ipc_gpu_tlb_seen_epoch_ = 0;
-    // Completed-slot readback may dispatch all four workers while the
-    // renderer translates a prefix. Keep their span caches independent.
+    // Completed-slot readback, vertex preflight and deferred binding
+    // preflight must never share a writable translation cache.
     static constexpr uint32_t kPrefixLane = 4u;
-    mutable GpuVaMap worker_tlb_[kPrefixLane + 1][4096]{};
-    mutable uint64_t worker_tlb_epoch_[kPrefixLane + 1]{};
+    static constexpr uint32_t kConstantLane = 5u;
+    mutable GpuVaMap worker_tlb_[kConstantLane + 1][4096]{};
+    mutable uint64_t worker_tlb_epoch_[kConstantLane + 1]{};
     static constexpr size_t kSemRegionTableSize = 16384;
     static constexpr size_t kSemDirectTableSize = 2048;
     static constexpr uint64_t kSemRegionTombstone = 2ull;

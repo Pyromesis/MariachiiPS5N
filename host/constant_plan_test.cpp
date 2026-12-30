@@ -110,6 +110,39 @@ int main() {
         CHECK(size == sizeof(bytes));
         CHECK(dr[1].CbufGpuVa(0, 0) == 0x20000000ull && dr[1].CbufGpuVa(1, 1) == 0x20000000ull + 256);
     }
+    // The binding worker may miss a batch and resume later. Never examine
+    // unpublished candidates or claim a block promoted by the producer.
+    {
+        arenas.Reset();
+        plan->Begin();
+        for (uint32_t i = 0; i < 3; ++i) Bind(arenas, dr[i], i);
+        struct Prediction { uint32_t pid; };
+        Prediction candidates[]{{1}, {1}, {0}};
+        uint32_t lookups = 0;
+        auto find = [&](uint32_t pid) {
+            ++lookups;
+            CHECK(pid == 1);
+            return &shader;
+        };
+        plan->AppendBatch(1, 256, dr, candidates, find, translate);
+        CHECK(plan->draws == 1 && plan->count == 2 && lookups == 1);
+        plan->AppendBatch(3, 0, dr, candidates, find, translate);
+        CHECK(plan->draws == 1 && lookups == 1);
+        dr[1].cbufs->Entry(0, 0).host_va = 0x300000u;
+        __atomic_store_n(&dr[1].cbufs->valid_mask[0], 1u, __ATOMIC_RELEASE);
+        plan->AppendBatch(3, 1, dr, candidates, find, translate);
+        CHECK(plan->draws == 2 && plan->count == 3 && lookups == 2);
+        CHECK(plan->refs[2].stage == 1 && plan->refs[2].binding == 1);
+        auto forbidden = [](const auto&, uint8_t*) { std::abort(); };
+        auto fail = [](uint32_t, void**, uint64_t*) { return false; };
+        CHECK(!plan->Apply(2, 1, dr[2], fail, forbidden));
+        plan->AppendBatch(3, 256, dr, candidates, find, translate);
+        CHECK(plan->draws == 3 && plan->ranges[2].pipeline == 0 && lookups == 2);
+        plan->Begin();
+        candidates[2].pid = 1;
+        plan->AppendBatch(3, 256, dr, candidates, find, translate);
+        CHECK(plan->count == 5 && plan->unique == 2 && lookups == 3);
+    }
     // Neither a failed reservation nor an unfinished peer should block fallback.
     arenas.Reset();
     plan->epoch = UINT32_MAX;

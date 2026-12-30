@@ -240,12 +240,6 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         }
         if constexpr (Early) {
             candidate = {pid, gpu::IndexPlan::kNone, vs_uses_vid, false};
-            plan.constants.Append(di, dr, pid, ctx->ipc->recorder_->FindPipelineById(pid),
-                                  [&](uint64_t gva, uint32_t bytes) -> uint64_t {
-                uint64_t span = 0;
-                const auto cpu = ctx->ipc->TranslateGpuVaSpanTS(gva, &span, kPrefixLane);
-                return span >= bytes && cpu >= 0x100000ull && cpu <= 0x4000000000ull - bytes ? cpu : 0;
-            });
             if (!pid || !have_pc) continue;
         } else {
             ctx->output[di].pipeline_id = pid;

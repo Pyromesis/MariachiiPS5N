@@ -111,6 +111,24 @@ struct ConstantPlan {
         count = cursor;
     }
 
+    // Consume only completed predictions. A missed worker reservation can
+    // leave a tail, which Apply handles through its normal fallback.
+    template<class Candidate, class Lookup, class Translate>
+    void AppendBatch(uint32_t published, uint32_t budget, const DrawResources* resources,
+                     const Candidate* candidates, Lookup lookup, Translate translate) {
+        const uint32_t end = published < kDraws ? published : kDraws;
+        uint32_t previous = 0;
+        decltype(lookup(0u)) pipeline = nullptr;
+        for (uint32_t di = draws; di < end && budget; ++di, --budget) {
+            const uint32_t pid = candidates[di].pid;
+            if (pid != previous) {
+                pipeline = pid ? lookup(pid) : nullptr;
+                previous = pid;
+            }
+            Append(di, resources[di], pid, pipeline, translate);
+        }
+    }
+
     // Each worker patches only its own draws (and unique DrawCbufBlock owners). A published
     // destination is an address, not a completion flag. Bytes are consumed after the join.
     template<class Allocate, class Copy>

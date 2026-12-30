@@ -787,7 +787,7 @@ bool IpcHle::TranslateGpuVaFullSpanIpc(uint64_t gpu_va, uint64_t* out_base, uint
 }
 
 uint64_t IpcHle::TranslateGpuVaSpanTS(uint64_t gpu_va, uint64_t* out_contig, uint32_t worker_id) const {
-    const uint32_t wid = worker_id == kPrefixLane ? kPrefixLane : (worker_id & 3u);
+    const uint32_t wid = worker_id <= kConstantLane ? worker_id : (worker_id & 3u);
     const uint64_t ep = gpu_tlb_epoch_.load(std::memory_order_acquire);
     if (ep != worker_tlb_epoch_[wid]) {
         std::fill(std::begin(worker_tlb_[wid]), std::end(worker_tlb_[wid]), GpuVaMap{});
