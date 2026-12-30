@@ -891,6 +891,18 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
                             const bool uniform = n <= same_dirty_span_[method];
                             if (uniform && !reg_dirty_bits_[method]) {
                                 std::memcpy(dst, src, n * sizeof(uint32_t));
+                            } else if (method >= kM3dVertexStreamBase &&
+                                       method + n <= kM3dVertexStreamBase + kMaxVbStreams * 4u) {
+                                // Packed stream packets often change only addresses. Mark
+                                // exactly the changed lanes, as for short packets, so the
+                                // emitter can retain its stride and divisor cache.
+                                uint32_t mask = 0u;
+                                for (size_t k = 0; k < n; ++k) {
+                                    const auto v = src[k];
+                                    mask |= dst[k] != v ? reg_dirty_bits_[method + k] : 0u;
+                                    dst[k] = v;
+                                }
+                                jit_ctx_.state_dirty_mask |= mask;
                             } else {
                                 uint32_t diff = 0u;
                                 for (size_t k = 0; k < n; ++k) diff |= dst[k] ^ src[k];

@@ -49,6 +49,13 @@ struct Stage1MacroTest {
     static uint32_t Reg(const Stage1FrontEnd& f, uint32_t m) { return f.regs_[m]; }
 };
 struct Stage1VbTest {
+    static void ClearDirty(Stage1FrontEnd& f) { f.jit_ctx_.state_dirty_mask = 0u; }
+    static bool AddressDirty(const Stage1FrontEnd& f) {
+        return (f.jit_ctx_.state_dirty_mask & f.kDirtyVbAddr) != 0;
+    }
+    static bool LayoutDirty(const Stage1FrontEnd& f) {
+        return (f.jit_ctx_.state_dirty_mask & f.kDirtyVtxLayout) != 0;
+    }
     static bool May(const Stage1FrontEnd& f, uint64_t g) { return f.MayUnregVbOverlap(g, g + 1); }
     static void Write(Stage1FrontEnd& f, uint64_t g) { f.PreSnapshotOverlappingVbRanges(g, 4); }
     static void Mark(Stage1FrontEnd& f, uint64_t g, uint64_t len, uint32_t stream = 0) {
@@ -686,6 +693,35 @@ void CheckDrawCapacityOver16K() {
     CHECK(draws.size() == kTargetDraws);
     std::fprintf(stderr, "draw capacity >16k OK: draws=%zu cap=%u\n",
                  draws.size(), mariachii::gpu::Stage1FrontEnd::kDrawCapacity);
+}
+
+void CheckStreamChanges() {
+    using Probe = Stage1VbTest;
+    auto f = std::make_unique<Stage1FrontEnd>();
+    f->Init(nullptr, 16);
+    f->BeginFrame();
+    const uint32_t setup[]{Packet(0, 1), 0xc797, Packet(0x49, 1), 1};
+    f->ProcessPushbuffer(setup, std::size(setup));
+    uint32_t streams[]{Packet(0x700, 12), 0x1010u, 1u, 0x220000u, 1u,
+        0x1020u, 2u, 0x330000u, 2u, 0x1040u, 3u, 0x440000u, 3u};
+    auto send = [&] { Probe::ClearDirty(*f); f->ProcessPushbuffer(streams, std::size(streams)); };
+    send();
+    CHECK(Probe::LayoutDirty(*f) && Probe::AddressDirty(*f));
+    send();
+    CHECK(!Probe::LayoutDirty(*f) && !Probe::AddressDirty(*f));
+    streams[2] += 1;
+    streams[11] += 24;
+    send();
+    CHECK(!Probe::LayoutDirty(*f) && Probe::AddressDirty(*f));
+    CHECK(Stage1MacroTest::Reg(*f, 0x701) == 2 && Stage1MacroTest::Reg(*f, 0x70a) == 0x440018);
+    streams[8] += 1;
+    send();
+    CHECK(Probe::LayoutDirty(*f) && !Probe::AddressDirty(*f));
+    streams[1] ^= 8u;
+    streams[7] += 64;
+    send();
+    CHECK(Probe::LayoutDirty(*f) && Probe::AddressDirty(*f));
+    f->EndFrame();
 }
 
 void CheckUnregisteredVbSpans() {
@@ -2127,6 +2163,7 @@ int main(int argc, char** argv) {
     CheckZetaFormatStencil();
     CheckMultiLayerClearSurface();
     CheckDrawCapacityOver16K();
+    CheckStreamChanges();
     CheckUnregisteredVbSpans();
     CheckFoldedInstancedVbBloomHash();
     CheckAmpereDmaPitchToBlNativeOrder();
