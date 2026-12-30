@@ -76,7 +76,13 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
     const uint32_t tlb_lane = Early ? kPrefixLane : wid;
     const uint32_t w = wid & 3u;
     auto* ib_cache = plan.indices[w];
-    uint64_t last_vb_span_gva = 0, last_vb_span_end = 0, last_vb_span_cpu = 0;
+    gpu::VertexSpanCache vb_spans;
+    const auto translate_vb = [&](uint64_t gva, uint64_t* span) {
+        return vb_spans.Lookup(gva, span, ctx->ipc->gpu_tlb_epoch_.load(std::memory_order_acquire),
+                               [&](uint64_t address, uint64_t* out) {
+            return ctx->ipc->TranslateGpuVaSpanTS(address, out, tlb_lane);
+        });
+    };
     uint64_t last_ib_span_gva = 0, last_ib_span_end = 0, last_ib_span_cpu = 0;
     uint64_t dummy_c = 0;
     const bool dyn13 = ctx->dyn13;
@@ -402,8 +408,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         // shrinks typical multi-MiB shared VBs down to just the drawn submesh [min_v .. max_v] (3x+ less VRAM/copy!).
         int32_t vb_bias = 0;
         int32_t cand_bias = 0;
-        uint64_t bias_cpu[gpu::kMaxVbStreams]{};
-        uint64_t bias_span[gpu::kMaxVbStreams]{};
+        uint64_t bias_cpu[gpu::kMaxVbStreams];
+        uint64_t bias_span[gpu::kMaxVbStreams];
+        uint64_t bias_epoch = 0;
         uint16_t bias_cached_mask = 0u;
         if ((!vs_uses_vid || pid == 0) && dr.indexed && dr.indirect_gpu_va == 0 &&
             dr.hle_bv_off == UINT32_MAX && ib_has_minmax && dr.vb_valid_mask != 0 &&
@@ -411,20 +418,15 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             const int64_t smin = static_cast<int64_t>(dr.base_vertex) + static_cast<int64_t>(ib_mn);
             if (smin >= 256 && smin <= 0x3FFFFFFFll && static_cast<uint64_t>(smin) < mv) {
                 bool bias_ok = true;
+                bias_epoch = ctx->ipc->gpu_tlb_epoch_.load(std::memory_order_acquire);
                 uint32_t vm_chk = dr.vb_valid_mask & static_cast<uint16_t>(~st.vb_instanced_mask);
                 while (vm_chk != 0) {
                     const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm_chk));
                     vm_chk &= vm_chk - 1u;
                     const uint64_t boff = static_cast<uint64_t>(smin) * st.vb_stride[s];
                     const uint64_t qgva = dr.vb_gpu_va[s] + boff;
-                    if (qgva >= last_vb_span_gva && qgva < last_vb_span_end) {
-                        bias_cpu[s] = last_vb_span_cpu + (qgva - last_vb_span_gva);
-                        bias_span[s] = last_vb_span_end - qgva;
-                        bias_cached_mask |= static_cast<uint16_t>(1u << s);
-                        continue;
-                    }
                     uint64_t sp = 0;
-                    const uint64_t c = ctx->ipc->TranslateGpuVaSpanTS(qgva, &sp, tlb_lane);
+                    const uint64_t c = translate_vb(qgva, &sp);
                     if (c < 0x100000ull || c >= 0x4000000000ull) {
                         bias_ok = false;
                         break;
@@ -432,11 +434,6 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                     bias_cpu[s] = c;
                     bias_span[s] = sp;
                     bias_cached_mask |= static_cast<uint16_t>(1u << s);
-                    if (sp > 0) {
-                        last_vb_span_gva = qgva;
-                        last_vb_span_end = qgva + sp;
-                        last_vb_span_cpu = c;
-                    }
                 }
                 if (bias_ok) {
                     if (!vs_uses_vid) vb_bias = static_cast<int32_t>(smin);
@@ -458,22 +455,12 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             const uint64_t vgva = dr.vb_gpu_va[s] + bias_elems * st.vb_stride[s];
             uint64_t cpu_va;
             uint64_t vb_contig;
-            if (!is_inst && vb_bias > 0 && (bias_cached_mask & (1u << s)) != 0u) {
+            if (!is_inst && vb_bias > 0 && (bias_cached_mask & (1u << s)) != 0u &&
+                bias_epoch == ctx->ipc->gpu_tlb_epoch_.load(std::memory_order_acquire)) {
                 cpu_va = bias_cpu[s];
                 vb_contig = bias_span[s];
-            } else if (vgva >= last_vb_span_gva && vgva < last_vb_span_end) {
-                cpu_va = last_vb_span_cpu + (vgva - last_vb_span_gva);
-                vb_contig = last_vb_span_end - vgva;
             } else {
-                uint64_t cspan = 0;
-                const uint64_t m = ctx->ipc->TranslateGpuVaSpanTS(vgva, &cspan, tlb_lane);
-                cpu_va = m;
-                vb_contig = cspan;
-                if (m >= 0x100000ull && m < 0x4000000000ull && cspan > 0) {
-                    last_vb_span_gva = vgva;
-                    last_vb_span_end = vgva + cspan;
-                    last_vb_span_cpu = m;
-                }
+                cpu_va = translate_vb(vgva, &vb_contig);
             }
             if (cpu_va >= 0x100000ull && cpu_va < 0x4000000000ull) {
                 const uint32_t vblim = dr.has_vb_limits ? dr.vb_limit_bytes[s] : 0u;
@@ -516,16 +503,8 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                     if (sub_off == 0ull) {
                         blk_cpu = cpu_va;
                         blk_span = vb_contig;
-                    } else if (gva_blk >= last_vb_span_gva && gva_blk < last_vb_span_end) {
-                        blk_cpu = last_vb_span_cpu + (gva_blk - last_vb_span_gva);
-                        blk_span = last_vb_span_end - gva_blk;
                     } else {
-                        blk_cpu = ctx->ipc->TranslateGpuVaSpanTS(gva_blk, &blk_span, tlb_lane);
-                        if (blk_cpu >= 0x100000ull && blk_cpu < 0x4000000000ull && blk_span > 0) {
-                            last_vb_span_gva = gva_blk;
-                            last_vb_span_end = gva_blk + blk_span;
-                            last_vb_span_cpu = blk_cpu;
-                        }
+                        blk_cpu = translate_vb(gva_blk, &blk_span);
                     }
                     if (blk_cpu >= 0x100000ull && blk_cpu + sub_off == cpu_va &&
                         blk_span >= sub_off + vbytes) {

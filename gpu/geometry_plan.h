@@ -68,6 +68,52 @@ inline uint64_t ComputeStreamUploadBytes(uint32_t stride,
     return vbytes;
 }
 
+// One per preflight lane and invocation. Timestamps preserve MRU order
+// without shifting whole spans as a draw alternates between streams.
+class VertexSpanCache {
+    struct Span {
+        uint64_t gva, length, cpu, last;
+    };
+    Span spans_[4]{};
+    uint64_t epoch_ = 0;
+    uint64_t clock_ = 0;
+
+public:
+    template<class Translate>
+    uint64_t Lookup(uint64_t gva, uint64_t* contiguous, uint64_t epoch, Translate translate) {
+        if (__builtin_expect(epoch != epoch_, 0)) {
+            for (auto& entry : spans_) entry = {};
+            epoch_ = epoch;
+        }
+        for (auto& entry : spans_) {
+            const uint64_t offset = gva - entry.gva;
+            if (offset < entry.length) {
+                entry.last = ++clock_;
+                *contiguous = entry.length - offset;
+                return entry.cpu + offset;
+            }
+        }
+        const uint64_t cpu = translate(gva, contiguous);
+        const uint64_t length = *contiguous;
+        if (cpu < 0x100000ull || cpu >= 0x4000000000ull || length == 0 ||
+            length > UINT64_MAX - gva || length > 0x4000000000ull - cpu) return cpu;
+
+        Span* oldest = spans_;
+        for (auto& entry : spans_) {
+            // A later aligned block probe can cover the entire original
+            // unaligned tail. Keep both lookups in a single slot.
+            if (entry.length && entry.gva >= gva && entry.gva + entry.length == gva + length &&
+                entry.cpu == cpu + (entry.gva - gva)) {
+                oldest = &entry;
+                break;
+            }
+            if (entry.last < oldest->last) oldest = &entry;
+        }
+        *oldest = {gva, length, cpu, ++clock_};
+        return cpu;
+    }
+};
+
 struct SpanCache1 {
     uint64_t last_gva = 0ull;
     uint64_t last_end = 0ull;

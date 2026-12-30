@@ -20,9 +20,61 @@ void ExpectEq(uint64_t got, uint64_t want, const char* label) {
     }
 }
 
+void TestVertexSpanCache() {
+    constexpr uint64_t base = 0x200000u;
+    for (unsigned streams = 2; streams <= 4; ++streams) {
+        mariachii::gpu::VertexSpanCache cache;
+        uint64_t delta = 0x400000u, epoch = 5u, remaining = 0;
+        unsigned calls = 0;
+        auto translate = [&](uint64_t g, uint64_t* size) {
+            ++calls;
+            *size = 0x10000u - (g & 0xffffu);
+            return g + delta;
+        };
+        auto lookup = [&](uint64_t g) {
+            ExpectEq(cache.Lookup(g, &remaining, epoch, translate), g + delta, "stream_mapping");
+            ExpectEq(remaining, 0x10000u - (g & 0xffffu), "stream_contiguous");
+        };
+        for (unsigned draw = 0; draw < 128; ++draw) {
+            for (unsigned s = 0; s < streams; ++s) lookup(base + s * 0x10000u + 16u + draw);
+        }
+        ExpectEq(calls, streams, "alternating_streams");
+        for (unsigned s = 0; s < streams; ++s) lookup(base + s * 0x10000u);
+        for (unsigned s = 0; s < streams; ++s) lookup(base + s * 0x10000u + 0xffffu);
+        ExpectEq(calls, 2 * streams, "aligned_block_covers_tail");
+        if (streams == 4) {
+            lookup(base);
+            lookup(base + 0x40000u);
+            lookup(base);
+            ExpectEq(calls, 9, "recent_survives_fifth_stream");
+            lookup(base + 0x10000u);
+            ExpectEq(calls, 10, "oldest_evicted");
+        }
+        ++epoch;
+        delta += 0x100000u;
+        const auto before = calls;
+        for (unsigned s = 0; s < streams; ++s) lookup(base + s * 0x10000u + 32u);
+        ExpectEq(calls - before, streams, "remap_drops_all_streams");
+    }
+    mariachii::gpu::VertexSpanCache cache;
+    uint64_t remaining;
+    unsigned calls = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        for (auto g : {0ull, 1ull, 2ull, UINT64_MAX - 3ull}) {
+            cache.Lookup(g, &remaining, 0, [&](uint64_t address, uint64_t* span) -> uint64_t {
+                ++calls;
+                *span = address == 1 ? 0 : 16;
+                return address == 0 ? 0 : address == 2 ? 0x3fffffffffull : 0x100000ull;
+            });
+        }
+    }
+    ExpectEq(calls, 8, "no_unmapped_empty_or_wrapped_entries");
+}
+
 } // namespace
 
 int main() {
+    TestVertexSpanCache();
     using mariachii::gpu::ComputeStreamUploadBytes;
 
     // 1. Instanced stream on huge vertex buffer (must NOT inflate by mv = 1,000,000!)
@@ -149,6 +201,6 @@ int main() {
     }
 
     if (g_fails != 0) return 1;
-    std::printf("vertex-preflight-test: PASS (19 cases)\n");
+    std::printf("vertex-preflight-test: PASS\n");
     return 0;
 }
