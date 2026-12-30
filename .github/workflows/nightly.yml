@@ -34,7 +34,6 @@ env:
   SOURCE_KIT_TAG: "01.000.004"
   PS5_MESA_REPO: "https://github.com/mihawk-99/PS5_Mesa.git"
   PS5_MESA_BRANCH: "main"
-  KEEP_NIGHTLY_RELEASES: "15"
 
 jobs:
   nightly-ps5:
@@ -226,39 +225,3 @@ jobs:
               --prerelease \
               --latest=false
           fi
-
-      - name: Prune Older Nightly Pre-Releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 - <<'PYEOF'
-          import json
-          import os
-          import subprocess
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          keep = int(os.environ.get("KEEP_NIGHTLY_RELEASES", "15"))
-          current_tag = os.environ["TAG_NAME"]
-
-          raw = subprocess.check_output(
-              ["gh", "api", f"repos/{repo}/releases?per_page=100"],
-              text=True,
-          )
-          releases = json.loads(raw)
-          nightlies = [
-              r for r in releases
-              if r.get("prerelease") and str(r.get("tag_name", "")).startswith("nightly-")
-          ]
-          nightlies.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-
-          for old in nightlies[keep:]:
-              tag = old["tag_name"]
-              if tag == current_tag:
-                  continue
-              print(f"Pruning old nightly pre-release: {tag}")
-              subprocess.run(
-                  ["gh", "release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"],
-                  check=False,
-              )
-          PYEOF
