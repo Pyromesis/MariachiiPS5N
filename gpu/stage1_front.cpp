@@ -264,13 +264,7 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
     last_fold_vb_count_ = 0u;
     unsnapped_vb_cursor_ = 0u;
     vb_ranges_registered_up_to_ = 0u;
-    std::memset(vb_unreg_bloom_, 0, sizeof(vb_unreg_bloom_));
-    if (++vb_unreg_epoch_ == 0u) {
-        std::memset(vb_unreg_mb_cache_, 0, sizeof(vb_unreg_mb_cache_));
-        vb_unreg_epoch_ = 1u;
-    }
-    vb_unreg_min_gva_ = UINT64_MAX;
-    vb_unreg_max_end_ = 0ull;
+    ResetUnregVb();
     std::memset(active_vb_bloom_, 0, sizeof(active_vb_bloom_));
     if (++vb_bloom_span_epoch_ == 0u) {
         std::memset(last_vb_bloom_span_, 0, sizeof(last_vb_bloom_span_));
@@ -3496,14 +3490,7 @@ void Stage1FrontEnd::BeginFrame(uint32_t frame_slot) {
     last_vbr_end_ = 0ull;
     unsnapped_vb_cursor_ = 0u;
     vb_ranges_registered_up_to_ = 0u;
-    std::memset(vb_unreg_bloom_, 0, sizeof(vb_unreg_bloom_));
-    if (++vb_unreg_epoch_ == 0u) {
-        std::memset(vb_unreg_mb_cache_, 0, sizeof(vb_unreg_mb_cache_));
-        vb_unreg_epoch_ = 1u;
-    }
-    vb_unreg_min_gva_ = UINT64_MAX;
-    vb_unreg_max_end_ = 0ull;
-    MarkCachedVbsUnregCoarse();
+    ResetUnregVb();
     if (++vb_ib_frame_epoch_ == 0u) {
         std::memset(vb_ib_max_cache_, 0, sizeof(vb_ib_max_cache_));
         ClearDmaReadCache();

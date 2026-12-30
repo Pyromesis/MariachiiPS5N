@@ -557,44 +557,53 @@ private:
     }
     [[gnu::noinline]] void ExpandFoldedInstancedVbRanges();
     [[gnu::noinline]] void PreSnapshotOverlappingVbRangesSlow(uint64_t dst_gva, uint64_t len);
-    inline void MarkUnregVbCoarse(uint64_t gva) {
-        if (__builtin_expect(gva < 0x100000ull, 0)) return;
-        const uint64_t mb = gva >> 20;
-        auto& ms = vb_unreg_mb_cache_[mb & 63u];
-        if (__builtin_expect(ms.epoch == vb_unreg_epoch_ && ms.mb == mb, 1)) return;
-        ms = {mb, vb_unreg_epoch_, 0u};
-        const uint64_t lo = mb << 20;
-        const uint64_t hi = (mb <= (UINT64_MAX >> 20) - 17ull) ? ((mb + 17ull) << 20) : UINT64_MAX;
-        if (lo < vb_unreg_min_gva_) vb_unreg_min_gva_ = lo;
-        if (hi > vb_unreg_max_end_) vb_unreg_max_end_ = hi;
-        for (uint64_t m = mb; m <= mb + 16ull; ++m) {
-            const uint32_t h = static_cast<uint32_t>(m & 4095u);
-            vb_unreg_bloom_[h >> 6] |= (1ull << (h & 63u));
-        }
+    // Each word covers 16 MiB in 256 KiB pages. Registered ranges are capped
+    // at 16 MiB, so an unaligned span touches at most two words.
+    static constexpr uint32_t UnregWord(uint64_t group) {
+        return (group ^ (group >> 8)) & 255u;
     }
-    inline void MarkCachedVbsUnregCoarse() {
-        uint32_t vm = cached_vb_valid_mask_;
-        while (vm != 0u) {
-            const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
-            vm &= vm - 1u;
-            MarkUnregVbCoarse(cached_vb_gpu_va_[s]);
+    inline void ResetUnregVb() {
+        vb_unreg_summary_ = 0;
+        vb_unreg_last_ = UINT64_MAX;
+        vb_unreg_fold_mask_ = 0;
+        std::memset(vb_unreg_bloom_, 0, sizeof(vb_unreg_bloom_));
+    }
+    inline void MarkUnregVb(uint64_t gva, uint64_t bytes) {
+        if (__builtin_expect(gva < 0x100000ull || !bytes || bytes > kMaxSnapshotSpan || gva > UINT64_MAX - bytes, 0)) return;
+        const uint64_t first = gva >> 18, last = (gva + bytes - 1) >> 18;
+        const uint64_t key = (first << 7) | (last - first);
+        if (key == vb_unreg_last_) return;
+        vb_unreg_last_ = key;
+        const uint32_t a = UnregWord(first >> 6), b = UnregWord(last >> 6);
+        const uint64_t left = UINT64_MAX << (first & 63), right = UINT64_MAX >> (63 - (last & 63));
+        vb_unreg_summary_ |= 1ull << (a & 63);
+        if (__builtin_expect((first >> 6) == (last >> 6), 1)) {
+            vb_unreg_bloom_[a] |= left & right;
+        } else {
+            vb_unreg_summary_ |= 1ull << (b & 63);
+            vb_unreg_bloom_[a] |= left;
+            vb_unreg_bloom_[b] |= right;
         }
     }
     inline bool MayUnregVbOverlap(uint64_t dst_gva, uint64_t dst_end) const {
-        if (__builtin_expect(dst_end <= vb_unreg_min_gva_ || dst_gva >= vb_unreg_max_end_, 1)) return false;
-        const uint64_t mb0 = dst_gva >> 20;
-        const uint64_t mb1 = (dst_end - 1ull) >> 20;
-        if (__builtin_expect(mb1 - mb0 >= 64ull, 0)) return true;
-        for (uint64_t m = mb0; m <= mb1; ++m) {
-            const uint32_t h = static_cast<uint32_t>(m & 4095u);
-            if (((vb_unreg_bloom_[h >> 6] >> (h & 63u)) & 1ull) != 0ull) return true;
+        if (dst_end <= dst_gva) return false;
+        const uint64_t first = dst_gva >> 18, last = (dst_end - 1) >> 18;
+        const uint32_t a = UnregWord(first >> 6);
+        if (__builtin_expect((first >> 6) == (last >> 6), 1)) {
+            if (!(vb_unreg_summary_ & (1ull << (a & 63)))) return false;
+            return (vb_unreg_bloom_[a] & (UINT64_MAX << (first & 63)) &
+                    (UINT64_MAX >> (63 - (last & 63)))) != 0;
         }
-        return false;
+        if ((last >> 6) - (first >> 6) > 1) return true;
+        return (vb_unreg_bloom_[a] & (UINT64_MAX << (first & 63))) ||
+               (vb_unreg_bloom_[UnregWord(last >> 6)] & (UINT64_MAX >> (63 - (last & 63))));
     }
+    void MarkFoldedUnregVbs();
     inline void PreSnapshotOverlappingVbRanges(uint64_t dst_gva, uint64_t len) {
         if (__builtin_expect(draws_.empty() || len == 0ull || dst_gva < 0x100000ull, 1)) return;
         const uint64_t dst_end = (dst_gva <= UINT64_MAX - len) ? (dst_gva + len) : UINT64_MAX;
         const size_t n = (draws_.size() < draw_resources_.size()) ? draws_.size() : draw_resources_.size();
+        if (__builtin_expect(vb_unreg_fold_mask_ != 0, 0)) MarkFoldedUnregVbs();
         if (vb_ranges_registered_up_to_ < n && MayUnregVbOverlap(dst_gva, dst_end)) {
             EnsureVbRangesRegisteredSlow(n);
         }
@@ -751,13 +760,13 @@ private:
     uint32_t vb_ib_frame_epoch_ = 0u;
     uint32_t unsnapped_vb_cursor_ = 0u;
     uint32_t vb_ranges_registered_up_to_ = 0u;
-    struct VbUnregMbSlot { uint64_t mb; uint32_t epoch; uint32_t pad; };
-    VbUnregMbSlot vb_unreg_mb_cache_[64]{};
-    uint64_t vb_unreg_bloom_[64]{}; // 4096-bit 1 MiB conservative bloom over unregistered VB/IB ranges
-    uint64_t vb_unreg_min_gva_ = UINT64_MAX;
-    uint64_t vb_unreg_max_end_ = 0ull;
-    uint32_t vb_unreg_epoch_ = 1u;
-    uint64_t active_vb_bloom_[1024]{}; // 65536-bit 4 KiB page bloom for fast non-overlapping write rejection
+    static constexpr uint64_t kMaxSnapshotSpan = 16ull * 1024 * 1024;
+    uint64_t vb_unreg_last_ = UINT64_MAX;
+    uint64_t vb_unreg_summary_ = 0;
+    uint32_t vb_unreg_instances_ = 0;
+    uint32_t vb_unreg_fold_mask_ = 0;
+    uint64_t vb_unreg_bloom_[256]{};
+    uint64_t active_vb_bloom_[1024]{}; // 16 KiB pages
     uint64_t active_vb_min_gva_ = UINT64_MAX;
     uint64_t active_vb_max_end_ = 0ull;
     uint32_t last_fold_vb_begin_ = 0u;
@@ -1594,6 +1603,7 @@ private:
 #ifdef MARIACHII_HOST_BUILD
     friend struct Stage1SemaphoreTest;
     friend struct Stage1MacroTest;
+    friend struct Stage1VbTest;
 #endif
     struct SemEntry {
         uint64_t addr = 0;

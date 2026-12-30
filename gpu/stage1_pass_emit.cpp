@@ -228,6 +228,51 @@ void Stage1FrontEnd::IndexVbRangePages(uint64_t gva, uint64_t end_gva, uint32_t 
     }
 }
 
+namespace {
+struct VbSpan {
+    uint64_t bytes;
+    uint8_t exact = 1;
+};
+
+inline VbSpan DrawVbSpan(const DrawResources& res, const DrawPacket& pkt, uint32_t s) {
+    const auto& st = res.State();
+    const uint32_t stride = st.vb_stride[s];
+    if (!stride) return {64};
+    if (res.has_vb_limits && res.vb_limit_bytes[s]) return {res.vb_limit_bytes[s]};
+    if (st.vb_instanced_mask & (1u << s)) {
+        const uint32_t div = st.vb_divisor[s];
+        uint64_t ic = uint64_t(pkt.first_instance) + pkt.instance_count;
+        if (!div) ic = 1;
+        else if (div > 1) ic = (ic + div - 1) / div;
+        return {(ic ? ic : 1) * stride};
+    }
+    if (res.indexed) {
+        const uint64_t est = uint64_t(pkt.vertex_count ? pkt.vertex_count : 4u) * stride;
+        return {std::clamp<uint64_t>(est, 16384, 262144), 0};
+    }
+    return {pkt.vertex_count ? (uint64_t(pkt.first_vertex) + pkt.vertex_count) * stride : 0};
+}
+
+inline uint64_t DrawIbBytes(const DrawResources& res, const DrawPacket& pkt) {
+    if (res.ib_limit_bytes) return res.ib_limit_bytes;
+    const uint32_t isz = res.ib_format == 2u ? 4u : (res.ib_format == 0u ? 1u : 2u);
+    return (uint64_t(res.ib_first) + pkt.vertex_count) * isz;
+}
+} // namespace
+
+void Stage1FrontEnd::MarkFoldedUnregVbs() {
+    // The JIT can extend the newest packet in place without calling Stage 1.
+    // Refresh its span before both a DMA lookup and the next packet.
+    const auto& pkt = draws_.back();
+    if (pkt.instance_count == vb_unreg_instances_) return;
+    vb_unreg_instances_ = pkt.instance_count;
+    const auto& res = draw_resources_.back();
+    for (uint32_t m = vb_unreg_fold_mask_; m; m &= m - 1) {
+        const unsigned s = __builtin_ctz(m);
+        MarkUnregVb(res.vb_gpu_va[s], DrawVbSpan(res, pkt, s).bytes);
+    }
+}
+
 void Stage1FrontEnd::RegisterDrawVbRanges(uint32_t draw_idx, const DrawResources& res, const DrawPacket& pkt) {
     constexpr uint32_t vb_cap = 65536u;
     const size_t start_vb_sz = active_vb_ranges_.size();
@@ -255,8 +300,7 @@ void Stage1FrontEnd::RegisterDrawVbRanges(uint32_t draw_idx, const DrawResources
             active_vb_bloom_[h >> 6] |= (1ull << (h & 63u));
             return;
         }
-        uint32_t steps = 0u;
-        for (uint64_t pg = pg0; pg < end_gva && steps < 256u; pg += 0x4000ull, ++steps) {
+        for (uint64_t pg = pg0; pg <= pg1; pg += 0x4000ull) {
             const uint32_t h = static_cast<uint32_t>(((pg >> 14) ^ (pg >> 26)) & 65535u);
             active_vb_bloom_[h >> 6] |= (1ull << (h & 63u));
         }
@@ -264,50 +308,22 @@ void Stage1FrontEnd::RegisterDrawVbRanges(uint32_t draw_idx, const DrawResources
     ActiveVbRange batch[kMaxVbStreams + 1u];
     uint32_t batch_n = 0u;
     const uint32_t max_add = static_cast<uint32_t>(vb_cap - start_vb_sz);
-    const auto& st = res.State();
-    const uint32_t inst_mask = st.vb_instanced_mask;
     const uint8_t ib_fmt2 = static_cast<uint8_t>(res.ib_format & 3u);
-    const bool has_vblim = res.has_vb_limits;
-    const uint64_t vc_est_base = (pkt.vertex_count > 0u) ? static_cast<uint64_t>(pkt.vertex_count) : 4ull;
     uint32_t vm = res.vb_valid_mask;
     while (vm != 0u && batch_n < max_add) {
         const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
         vm &= vm - 1u;
         const uint64_t gva = res.vb_gpu_va[s];
         if (__builtin_expect(gva < 0x100000ull, 0)) continue;
-        const uint32_t stride = st.vb_stride[s];
-        uint64_t bytes = 0ull;
-        uint8_t exact = 1u;
-        if (__builtin_expect(stride == 0u, 0)) {
-            bytes = 64ull;
-        } else if (__builtin_expect(has_vblim && res.vb_limit_bytes[s] > 0u, 0)) {
-            bytes = res.vb_limit_bytes[s];
-        } else if (__builtin_expect((inst_mask & (1u << s)) != 0u, 0)) {
-            const uint32_t div = st.vb_divisor[s];
-            uint64_t ic = static_cast<uint64_t>(pkt.first_instance) + pkt.instance_count;
-            if (div == 0u) ic = 1ull;
-            else if (div > 1u) ic = (ic + div - 1ull) / div;
-            bytes = (ic > 0ull ? ic : 1ull) * stride;
-        } else if (__builtin_expect(res.indexed, 1)) {
-            // Indexed draw without explicit VB limit: bound estimate for scratch-VB overlap detection.
-            const uint64_t est = vc_est_base * stride;
-            bytes = (est < 16384ull) ? 16384ull : (est > 262144ull ? 262144ull : est);
-            exact = 0u;
-        } else if (pkt.vertex_count > 0u) {
-            bytes = (static_cast<uint64_t>(pkt.first_vertex) + pkt.vertex_count) * stride;
-        }
-        if (__builtin_expect(bytes == 0ull || bytes > 16ull * 1024u * 1024u || gva > UINT64_MAX - bytes, 0)) continue;
+        const auto [bytes, exact] = DrawVbSpan(res, pkt, s);
+        if (__builtin_expect(!bytes || bytes > kMaxSnapshotSpan || gva > UINT64_MAX - bytes, 0)) continue;
         const uint64_t end_gva = gva + bytes;
         batch[batch_n++] = {gva, end_gva, draw_idx, static_cast<uint8_t>(s), 0u, exact, ib_fmt2};
         mark_bloom(gva, end_gva);
     }
     if (res.indexed && res.ib_gpu_va >= 0x100000ull && batch_n < max_add) {
-        const uint32_t isz = (res.ib_format == 2u) ? 4u : ((res.ib_format == 0u) ? 1u : 2u);
-        uint64_t ib_bytes = res.ib_limit_bytes;
-        if (ib_bytes == 0ull) {
-            ib_bytes = (static_cast<uint64_t>(res.ib_first) + pkt.vertex_count) * isz;
-        }
-        if (__builtin_expect(ib_bytes > 0ull && ib_bytes <= 16ull * 1024u * 1024u && res.ib_gpu_va <= UINT64_MAX - ib_bytes, 1)) {
+        const uint64_t ib_bytes = DrawIbBytes(res, pkt);
+        if (__builtin_expect(ib_bytes && ib_bytes <= kMaxSnapshotSpan && res.ib_gpu_va <= UINT64_MAX - ib_bytes, 1)) {
             const uint64_t end_gva = res.ib_gpu_va + ib_bytes;
             batch[batch_n++] = {res.ib_gpu_va, end_gva, draw_idx, 0xFFu, 0u, 1u, ib_fmt2};
             mark_bloom(res.ib_gpu_va, end_gva);
@@ -340,6 +356,7 @@ void Stage1FrontEnd::RegisterDrawVbRanges(uint32_t draw_idx, const DrawResources
         }
     }
     vb_ranges_registered_up_to_ = static_cast<uint32_t>(n);
+    ResetUnregVb();
     if (tp0 != 0ull) prof_ed_vbrange_ns_ += platform::NowNs() - tp0;
 }
 
@@ -373,8 +390,7 @@ void Stage1FrontEnd::RegisterDrawVbRanges(uint32_t draw_idx, const DrawResources
         }
         if (new_end > active_vb_max_end_) active_vb_max_end_ = new_end;
         const uint64_t pg0 = r.gva & ~0x3FFFull;
-        uint32_t steps = 0u;
-        for (uint64_t pg = pg0; pg < new_end && steps < 256u; pg += 0x4000ull, ++steps) {
+        for (uint64_t pg = pg0; pg < new_end; pg += 0x4000ull) {
             const uint32_t h = static_cast<uint32_t>(((pg >> 14) ^ (pg >> 26)) & 65535u);
             active_vb_bloom_[h >> 6] |= (1ull << (h & 63u));
         }
@@ -2069,6 +2085,7 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
         Stage1FrontEnd* s; uint64_t t0;
         ~EdProfGuard() { if (t0 != 0ull) s->prof_emit_draw_ns_ += platform::NowNs() - t0; }
     } ed_prof{this, tp_ed0};
+    if (__builtin_expect(vb_unreg_fold_mask_ != 0, 0)) MarkFoldedUnregVbs();
     InvalidateSubseqFold();
     if (indirect_gva && indexed && pending_indirect_kind_ == 2u && !vertex_count) {
         vertex_count = regs_[kM3dIndexCount];
@@ -2661,7 +2678,6 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                         cached_vb_gpu_va_[s] = va;
                         res.host_vb_off[s] = UINT64_MAX;
                         res.vb_gpu_va[s] = va;
-                        MarkUnregVbCoarse(va);
                         eff_stride = cached_vb_raw_stride_[s];
                         vb_mask |= static_cast<uint16_t>(1u << s);
                     } else {
@@ -2703,7 +2719,6 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
                         const uint64_t va = (static_cast<uint64_t>(regs_[sb + 1] & 0xFFu) << 32) | regs_[sb + 2];
                         if (va >= 0x100000ull) {
                             cached_vb_gpu_va_[s] = va;
-                            MarkUnregVbCoarse(va);
                             new_stride[s] = raw_st;
                             vb_mask |= static_cast<uint16_t>(1u << s);
                         }
@@ -3091,7 +3106,6 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     if (indexed) {
         const uint64_t ib_va = (static_cast<uint64_t>(regs_[kM3dIndexAddrHi] & 0xFFu) << 32) | regs_[kM3dIndexAddrLo];
         res.ib_gpu_va = ib_va;
-        if (ib_va >= 0x100000ull) MarkUnregVbCoarse(ib_va);
         res.ib_format = regs_[kM3dIndexFormat] & 3u;
         res.ib_first = (indirect_gva != 0 && vertex_count == 0u) ? 0u : regs_[kM3dIndexFirst];
         int32_t bv = (indirect_gva != 0 && vertex_count == 0u) ? 0 : static_cast<int32_t>(regs_[kM3dGlobalBaseVertex]);
@@ -3136,6 +3150,21 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     pkt.vs_gpu_va = vs_va;
     pkt.fs_gpu_va = fs_va;
     pkt.topology = regs_[kM3dDrawBegin] & 0xFu;
+
+    // The same VA can acquire a different limit, divisor or first vertex
+    // without a stream-address write. Use the completed packet for both filters.
+    vb_unreg_fold_mask_ = 0;
+    if (!res.is_mesh_draw) {
+        for (uint32_t vm = res.vb_valid_mask; vm; vm &= vm - 1) {
+            const unsigned s = __builtin_ctz(vm);
+            MarkUnregVb(res.vb_gpu_va[s], DrawVbSpan(res, pkt, s).bytes);
+        }
+        if (indexed) MarkUnregVb(res.ib_gpu_va, DrawIbBytes(res, pkt));
+        if (!indirect_gva) {
+            vb_unreg_fold_mask_ = res.vb_valid_mask & res.State().vb_instanced_mask;
+            vb_unreg_instances_ = pkt.instance_count;
+        }
+    }
 
     const uint32_t po_cls = tegra::PolygonOffsetClassForTopology(pkt.topology);
     const uint32_t dbias_bit = (raster_cache_po_mask_ >> po_cls) & 1u;

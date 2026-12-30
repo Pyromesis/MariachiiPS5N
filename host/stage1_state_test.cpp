@@ -47,6 +47,12 @@ struct Stage1MacroTest {
     static bool Verified(const Stage1FrontEnd& f) { return f.mme_indirect_plan_[kSlot].valid; }
     static uint32_t Reg(const Stage1FrontEnd& f, uint32_t m) { return f.regs_[m]; }
 };
+struct Stage1VbTest {
+    static bool May(const Stage1FrontEnd& f, uint64_t g) { return f.MayUnregVbOverlap(g, g + 1); }
+    static void Write(Stage1FrontEnd& f, uint64_t g) { f.PreSnapshotOverlappingVbRanges(g, 4); }
+    static void Mark(Stage1FrontEnd& f, uint64_t g, uint64_t len) { f.MarkUnregVb(g, len); }
+    static uint32_t Registered(const Stage1FrontEnd& f) { return f.vb_ranges_registered_up_to_; }
+};
 struct Stage1SemaphoreTest {
     static void SetProducer(Stage1FrontEnd& f, uint8_t bits) { f.channels_[f.cur_channel_].producer_mask = bits; }
     static void ForceEpoch(Stage1FrontEnd& f, uint16_t epoch) { f.sem_producer_epoch_ = epoch; }
@@ -678,10 +684,52 @@ void CheckDrawCapacityOver16K() {
                  draws.size(), mariachii::gpu::Stage1FrontEnd::kDrawCapacity);
 }
 
+void CheckUnregisteredVbSpans() {
+    using Probe = Stage1VbTest;
+    auto f = std::make_unique<Stage1FrontEnd>();
+    f->Init(nullptr, 16);
+    constexpr uint32_t page = 1u << 18;
+    constexpr uint32_t vb = 0x10fc0000u;
+    constexpr uint32_t ib = 0x18000000u;
+    f->BeginFrame();
+    const uint32_t indexed[]{Packet(0, 1), 0xc797, Packet(0x700, 4), 0x1020, 0, vb, 1,
+        Packet(0x5f2, 2), 0, ib, Packet(0x5f6, 3), 2, 3, 65536,
+        Packet(0x586, 1), 4, Packet(0x585, 1), 0};
+    f->ProcessPushbuffer(indexed, std::size(indexed));
+    CHECK(f->Draws().size() == 1);
+    CHECK(Probe::May(*f, vb + page - 1));
+    CHECK(!Probe::May(*f, vb + page));
+    CHECK(Probe::May(*f, ib + page)); // first index extends into the next page
+    CHECK(!Probe::May(*f, ib + 2 * page));
+    Probe::Write(*f, vb + 2 * page);
+    CHECK(!Probe::Registered(*f));
+    // Same address, a larger non-indexed span, crossing a summary word.
+    const uint32_t arrays[]{Packet(0x35d, 2), 8192, 1, Packet(0x586, 1), 4, Packet(0x585, 1), 0};
+    f->ProcessPushbuffer(arrays, std::size(arrays));
+    CHECK(Probe::May(*f, vb + page));
+    Probe::Write(*f, vb + page);
+    CHECK(Probe::Registered(*f) == 2);
+    CHECK(!Probe::May(*f, vb));
+    f->EndFrame();
+
+    // Exercise both word boundaries and exact half-open endpoints.
+    f->BeginFrame();
+    for (uint32_t i = 0; i <= 64; ++i) {
+        const uint64_t base = 0x1230000000ull + i * page + 17;
+        const uint64_t size = (64u - i) * page + 1;
+        if (size <= 64u * page) {
+            Probe::Mark(*f, base, size);
+            for (uint64_t x = base; x < base + size; x += page) CHECK(Probe::May(*f, x));
+            CHECK(Probe::May(*f, base + size - 1));
+        }
+    }
+    f->EndFrame();
+}
+
 void CheckFoldedInstancedVbBloomHash() {
     // Regression test: ExpandFoldedInstancedVbRanges() must mark active_vb_bloom_ using the same
     // 16 KiB page shift/hash as RegisterDrawVbRanges() and PreSnapshotOverlappingVbRangesSlow().
-    constexpr uint64_t kGuestBase = 0x40000000ull;
+    constexpr uint64_t kGuestBase = 0x4002c000ull;
     constexpr size_t kMemBytes = 256u * 1024u;
     std::vector<uint8_t> mem(kMemBytes, 0u);
     auto fe = std::make_unique<Stage1FrontEnd>();
@@ -694,6 +742,7 @@ void CheckFoldedInstancedVbBloomHash() {
                    : nullptr;
     }, &mem);
 
+    // Growth crosses both the coarse 256 KiB and active 16 KiB boundaries.
     // Place instanced VB at +0x10000 with stride=2048 (12-bit field, 0..4095) so 1st instance covers
     // [+0x10000, +0x10800) and folded instances 1..11 grow into the next 16 KiB page [+0x14000, +0x16000).
     constexpr uint64_t kVbGva = kGuestBase + 0x10000ull;
@@ -1710,6 +1759,7 @@ int main(int argc, char** argv) {
     CheckZetaFormatStencil();
     CheckMultiLayerClearSurface();
     CheckDrawCapacityOver16K();
+    CheckUnregisteredVbSpans();
     CheckFoldedInstancedVbBloomHash();
     CheckAmpereDmaPitchToBlNativeOrder();
     CheckVerifiedIndirect();
