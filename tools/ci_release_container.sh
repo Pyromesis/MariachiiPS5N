@@ -32,7 +32,7 @@ pacman -Sy --noconfirm --needed archlinux-keyring
 pacman -Syu --noconfirm --needed \
     base-devel clang lld llvm compiler-rt libclc spirv-llvm-translator \
     cmake meson ninja nasm pkgconf git curl wget unzip tar gzip bzip2 xz zstd rsync \
-    python python-mako python-yaml python-packaging spirv-tools zlib flex bison libelf libxml2 \
+    python python-mako python-yaml python-packaging zlib flex bison libelf libxml2 \
     ca-certificates
 
 echo "==> Building deterministic compiler-rt builtins with Arch LLVM 23.1.5"
@@ -47,6 +47,7 @@ mkdir -p "$llvm235"
 ala="https://archive.archlinux.org/packages"
 for pkg in \
     "c/clang/clang-23.1.5-1-x86_64.pkg.tar.zst" \
+    "c/clang-libs/clang-libs-23.1.5-1-x86_64.pkg.tar.zst" \
     "l/llvm/llvm-23.1.5-1-x86_64.pkg.tar.zst" \
     "l/llvm-libs/llvm-libs-23.1.5-1-x86_64.pkg.tar.zst"; do
     name=${pkg##*/}
@@ -67,6 +68,7 @@ for unit in emutls.c udivmodti4.c udivti3.c cpu_model/x86.c; do
     object="$builtins_obj/${unit##*/}.o"
     LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         "$clang235" -O2 -fPIC -ffreestanding -fno-builtin -fvisibility=hidden \
+        -resource-dir "$llvm235/usr/lib/clang/23" \
         -I"$builtins" -c "$builtins/$unit" -o "$object"
     objects+=("$object")
 done
@@ -140,6 +142,11 @@ export PATH="$tools_dir/glslang16/bin:/usr/local/bin:$PATH"
 command -v glslangValidator
 command -v glslc
 command -v spirv-val
+
+# Free temporary toolchain sources and package caches before the project build.
+rm -rf "$llvm235" "$work_tmp/builtins-src" "$work_tmp/builtins-obj" \
+    "$tools_dir/src" "$tools_dir/build-shaderc" "$tools_dir"/*.tar.gz
+pacman -Scc --noconfirm >/dev/null
 
 echo "==> Building verified release pair"
 rm -rf dist/release
