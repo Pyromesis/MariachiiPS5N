@@ -25,6 +25,16 @@ namespace mariachii::gpu {
 bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t, size_t) { return true; }
 void DeviceBumpBuffer::LogOverflow(size_t, size_t, size_t, bool) const {}
 void DeviceBumpBuffer::Shutdown() {}
+struct Stage1MacroTest {
+    static constexpr uint32_t kSlot = 7;
+    static constexpr uint64_t kArgs = 0x900000;
+    static void Indirect(Stage1FrontEnd& f, const uint32_t* p, size_t n) {
+        if (!f.mme_dirty_ && f.ExecuteIndirectMacro(kSlot, p, n, kArgs)) return;
+        f.ExecuteMacroSlow(0xe00 + kSlot * 2, p, n, 0, 0, false, kArgs, true);
+    }
+    static bool Verified(const Stage1FrontEnd& f) { return f.mme_indirect_plan_[kSlot].valid; }
+    static uint32_t Reg(const Stage1FrontEnd& f, uint32_t m) { return f.regs_[m]; }
+};
 struct Stage1SemaphoreTest {
     static void SetProducer(Stage1FrontEnd& f, uint8_t bits) { f.channels_[f.cur_channel_].producer_mask = bits; }
     static void ForceEpoch(Stage1FrontEnd& f, uint16_t epoch) { f.sem_producer_epoch_ = epoch; }
@@ -737,6 +747,109 @@ void CheckFoldedInstancedVbBloomHash() {
     const uint8_t* snap_ptr = fe->DrawArenas().vb_presnap_data.data() + drs[0].vb_snap->vb_off[0] + 0x5000u;
     CHECK(snap_ptr[0] == 0x3Cu && snap_ptr[15] == 0x3Cu);
     std::fprintf(stderr, "folded instanced VB bloom OK: len=%u\n", drs[0].vb_snap->vb_len[0]);
+}
+
+struct SyntheticMacro {
+    std::vector<uint32_t> words;
+    void Op(uint32_t op, uint32_t dst, uint32_t x, uint32_t y, uint32_t imm = 0,
+            uint32_t method = 0, uint32_t emit = 0, bool end = false) {
+        uint32_t le[3];
+        Mme64Interpreter::EncodeInsn(le, end, op, dst, x, y, imm, method, emit);
+        words.insert(words.end(), {le[2], le[1], le[0]});
+    }
+    void Write(uint32_t method, uint32_t reg, bool end = false) {
+        Op(0, 24, reg, 24, method, 5, 1, end);
+    }
+    void Load(Stage1FrontEnd& f) {
+        std::array<uint32_t, 256> positions;
+        positions.fill(UINT32_MAX);
+        positions[Stage1MacroTest::kSlot] = 0;
+        f.RestoreGraphicsMacros(words.data(), words.size(), positions.data(), positions.size());
+    }
+};
+
+void CheckVerifiedIndirect() {
+    using Probe = Stage1MacroTest;
+    auto fe = std::make_unique<Stage1FrontEnd>();
+    fe->Init(nullptr, 16);
+    fe->BeginFrame();
+    const uint32_t bind[]{(1u << 29) | (1u << 16), 0xc797};
+    fe->ProcessPushbuffer(bind, std::size(bind));
+    for (bool indexed : {true, false}) {
+        const unsigned n = indexed ? 6 : 5;
+        const uint32_t p[]{4, 37, 5, 9, 13, 17};
+        for (bool extra : {false, true}) {
+            SyntheticMacro m;
+            for (unsigned i = 0; i < n; ++i) m.Op(0, i, 28, 24);
+            m.Write(indexed ? 0x5f7 : 0x35d, 3);
+            if (indexed) m.Write(0x50d, 4);
+            m.Write(0x50e, n - 1);
+            m.Write(0x586, 0);
+            m.Write(indexed ? 0x5f8 : 0x35e, 1);
+            m.Write(0x585, 24);
+            if (indexed) m.Write(0x50d, 24);
+            m.Write(0x50e, 24, true);
+            if (extra) m.Write(0x340, 3); // observable write in the delay slot
+            else m.Op(0, 24, 24, 24);
+            m.Load(*fe);
+            for (unsigned run = 0; run < 2; ++run) {
+                const auto before = fe->Draws().size();
+                Probe::Indirect(*fe, p, n);
+                CHECK(Probe::Verified(*fe) == !extra);
+                CHECK(fe->Draws().size() == before + 1);
+                const auto& d = fe->Draws().back();
+                const auto& r = fe->DrawResourcesList().back();
+                CHECK(r.indexed == indexed && r.indirect_gpu_va == Probe::kArgs);
+                CHECK(d.topology == 4 && d.first_vertex == 9 && d.first_instance == p[n - 1]);
+                CHECK(d.instance_count == 1 && d.vertex_count == (indexed ? 37u : 0u));
+                CHECK(!indexed || (r.ib_first == 9 && r.base_vertex == 13));
+                CHECK(!Probe::Reg(*fe, 0x50d) && !Probe::Reg(*fe, 0x50e));
+                if (extra) CHECK(Probe::Reg(*fe, 0x340) == 9);
+            }
+        }
+    }
+    // A driver constant pair can be elided only when both offsets are
+    // replaced by shader built-ins. A normal method write must reach RAM.
+    SyntheticMacro cb;
+    for (unsigned i = 0; i < 6; ++i) cb.Op(0, i, 28, 24);
+    cb.Op(0, 6, 25, 24, 0x180);
+    cb.Write(0x5f7, 3);
+    cb.Write(0x446, 4);
+    cb.Write(0x50d, 4);
+    cb.Write(0x50e, 5);
+    cb.Write(0x8e3, 6);
+    cb.Write(0x8e4, 4);
+    cb.Write(0x8e5, 5);
+    cb.Write(0x586, 0);
+    cb.Write(0x5f8, 1);
+    cb.Write(0x585, 24);
+    cb.Write(0x446, 24);
+    cb.Write(0x50d, 24);
+    cb.Write(0x50e, 24);
+    cb.Write(0x8e3, 6);
+    cb.Write(0x8e4, 24, true);
+    cb.Write(0x8e5, 24);
+    cb.Load(*fe);
+    std::array<uint32_t, 1024> page{};
+    fe->SetGpuVaMapper([](uint64_t va, void* ptr) -> uint8_t* {
+        return (va >> 12) == 0x400 ? static_cast<uint8_t*>(ptr) + (va & 4095u) : nullptr;
+    }, page.data());
+    for (bool replace : {true, true, false}) {
+        const uint32_t params[]{4, 41, 3, 2, 7, 13};
+        page.fill(0xa5a5a5a5);
+        Probe::IndirectConstants(*fe, replace);
+        const auto before = fe->Draws().size();
+        Probe::Indirect(*fe, params, 6);
+        CHECK(Probe::Verified(*fe) && fe->Draws().size() == before + 1);
+        CHECK(fe->Draws().back().vertex_count == 41);
+        const auto& r = fe->DrawResourcesList().back();
+        CHECK(r.base_vertex == 7 && r.hle_bv_off == 0x180 && r.hle_bi_off == 0x184);
+        CHECK(Probe::Reg(*fe, 0x8e3) == 0x188 && !Probe::Reg(*fe, 0x446));
+        CHECK(page[0x180 / 4] == (replace ? 0xa5a5a5a5u : 0u));
+        CHECK(page[0x184 / 4] == page[0x180 / 4]);
+        CHECK(page[0x188 / 4] == 0xa5a5a5a5u);
+    }
+    fe->EndFrame();
 }
 
 void CheckDirectDrawMacroShadowMask() {
@@ -1545,6 +1658,7 @@ int main(int argc, char** argv) {
     CheckDrawCapacityOver16K();
     CheckFoldedInstancedVbBloomHash();
     CheckAmpereDmaPitchToBlNativeOrder();
+    CheckVerifiedIndirect();
     CheckDirectDrawMacroShadowMask();
     CheckMergePriorityBdaSpans();
     CheckVbRangePageIndexPreSnapshot();

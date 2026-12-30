@@ -620,6 +620,174 @@ void Stage1FrontEnd::ExecuteMaxwellMme32(uint32_t slot, const uint32_t* params, 
 }
 #endif
 
+namespace {
+// Prove a short macro's complete method stream at bank load / first use. Parameters
+// are symbols outside the u32 domain. Only follow branches whose inputs are known,
+// including the single instance supplied to a GPU-indirect macro. Never execute
+// guest methods, access data RAM, or assume that a particular slot has a fixed ABI.
+struct MacroTrace {
+    using Value = uint64_t;
+    static constexpr Value Param(unsigned i) { return (1ull << 32) + i; }
+    static constexpr Value Unknown = UINT64_MAX;
+    struct Write { uint32_t method; Value value; };
+    Write writes[20]{};
+    unsigned count = 0;
+
+    bool Trace(const Mme64Interpreter& bank, uint32_t slot, const Value* args, unsigned argc) {
+        uint32_t pc = bank.SlotStartPc(slot), method = 0, inc = 0;
+        Value r[24];
+        std::fill_n(r, 24, Unknown);
+        unsigned cursor = 0;
+        bool delay = false;
+        for (unsigned step = 0; step < 32 && pc < bank.SharedCodeSize(); ++step) {
+            const auto& d = bank.SharedCode()[pc];
+            if (d.mask_true != 15 || d.mask_false != 15) return false;
+            Value load[2]{};
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!d.load[i]) continue;
+                if (cursor == argc) return false;
+                load[i] = args[cursor++];
+            }
+            const uint32_t pair = (d.imm[0] << 16) | d.imm[1];
+            auto src = [&](unsigned s, unsigned a) -> Value {
+                if (s < 24) return r[s];
+                if (s == 24) return 0;
+                if (s == 25 || s == 26) return uint32_t(int16_t(d.imm[a ^ (s == 26)]));
+                if (s == 27) return pair;
+                return s < 30 ? load[s - 28] : Unknown;
+            };
+            Value result[2]{Unknown, Unknown};
+            uint32_t next = pc + 1;
+            for (unsigned a = 0; a < 2; ++a) {
+                const Value x = src(d.src_a[a], a), y = src(d.src_b[a], a);
+                const bool known = x <= UINT32_MAX && y <= UINT32_MAX;
+                const uint32_t imm = d.imm[a];
+                switch (d.op[a]) {
+                case 0: // ADD
+                    if (known) result[a] = uint32_t(x + y);
+                    else if (!x || !y) result[a] = x | y;
+                    break;
+                case 2: // SUB
+                    if (known) result[a] = uint32_t(x - y);
+                    break;
+                case 16: { // MERGE
+                    const unsigned dst = imm >> 10, width = (imm >> 5) & 31, bit = imm & 31;
+                    if (known && dst < 32) {
+                        const uint32_t mask = ((1u << width) - 1) << dst;
+                        result[a] = (uint32_t(x) & ~mask) | (((uint32_t(y) >> bit) << dst) & mask);
+                    }
+                    break;
+                }
+                case 23: // LOOP, exactly one iteration
+                    if (x != 1) return false;
+                    break;
+                case 25: case 29: { // BLT, BEQ
+                    if (!known || a != 0 || d.end || delay) return false;
+                    const bool cond = d.op[a] == 25 ? int32_t(x) < int32_t(y) : x == y;
+                    if (cond == bool(imm & 0x8000u)) {
+                        if (imm & 0x1000u) return false; // backward edge or stop
+                        next = pc + (imm & 0xfffu);
+                    }
+                    break;
+                }
+                default: return false;
+                }
+            }
+            for (unsigned a = 0; a < 2; ++a)
+                if (d.dst[a] < 24) r[d.dst[a]] = result[a];
+            const Value out[] = {Unknown, result[0], result[1], load[0], load[1],
+                                 d.imm[0], d.imm[1], Unknown, d.imm[0] >> 12, d.imm[1] >> 12, pair};
+            for (unsigned i = 0; i < 2; ++i) {
+                if (const unsigned m = d.out_method[i]) {
+                    if (out[m] > UINT32_MAX) return false;
+                    method = out[m] & 0xfffu;
+                    inc = (out[m] >> 12) & 15;
+                }
+                if (const unsigned e = d.out_emit[i]) {
+                    if (count == std::size(writes) || e >= std::size(out) || out[e] == Unknown) return false;
+                    writes[count++] = {method, out[e]};
+                    method = (method + inc) & 0xfffu;
+                }
+            }
+            if (delay) return cursor == argc;
+            delay = d.end;
+            pc = next;
+        }
+        return false;
+    }
+
+    unsigned pos = 0;
+    bool Take(uint32_t method, Value value) {
+        if (pos == count || writes[pos].method != method || writes[pos].value != value) return false;
+        ++pos;
+        return true;
+    }
+};
+
+bool VerifyIndirect(const Mme64Interpreter& bank, uint32_t slot, bool indexed, uint32_t& cb_pos, bool& vertex_id) {
+    using T = MacroTrace;
+    const T::Value args[]{T::Param(0), T::Param(1), 1, T::Param(3), T::Param(4), T::Param(5)};
+    T t;
+    if (!t.Trace(bank, slot, args, indexed ? 6 : 5)) return false;
+    if (!t.Take(indexed ? kM3dIndexFirst : kM3dVertexFirst, args[3])) return false;
+    vertex_id = indexed && t.Take(0x446, args[4]);
+    if (indexed && !t.Take(kM3dGlobalBaseVertex, args[4])) return false;
+    if (!t.Take(kM3dGlobalBaseInstance, args[indexed ? 5 : 4])) return false;
+    uint32_t offset = UINT32_MAX;
+    if (indexed && t.pos < t.count && t.writes[t.pos].method == kM3dCbPos) {
+        if (t.writes[t.pos].value > 65528u) return false;
+        offset = uint32_t(t.writes[t.pos++].value);
+        if (!t.Take(kM3dCbDataFirst, args[4]) || !t.Take(kM3dCbDataFirst + 1, args[5])) return false;
+    }
+    if (!t.Take(kM3dDrawBegin, args[0]) ||
+        !t.Take(indexed ? kM3dIndexCount : kM3dVertexCount, args[1]) || !t.Take(kM3dDrawEnd, 0)) return false;
+    if (vertex_id && !t.Take(0x446, 0)) return false;
+    if (indexed && !t.Take(kM3dGlobalBaseVertex, 0)) return false;
+    if (!t.Take(kM3dGlobalBaseInstance, 0)) return false;
+    if (offset != UINT32_MAX && (!t.Take(kM3dCbPos, offset) ||
+        !t.Take(kM3dCbDataFirst, 0) || !t.Take(kM3dCbDataFirst + 1, 0))) return false;
+    if (t.pos != t.count) return false;
+    cb_pos = offset;
+    return true;
+}
+} // namespace
+
+// The GPU consumes the actual count. Keep the sanitized CPU range hint for
+// preflight and pre-overwrite snapshots even when no IB limit was supplied.
+bool Stage1FrontEnd::TryVerifiedIndirect(uint32_t slot, const uint32_t* p, size_t count, uint64_t gva) {
+    const auto& plan = mme_indirect_plan_[slot];
+    if (!plan.valid || count != 4u + pending_indirect_kind_ || (p[0] >> 26 & 3u) ||
+        (p[0] & 15u) == 7u || (p[0] & 15u) == 8u || shadow_ram_special_ ||
+        (shadow_dirty_cnt_ && (shadow_saved_blk_mask_ & mme64_jit_.SlotWrittenBlkMask(slot)))) return false;
+    if (plan.cb_pos != UINT32_MAX) {
+        if (!hle_dp_skip_cached_ || pending_hle_bv_off_ != plan.cb_pos ||
+            pending_hle_bi_off_ != plan.cb_pos + 4u || !gpu_va_fn_ ||
+            !(regs_[kM3dCbAddrLo] | regs_[kM3dCbAddrHi])) return false;
+        stats_.cb_inline_words += 4;
+        regs_[kM3dCbPos] = plan.cb_pos + 8u;
+    }
+    const bool indexed = pending_indirect_kind_ == 2u;
+    regs_[indexed ? kM3dIndexFirst : kM3dVertexFirst] = p[3];
+    if (indexed) {
+        if (plan.vertex_id) regs_[0x446] = 0;
+        regs_[kM3dGlobalBaseVertex] = p[4];
+    }
+    regs_[kM3dGlobalBaseInstance] = p[count - 1];
+    regs_[kM3dIndexCount] = indexed ? p[1] : 0;
+    regs_[kM3dVertexCount] = 0;
+    regs_[kM3dDrawBegin] = p[0];
+    regs_[kM3dDrawEnd] = 0;
+    jit_ctx_.cur_instance_idx = 0;
+    jit_ctx_.cur_draw_subsequent = 0;
+    jit_ctx_.cb_fast_rem = 0;
+    ++stats_.direct_draws;
+    EmitDrawPacket(0u, 1u, indexed, gva);
+    regs_[kM3dIndexCount] = 0;
+    if (indexed) regs_[kM3dGlobalBaseVertex] = 0;
+    regs_[kM3dGlobalBaseInstance] = 0;
+    return true;
+}
+
 bool Stage1FrontEnd::ExecuteIndirectMacro(uint32_t slot, const uint32_t* params,
                                                              size_t param_count, uint64_t param1_gva) {
     if (param1_gva == 0 || slot >= 256u || (param_count != 6u && param_count != 5u) ||
@@ -694,7 +862,7 @@ bool Stage1FrontEnd::ExecuteIndirectMacro(uint32_t slot, const uint32_t* params,
                 jit_ctx_.dma_fifo_len = 0;
             }
             InvalidateSubseqFold();
-            fs.fn(&jit_ctx_, eff_p, param_count);
+            if (!TryVerifiedIndirect(slot, eff_p, param_count, param1_gva)) fs.fn(&jit_ctx_, eff_p, param_count);
             if (__builtin_expect(draws_.size() == draws_before, 0)) {
                 regs_[kM3dDrawBegin] = params[0];
                 jit_ctx_.cur_instance_idx = 0;
@@ -1145,7 +1313,14 @@ inline uint64_t HashMmeBankWords(const std::vector<uint32_t>& ram, const uint32_
             };
             uint32_t probe_regs[kNumRegs];
             std::memcpy(probe_regs, regs_, kNumRegs * sizeof(uint32_t));
+            // The interpreter shares its data RAM with the compute engine.
+            // Redirect speculative DWRITEs even on rejected programs.
+            uint32_t scratch[Mme64Interpreter::kDataRamWords];
+            uint32_t* const live = mme64_.DataRam();
+            std::memcpy(scratch, live, sizeof(scratch));
+            mme64_.ShareDataRam(scratch);
             mme64_.Execute(slot, p_probe, param_count, p_read, p_emit, &pctx, probe_regs, method_needs_action_, kNumRegs);
+            mme64_.ShareDataRam(live);
             if (pctx.wrote_draw && pctx.wrote_icnt && param_count == 6u) {
                 kind = 2u; // DrawIndexedIndirect
             } else if (pctx.wrote_draw && pctx.wrote_vcnt && param_count == 5u) {
@@ -1154,6 +1329,9 @@ inline uint64_t HashMmeBankWords(const std::vector<uint32_t>& ram, const uint32_
                 kind = 3u; // Non-indirect macro
             }
             mme_indirect_kind_[slot] = kind;
+            auto& plan = mme_indirect_plan_[slot];
+            plan.valid = (kind == 1u || kind == 2u) &&
+                         VerifyIndirect(mme64_, slot, kind == 2u, plan.cb_pos, plan.vertex_id);
             mme_indirect_bv_delta_[slot] = pctx.bv_delta;
             mme_indirect_bi_delta_[slot] = pctx.bi_delta;
             platform::Log("stage1: MME64 indirect probe slot=%u (m=0x%03x) pc=%zu -> kind=%u (bv_d=%d bi_d=%d cb_pos=0x%x)",
@@ -1208,7 +1386,10 @@ inline uint64_t HashMmeBankWords(const std::vector<uint32_t>& ram, const uint32_
                 p_synth[5] = (param_count >= 6u && params[5] <= 0x100000u) ? params[5] : 0u;
                 eff_p = p_synth;
             }
-            if (Mme64JitFn jit_fn = get_jit_slot(slot)) {
+            if (!param0_indirect && !(regs_[kM3dMeshControl] & 1u) &&
+                TryVerifiedIndirect(slot, eff_p, param_count, param1_gva)) {
+                // The complete method stream was applied without entering the JIT.
+            } else if (Mme64JitFn jit_fn = get_jit_slot(slot)) {
                 jit_ctx_.params = eff_p;
                 jit_ctx_.param_count = param_count;
                 if (mme64_jit_.SlotHasCf(slot)) {

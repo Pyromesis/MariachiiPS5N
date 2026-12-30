@@ -1593,6 +1593,7 @@ private:
     void MarkExternalUnmetSemaphore(uint64_t addr);
 #ifdef MARIACHII_HOST_BUILD
     friend struct Stage1SemaphoreTest;
+    friend struct Stage1MacroTest;
 #endif
     struct SemEntry {
         uint64_t addr = 0;
@@ -1855,6 +1856,9 @@ private:
     uint32_t pending_hle_bv_off_ = UINT32_MAX;
     uint32_t pending_hle_bi_off_ = UINT32_MAX;
     bool pending_direct_dp_skip_ = false;
+    struct IndirectPlan { uint32_t cb_pos; bool vertex_id; bool valid; };
+    IndirectPlan mme_indirect_plan_[256]{};
+    bool TryVerifiedIndirect(uint32_t slot, const uint32_t* p, size_t count, uint64_t gva);
     uint8_t mme_indirect_kind_[256]{}; // 0=unknown, 1=DrawArraysIndirect, 2=DrawIndexedIndirect, 3=other
     uint8_t mme_direct_dp_kind_[256]{}; // 0=unknown, 1=DrawIndexedHleDp (0xea0), 2=other, 3=DrawIndexedPlain (0xe52), 4=DrawIndexedInlineIb5 (0xe04)
     uint8_t mme_direct_dp_abs_[256]{};  // 1=macro sets kM3dCbPos explicitly (offsets are absolute)

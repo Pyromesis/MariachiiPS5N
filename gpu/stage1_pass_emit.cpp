@@ -2070,6 +2070,9 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
         ~EdProfGuard() { if (t0 != 0ull) s->prof_emit_draw_ns_ += platform::NowNs() - t0; }
     } ed_prof{this, tp_ed0};
     InvalidateSubseqFold();
+    if (indirect_gva && indexed && pending_indirect_kind_ == 2u && !vertex_count) {
+        vertex_count = regs_[kM3dIndexCount];
+    }
     if (indirect_gva == 0 && pending_indirect_gva_ != 0) {
         indirect_gva = pending_indirect_gva_;
     }
