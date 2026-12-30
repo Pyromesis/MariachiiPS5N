@@ -109,6 +109,31 @@ struct SnapshotDrawReads {
     }
 };
 
+// Preflight owns disjoint draws. Only streams explicitly left to GPU
+// aliases may need a guest snapshot when the texture workers have joined.
+struct SkippedVertexStreams {
+    std::vector<uint16_t> masks;
+
+    void Begin(size_t count) { masks.assign(count, 0u); }
+    void Mark(size_t di, uint32_t s) {
+        masks[di] |= static_cast<uint16_t>(1u << s);
+    }
+    template<class Copy>
+    void SnapshotMissing(size_t n, const DrawResources* resources, Copy copy) {
+        for (size_t i = 0, count = n < masks.size() ? n : masks.size(); i < count; ++i) {
+            if (masks[i] == 0u) continue;
+            const auto& dr = resources[i];
+            uint32_t missing = masks[i] & dr.vb_valid_mask & ~dr.vb_in_ssbo_mask;
+            while (missing) {
+                const auto s = static_cast<uint32_t>(__builtin_ctz(missing));
+                missing &= missing - 1u;
+                if (dr.host_vb_off[s] == UINT64_MAX) copy(i, s);
+            }
+        }
+        masks.clear();
+    }
+};
+
 // One texture worker owns a chunk from assignment through alias resolution.
 // Only point tests are reusable. Stream lengths, snapshots and pass order
 // must still be checked on every positive result.
@@ -366,12 +391,10 @@ public:
         const uint32_t next_cf = static_cast<uint32_t>(gpu_submit_seq_ + 1ull);
         return e.gpu_written && e.host_va[0] != 0ull && (e.last_used_frame + 8u >= next_cf);
     }
-    void NoteSkippedGwVbThisFrame() noexcept {
-        gw_vb_skipped_this_frame_.store(1u, std::memory_order_relaxed);
+    void NoteSkippedGwVbThisFrame(size_t draw, uint32_t stream) noexcept {
+        skipped_vbs_.Mark(draw, stream);
     }
-    void ResetSkippedGwVbThisFrame() noexcept {
-        gw_vb_skipped_this_frame_.store(0u, std::memory_order_relaxed);
-    }
+    void ResetSkippedGwVbThisFrame(size_t count) { skipped_vbs_.Begin(count); }
 
     uint64_t WsiFramesPresented() const { return wsi_frames_presented_; }
     // Counts successful guest QueuePresent calls, excluding enqueued work, offscreen frames and menu flips.
@@ -2908,7 +2931,7 @@ private:
     std::vector<GpuSsboRange> gpu_written_overlap_ranges_;
     bool gpu_written_has_overlaps_ = false;
     uint64_t gpu_written_min_g_ = 0;
-    std::atomic<uint32_t> gw_vb_skipped_this_frame_{0u};
+    SkippedVertexStreams skipped_vbs_;
     SafeReadGuestCpuFn safe_read_guest_cpu_ = nullptr;
     void* safe_read_guest_cpu_user_ = nullptr;
     uint64_t gpu_written_max_e_ = 0;

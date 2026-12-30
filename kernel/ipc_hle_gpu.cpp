@@ -2273,13 +2273,14 @@ void IpcHle::RenderSealedFrame() {
         const auto epoch = gpu_tlb_epoch_.load(std::memory_order_acquire);
         const bool translated = usable && plan.map_epoch == epoch &&
                                 plan.map_count == gpu_map_count_.load(std::memory_order_acquire);
-        bool allow_gw_vb_skip = (!dbg_state_ || dbg_state_->req_mframe.load(std::memory_order_acquire) == 0u);
+        bool allow_gw_vb_skip = draws.size() >= 64u && dresources.size() >= 64u &&
+                                (!dbg_state_ || dbg_state_->req_mframe.load(std::memory_order_acquire) == 0u);
         if (allow_gw_vb_skip) {
             pthread_mutex_lock(&remap_inval_mtx_);
             allow_gw_vb_skip = pending_remap_tex_invals_.empty();
             pthread_mutex_unlock(&remap_inval_mtx_);
         }
-        recorder_->ResetSkippedGwVbThisFrame();
+        recorder_->ResetSkippedGwVbThisFrame(allow_gw_vb_skip ? draws.size() : 0u);
         VertexPreflight::Context vb_ctx{
             this, fastmem_base_, {draws.data(), dresources.data(), static_cast<uint32_t>(dresources.size())},
             draws.data(), geometry.records.data(), &plan, &cold_pipe_cnt, rec_dyn13, rec_dyn_vi, rec_eds3_mask,

@@ -8033,6 +8033,63 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         }
         storage_timing_.versions_ns = TexProfNowNs() - versions_begin;
         storage_timing_.version_writes = pending_ssbo_readback_[fslot].size();
+        // The guest may reuse these bytes immediately after the wake. Snapshot
+        // unresolved skips now. A later GPU alias can still supersede the copy.
+        if (fastmem_base != nullptr) {
+#ifndef MARIACHII_PUBLIC_BUILD
+            uint32_t fb_uploads = 0u;
+#endif
+            skipped_vbs_.SnapshotMissing(n, draw_res.data(), [&](size_t di, uint32_t s) {
+                const auto& d = draws[di];
+                if (d.pipeline_id == 0u) return;
+                auto& dr = draw_res[di];
+                const auto& st_fb = dr.State();
+                const bool is_inst = ((st_fb.vb_instanced_mask & (1u << s)) != 0u);
+                const uint32_t stride = st_fb.vb_stride[s];
+                const uint64_t bias_elems = (!is_inst && dr.vb_vertex_bias > 0) ? static_cast<uint64_t>(dr.vb_vertex_bias) : 0ull;
+                const uint64_t vgva = dr.vb_gpu_va[s] + bias_elems * stride;
+                if (vgva < 0x100000ull) return;
+                const uint32_t vblim = dr.has_vb_limits ? dr.vb_limit_bytes[s] : 0u;
+                const uint64_t zero_b = (stride == 0u)
+                                            ? tegra::ZeroStrideStreamBytes(st_fb.vtx_attrib_regs, s, kMaxVtxAttribs)
+                                            : 0ull;
+                const uint64_t mv = dr.indexed && dr.indexed_mv != 0u
+                                        ? dr.indexed_mv
+                                        : static_cast<uint64_t>(d.first_vertex) + d.vertex_count;
+                uint64_t vbytes = ComputeStreamUploadBytes(
+                    stride, is_inst, st_fb.vb_divisor[s],
+                    d.first_instance, d.instance_count, mv, bias_elems,
+                    d.vertex_count, dr.indirect_gpu_va != 0ull, vblim, zero_b);
+                if (vbytes == 0ull) return;
+                if (vbytes > 33554432ull) vbytes = 33554432ull;
+                void* dst_p = nullptr;
+                uint64_t hva = 0ull;
+                if (!vtx_ring_.Allocate(static_cast<size_t>(vbytes), (vbytes >= 4096u) ? 64u : 16u, &dst_p, &hva)) {
+                    dr.host_vb_off[s] = UINT64_MAX - 1ull;
+                    return;
+                }
+                ReadGuestBytesSpanZeroGaps(
+                    fastmem_base, vgva, dst_p, static_cast<size_t>(vbytes),
+                    [&](uint64_t g, uint64_t* cg) {
+                        if (translate_span) return translate_span(g, cg, user);
+                        if (cg) *cg = 0x1000ull - (g & 0xFFFull);
+                        return translate_va(g, user);
+                    });
+                const uint64_t off = hva - vtx_ring_.GpuBase();
+                vtx_ring_.FlushCpuRange(static_cast<size_t>(off), static_cast<size_t>(vbytes));
+                dr.host_vb_off[s] = off;
+#ifndef MARIACHII_PUBLIC_BUILD
+                ++fb_uploads;
+#endif
+            });
+#ifndef MARIACHII_PUBLIC_BUILD
+            static uint32_t s_gw_vb_fb_logs = 0u;
+            if (fb_uploads > 0u && s_gw_vb_fb_logs < 8u) {
+                ++s_gw_vb_fb_logs;
+                platform::Log("gpu_rec: GW-VB skip safety-net uploaded %u streams to vtx_ring", fb_uploads);
+            }
+#endif
+        }
         if (prof_tex) t_prep_real_end = TexProfNowNs();
         if (prof_tex && translate_span) {
             std::vector<uint64_t> pages;
@@ -8170,10 +8227,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     // Run pure-host GW->VB / GW->IB serial aliasing & Maxwell3D Quads/QuadStrip triangulation
     // AFTER waking Guest CPU (reads only host draw_res, gpu_written_ranges_, vtx_ring_, ssbo_pool_).
     const uint64_t t_after_drain = prof_tex ? TexProfNowNs() : 0ull;
-    const bool gw_vb_skipped =
-        (gw_vb_skipped_this_frame_.exchange(0u, std::memory_order_relaxed) != 0u && fastmem_base != nullptr);
     bool ran_post_alias = false;
-    std::vector<uint32_t> skipped_miss_draws[kMaxWorkers];
     if (need_serial_vb_ib_alias && !gpu_written_ranges_.empty()) {
         ran_post_alias = true;
         struct PostAliasCtx {
@@ -8185,13 +8239,10 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             uint64_t max_e;
             uint32_t cur_frame32;
             bool gw_bloom_all;
-            bool track_skipped_miss;
-            std::vector<uint32_t>* skipped_miss;
             uint32_t vb_hits[kMaxWorkers]{};
             uint32_t ib_hits[kMaxWorkers]{};
         } pactx{this, draws.data(), draw_res.data(), ssbo_pool_.GpuBase(),
-                gpu_written_min_g_, gpu_written_max_e_, cur_frame32, gpu_written_bloom_all_,
-                gw_vb_skipped, skipped_miss_draws};
+                gpu_written_min_g_, gpu_written_max_e_, cur_frame32, gpu_written_bloom_all_};
         auto alias_range = [](uint32_t begin, uint32_t end, uint32_t wid, void* u) {
             auto* pc = static_cast<PostAliasCtx*>(u);
             auto* self = pc->self;
@@ -8201,8 +8252,6 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             const uint64_t max_e = pc->max_e;
             const uint32_t cf32 = pc->cur_frame32;
             const bool gw_bloom_all = pc->gw_bloom_all;
-            const bool track_skipped = pc->track_skipped_miss;
-            auto& my_skipped = pc->skipped_miss[widx];
             const GpuSsboRange* gw_hit_cache[64]{};
             struct GwMissEntry { uint64_t gva = 0ull; uint32_t need = 0u; uint32_t pad = 0u; };
             GwMissEntry gw_miss_cache[64]{};
@@ -8256,7 +8305,6 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             for (uint32_t di = begin; di < end; ++di) {
                 const auto& d = pc->draws[di];
                 auto& dr = pc->draw_res[di];
-                bool draw_missed_skipped = false;
                 if (dr.indexed && dr.indirect_gpu_va == 0 && dr.ib_gpu_va != 0 &&
                     dr.ib_format != kIbWidenedFromU8) {
                     const uint32_t isz = (dr.ib_format == 2u) ? 4u : ((dr.ib_format == 0u) ? 1u : 2u);
@@ -8290,10 +8338,6 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                     const uint64_t vgva = dr.vb_gpu_va[s] + vb_bias_b;
                     if (vgva < min_g || vgva >= max_e ||
                         (!gw_bloom_all && !GwBloomMayContain(self->gpu_written_bloom_, vgva & ~0xFFFFull))) {
-                        if (track_skipped && !draw_missed_skipped && dr.host_vb_off[s] == UINT64_MAX) {
-                            draw_missed_skipped = true;
-                            my_skipped.push_back(di);
-                        }
                         continue;
                     }
                     uint64_t tight_need = 4ull;
@@ -8353,13 +8397,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                             dr.host_vb_off[s] = vb_off;
                             dr.vb_in_ssbo_mask |= static_cast<uint16_t>(1u << s);
                             ++loc_vb;
-                        } else if (track_skipped && !draw_missed_skipped && dr.host_vb_off[s] == UINT64_MAX) {
-                            draw_missed_skipped = true;
-                            my_skipped.push_back(di);
                         }
-                    } else if (track_skipped && !draw_missed_skipped && dr.host_vb_off[s] == UINT64_MAX) {
-                        draw_missed_skipped = true;
-                        my_skipped.push_back(di);
                     }
                 }
             }
@@ -8391,75 +8429,6 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     recent_written_gw_ring_[cur_frame32 & 3u].swap(frame_written_gw_indices_);
     AdvanceGwWrittenListEpoch();
 
-    // Safety net: if PrepareVertices skipped uploading a VB expecting an active GPU-written
-    // SSBO alias, upload it on the spot whenever aliasing did not claim that stream.
-    if (gw_vb_skipped) {
-#ifndef MARIACHII_PUBLIC_BUILD
-        uint32_t fb_uploads = 0u;
-#endif
-        auto repair_skipped_draw = [&](size_t di) {
-            const auto& d = draws[di];
-            if (d.pipeline_id == 0u) return;
-            auto& dr = draw_res[di];
-            uint32_t miss_m = static_cast<uint32_t>(dr.vb_valid_mask & ~dr.vb_in_ssbo_mask);
-            if (miss_m == 0u) return;
-            const auto& st_fb = dr.State();
-            while (miss_m != 0u) {
-                const uint32_t s = static_cast<uint32_t>(__builtin_ctz(miss_m));
-                miss_m &= miss_m - 1u;
-                if (dr.host_vb_off[s] != UINT64_MAX) continue;
-                const bool is_inst = ((st_fb.vb_instanced_mask & (1u << s)) != 0u);
-                const uint32_t stride = st_fb.vb_stride[s];
-                const uint64_t bias_elems = (!is_inst && dr.vb_vertex_bias > 0) ? static_cast<uint64_t>(dr.vb_vertex_bias) : 0ull;
-                const uint64_t vgva = dr.vb_gpu_va[s] + bias_elems * stride;
-                if (vgva < 0x100000ull) continue;
-                const uint32_t vblim = dr.has_vb_limits ? dr.vb_limit_bytes[s] : 0u;
-                const uint64_t zero_b = (stride == 0u)
-                                            ? tegra::ZeroStrideStreamBytes(st_fb.vtx_attrib_regs, s, kMaxVtxAttribs)
-                                            : 0ull;
-                const uint64_t mv = static_cast<uint64_t>(d.first_vertex) + d.vertex_count;
-                uint64_t vbytes = ComputeStreamUploadBytes(
-                    stride, is_inst, st_fb.vb_divisor[s],
-                    d.first_instance, d.instance_count, mv, bias_elems,
-                    d.vertex_count, dr.indirect_gpu_va != 0ull, vblim, zero_b);
-                if (vbytes == 0ull) continue;
-                if (vbytes > 33554432ull) vbytes = 33554432ull;
-                void* dst_p = nullptr;
-                uint64_t hva = 0ull;
-                if (!vtx_ring_.Allocate(static_cast<size_t>(vbytes), (vbytes >= 4096u) ? 64u : 16u, &dst_p, &hva)) {
-                    dr.host_vb_off[s] = UINT64_MAX - 1ull;
-                    continue;
-                }
-                ReadGuestBytesSpanZeroGaps(
-                    fastmem_base, vgva, dst_p, static_cast<size_t>(vbytes),
-                    [&](uint64_t g, uint64_t* cg) {
-                        if (translate_span) return translate_span(g, cg, user);
-                        if (cg) *cg = 0x1000ull - (g & 0xFFFull);
-                        return translate_va(g, user);
-                    });
-                const uint64_t off = hva - vtx_ring_.GpuBase();
-                vtx_ring_.FlushCpuRange(static_cast<size_t>(off), static_cast<size_t>(vbytes));
-                dr.host_vb_off[s] = off;
-#ifndef MARIACHII_PUBLIC_BUILD
-                ++fb_uploads;
-#endif
-            }
-        };
-        if (ran_post_alias) {
-            for (uint32_t wi = 0u; wi < kMaxWorkers; ++wi) {
-                for (const uint32_t di : skipped_miss_draws[wi]) repair_skipped_draw(di);
-            }
-        } else {
-            for (size_t di = 0; di < n; ++di) repair_skipped_draw(di);
-        }
-#ifndef MARIACHII_PUBLIC_BUILD
-        static uint32_t s_gw_vb_fb_logs = 0u;
-        if (fb_uploads > 0u && s_gw_vb_fb_logs < 8u) {
-            ++s_gw_vb_fb_logs;
-            platform::Log("gpu_rec: GW-VB skip safety-net uploaded %u streams to vtx_ring", fb_uploads);
-        }
-#endif
-    }
     const uint64_t t_bda_begin = prof_tex ? TexProfNowNs() : 0;
     // Build a single frame-level BDA span table for any graphics/mesh draw whose VS/FS/Mesh
     // lowered arbitrary 64-bit GVA memory ops via TryEmitBdaSpanTableAccess.

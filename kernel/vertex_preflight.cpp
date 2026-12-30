@@ -536,10 +536,10 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                         sub_off16 = static_cast<uint16_t>(sub_off);
                     }
                 }
-                if (!is_split && ctx->allow_gw_vb_skip && vbytes > 0ull && vbytes <= 0xFFFFFFFFull &&
+                if (!Early && !is_split && ctx->allow_gw_vb_skip && vbytes > 0ull && vbytes <= 0xFFFFFFFFull &&
                     (dr.vb_snap == nullptr || (dr.vb_snap->vb_mask & (1u << s)) == 0u) &&
                     ctx->ipc->recorder_->IsActiveGpuWrittenVbRange(vgva, static_cast<uint32_t>(vbytes))) {
-                    ctx->ipc->recorder_->NoteSkippedGwVbThisFrame();
+                    ctx->ipc->recorder_->NoteSkippedGwVbThisFrame(di, s);
                     continue;
                 }
                 ctx->out[di].vb_cpu[s] = cpu_va;

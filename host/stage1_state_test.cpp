@@ -1059,6 +1059,37 @@ void CheckDirectDrawMacroShadowMask() {
     CHECK(fe->Draws()[0].first_vertex == 0u);
 }
 
+void CheckSkippedVertexSnapshots() {
+    SkippedVertexStreams skips;
+    std::vector<DrawResources> dr(130);
+    skips.Begin(dr.size());
+    for (unsigned i : {0u, 127u, 128u, 129u}) {
+        dr[i].vb_valid_mask = 0x801fu;
+        dr[i].vb_in_ssbo_mask = 2u;
+        for (auto& offset : dr[i].host_vb_off) offset = UINT64_MAX;
+        dr[i].host_vb_off[2] = 16u;
+        dr[i].host_vb_off[3] = UINT64_MAX - 1u;
+        for (unsigned s : {0u, 1u, 2u, 3u, 5u, 15u, 15u}) skips.Mark(i, s);
+    }
+    unsigned calls = 0;
+    uint32_t guest = 41, saved = 0;
+    auto snapshot = [&](size_t i, uint32_t s) {
+        CHECK(i == 0 || i == 127 || i == 128);
+        CHECK(s == 0 || s == 15);
+        saved = guest;
+        ++calls;
+    };
+    skips.SnapshotMissing(129, dr.data(), snapshot);
+    ++guest;
+    skips.SnapshotMissing(dr.size(), dr.data(), snapshot);
+    CHECK(calls == 6 && saved == 41);
+    skips.Begin(dr.size());
+    skips.Mark(1, 0);
+    skips.Begin(1);
+    skips.SnapshotMissing(dr.size(), dr.data(), snapshot);
+    CHECK(calls == 6);
+}
+
 void CheckVbPointChecks() {
     VbPointChecks points;
     unsigned probes = 0;
@@ -1906,6 +1937,7 @@ int main(int argc, char** argv) {
     CheckVerifiedIndirect();
     CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
+    CheckSkippedVertexSnapshots();
     CheckVbPointChecks();
     CheckWriterCoverage();
     CheckSnapshotDrawReads();
