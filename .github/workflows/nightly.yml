@@ -136,6 +136,24 @@ jobs:
           (cd "$kit_dir" && grep 'Mariachii-Source.tar.gz$' SHA256SUMS | sha256sum --check --strict)
           tar -xzf "$kit_dir/Mariachii-Source.tar.gz" --strip-components=1 "PS5_Mariachii/sources"
 
+          # Normalize 01.000.004 source-kit layout (where zstd/opus/spirv-headers/stb lived under legacy paths)
+          # to the current top-level sources/ layout before building.
+          if [[ -d sources/PS5_Lichii ]]; then
+            [[ -d sources/zstd ]] || mv sources/PS5_Lichii/.cache/cpm/zstd/33618c8 sources/zstd
+            [[ -d sources/opus ]] || mv sources/PS5_Lichii/.cache/cpm/opus/a3f0ec02b3 sources/opus
+            [[ -d sources/spirv-headers ]] || mv sources/PS5_Lichii/.cache/cpm/spirv-headers/vulkan-sdk-1.4.341.0 sources/spirv-headers
+            [[ -d sources/stb ]] || mv sources/PS5_Lichii/externals/stb sources/stb
+            rm -rf sources/PS5_Lichii
+          fi
+          for req in \
+            sources/zstd/build/cmake/CMakeLists.txt \
+            sources/opus/CMakeLists.txt \
+            sources/spirv-headers/include/spirv/unified1/spirv.hpp \
+            sources/stb/stb_image.h \
+            sources/hexkyz-zstd/lib; do
+            [[ -e "$req" ]] || { echo "::error::Missing required source input: $req"; exit 1; }
+          done
+
           # Overlay pinned public PS5_Mesa while preserving Meson's offline zlib packagecache.
           mkdir -p "$kit_dir/mesa-cache"
           cp -a sources/PS5_Mesa/subprojects/packagecache "$kit_dir/mesa-cache/packagecache"
