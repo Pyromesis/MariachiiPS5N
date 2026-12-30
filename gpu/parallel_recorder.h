@@ -3000,6 +3000,7 @@ private:
         gpu_written_valid_until_ = 0u;
     }
     void RefreshAllGwRanges();
+    void ReplaceGwOwners(uint32_t owner, size_t removed, bool growing);
     void MarkComputeTexAliasRange(uint64_t gva, uint64_t sz,
                                   const uint8_t* fastmem_base = nullptr,
                                   uint64_t (*translate_va)(uint64_t, void*) = nullptr,

@@ -3257,7 +3257,7 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
         gpu_written_dirty_ = true;
         gpu_written_valid_until_ = 0u;
     } else {
-        MarkGpuWrittenDirty();
+        ReplaceGwOwners(eidx, absorbed, true);
     }
     if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
     BumpSsboGwAddEpoch(ssbo_entries_[eidx].guest_va, ssbo_entries_[eidx].guest_va + ssbo_entries_[eidx].size);
@@ -4705,11 +4705,13 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
         if (mark_new_gw_written) {
             MarkGwWrittenThisFrame(new_idx, cur_frame, new_write_pass);
         }
-        if (contained_gw.empty() && !all_gw_ranges_dirty_) {
-            InsertGwRangeIncremental(new_idx);
-            gpu_written_dirty_ = true;
-        } else {
-            MarkGpuWrittenDirty();
+        if (contained_gw.empty()) {
+            if (!all_gw_ranges_dirty_) {
+                InsertGwRangeIncremental(new_idx);
+                gpu_written_dirty_ = true;
+            } else {
+                MarkGpuWrittenDirty();
+            }
         }
     }
     if (!contained_gw.empty()) {
@@ -4749,6 +4751,7 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
         }
         gpu_written_ssbo_indices_.resize(w);
         RebuildSsboHash();
+        ReplaceGwOwners(new_idx, contained_gw.size(), false);
         if (++ssbo_pool_epoch_ == 0u) ssbo_pool_epoch_ = 1u;
         if (++desc_cache_epoch_ == 0u) desc_cache_epoch_ = 1u;
         static uint32_t s_abs_gw_logs = 0;
@@ -5039,6 +5042,25 @@ void ParallelRecorder::InsertGwRangeIncremental(uint32_t gidx) {
     AddGwBloomPages(nr.gva & ~0xffffull, nr.end);
     ++storage_timing_.inserts;
     storage_timing_.insert_ns += platform::NowNs() - begin;
+}
+
+void ParallelRecorder::ReplaceGwOwners(uint32_t owner, size_t removed, bool growing) {
+    const bool current = !all_gw_ranges_dirty_;
+    MarkGpuWrittenDirty();
+    if (!current || owner >= ssbo_entries_.size() ||
+        all_gw_ranges_.size() + (growing ? 0u : 1u) != gpu_written_ssbo_indices_.size() + removed) return;
+    const auto& e = ssbo_entries_[owner];
+    if (!e.gpu_written || !e.size || !e.guest_va || e.gw_active_size) return;
+    const GpuSsboRange replacement{e.guest_va, e.guest_va + e.size, e.host_va[0], owner, 0, e.xfb_only};
+    if (!StorageSpan::ReplaceOwners(all_gw_ranges_, replacement, removed, growing, [&](uint32_t index) {
+            return index < ssbo_entries_.size() && !ssbo_entries_[index].guest_va;
+        })) return;
+    all_gw_min_g_ = all_gw_ranges_.front().gva;
+    all_gw_max_e_ = all_gw_ranges_.back().prefix_max_end;
+    AddGwBloomPages(replacement.gva & ~0xffffull, replacement.end);
+    // Only the sorted coverage index is current. Preserve every other
+    // invalidation, including address tables and active writer ranges.
+    all_gw_ranges_dirty_ = false;
 }
 
 void ParallelRecorder::RefreshAllGwRanges() {

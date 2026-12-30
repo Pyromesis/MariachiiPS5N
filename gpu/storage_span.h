@@ -68,6 +68,41 @@ struct StorageSpan {
         return static_cast<size_t>(it - ranges.begin());
     }
 
+    // A grow or a new encompassing writer can retire a contiguous set
+    // of owners. Validate the entire slice before changing the index.
+    template<class Ranges, class Retired>
+    static bool ReplaceOwners(Ranges& ranges, const typename Ranges::value_type& replacement,
+                              size_t removed, bool growing, Retired retired) {
+        if (replacement.end <= replacement.gva || !replacement.hva) return false;
+        auto first = std::lower_bound(ranges.begin(), ranges.end(), replacement.gva,
+            [](const auto& r, uint64_t va) { return r.gva < va; });
+        auto next = first;
+        if (growing) {
+            if (next == ranges.end() || next->gva != replacement.gva ||
+                next->entry_idx != replacement.entry_idx || next->end > replacement.end) return false;
+            ++next;
+        } else if (!removed) {
+            return false;
+        }
+        for (size_t i = 0; i < removed; ++i, ++next) {
+            if (next == ranges.end() || next->gva >= replacement.end || next->end > replacement.end ||
+                next->entry_idx == replacement.entry_idx || !retired(next->entry_idx)) return false;
+        }
+        if (next != ranges.end() && next->gva < replacement.end) return false;
+        // No removed end extends beyond the new end. A later unchanged
+        // prefix maximum therefore proves the entire suffix still valid.
+        const size_t pos = static_cast<size_t>(first - ranges.begin());
+        ranges.erase(first + 1, next);
+        ranges[pos] = replacement;
+        uint64_t high = pos ? ranges[pos - 1].prefix_max_end : 0u;
+        for (size_t i = pos; i < ranges.size(); ++i) {
+            high = std::max(high, ranges[i].end);
+            if (i != pos && ranges[i].prefix_max_end == high) break;
+            ranges[i].prefix_max_end = high;
+        }
+        return true;
+    }
+
     template<class Indices, class Entries>
     bool Expand(const Indices& indices, const Entries& entries) {
         if (!bytes || bytes > kMaxShadow) return false;

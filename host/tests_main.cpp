@@ -5053,6 +5053,41 @@ static void TestStorageSpan() {
     views[0] = {base - 4, 8};
     CHECK(!span.Expand(indices, views), "do not slide base past an owner");
 
+    {
+        struct Range {
+            uint64_t gva, end, hva;
+            uint32_t entry_idx;
+            uint64_t prefix_max_end;
+            bool operator==(const Range&) const = default;
+        };
+        using Index = std::vector<Range>;
+        const Index initial{{10, 120, 1, 0, 120}, {16, 24, 2, 1, 120}, {24, 48, 3, 2, 120},
+                            {64, 80, 4, 3, 120}, {112, 116, 5, 4, 120}, {300, 400, 6, 5, 400}};
+        auto retired = [](uint32_t id) { return id == 2 || id == 3; };
+        auto current = initial;
+        const Range growth{16, 112, 50, 1, 0};
+        CHECK(gpu::StorageSpan::ReplaceOwners(current, growth, 2, true, retired),
+              "replace exact retired interval and retain adjacent owner");
+        const Index after{{10, 120, 1, 0, 120}, {16, 112, 50, 1, 120},
+                          {112, 116, 5, 4, 120}, {300, 400, 6, 5, 400}};
+        CHECK(current == after, "outer writer preserves larger prefix maximum");
+        current = initial;
+        const Range fresh{20, 100, 60, 6, 0};
+        CHECK(gpu::StorageSpan::ReplaceOwners(current, fresh, 2, false, retired) &&
+              current.size() == 5 && current[2].entry_idx == 6 && current[3].entry_idx == 4,
+              "new storage owner replaces a run of writers");
+        current = initial;
+        CHECK(!gpu::StorageSpan::ReplaceOwners(current, growth, 1, true, retired) && current == initial,
+              "an intervening owner forces a full rebuild");
+        CHECK(!gpu::StorageSpan::ReplaceOwners(current, growth, 2, true, [](auto i) { return i == 2; }) &&
+              current == initial, "slot reuse cannot retire a live writer");
+        CHECK(!gpu::StorageSpan::ReplaceOwners(current, Range{16, 70, 50, 1, 0}, 2, true, retired) &&
+              current == initial, "reject a partially absorbed range without changing the index");
+        CHECK(gpu::StorageSpan::ReplaceOwners(current, Range{9, 450, 80, 7, 0}, 6, false,
+              [](auto) { return true; }) && current.size() == 1 && current.front().prefix_max_end == 450,
+              "replace all previous writer ranges");
+    }
+
     struct Owner { uint64_t gva, end, prefix_max_end; uint32_t entry_idx; };
     std::vector<Owner> owners;
     auto isolated = [&](uint64_t start, uint32_t size, uint32_t id, uint32_t old_size) {
