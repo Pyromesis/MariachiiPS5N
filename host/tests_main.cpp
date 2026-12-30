@@ -9514,7 +9514,36 @@ struct DeferredGwGrowthTest {
         for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 12u + i] != static_cast<uint8_t>(0x20u + i)) return false;
         for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 20u + i] != static_cast<uint8_t>(0x30u + i)) return false;
         for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 28u + i] != static_cast<uint8_t>(0x40u + i)) return false;
-        return true;
+
+        // Two overlapping children grow before either copy can run. One
+        // includes a staged tail, the other already owns a nested overlay.
+        // Retarget the parent twice and reuse the first child's index.
+        g.clear();
+        g.push_back({3u, 256u, 256u, 8u, 2u, false, false, {1u, 2u, 3u, 4u}});
+        g.push_back({4u, 0u, 1536u, 12u, 3u, true, false, {}});
+        g.push_back({4u, 512u + 28u, 1540u, 4u, 1u, true, true, {}});
+        g.push_back({5u, 512u, 768u, 36u, 9u, true, false, {}});
+        ParallelRecorder::AdoptDeferredGwCopies(g, 3u, 5u);
+        g.push_back({5u, 256u, 776u, 12u, 3u, true, true, {}});
+        ParallelRecorder::AdoptDeferredGwCopies(g, 4u, 5u);
+        g.push_back({5u, 1536u, 784u, 12u, 3u, true, true, {}});
+        g.push_back({3u, 0u, 2048u, 4u, 1u, true, false, {}});
+        ParallelRecorder::ChainDeferredGwRelocation(g, 3u, 2048u, 2304u);
+        ParallelRecorder::ChainDeferredGwRelocation(g, 5u, 768u, 1024u);
+        ParallelRecorder::ChainDeferredGwRelocation(g, 5u, 1024u, 1280u);
+        for (size_t i = 0; i < 3; ++i) {
+            if (g[i].entry_idx != 5u || !g[i].intermediate || !g[i].is_absorbed_copy) return false;
+        }
+        if (g[0].new_off != 256u || g[1].new_off != 1536u || g[2].new_off != 1540u) return false;
+        if (!ParallelRecorder::ApplyDeferredGwGrowthCopies(pool.data(), pool.size(), g)) return false;
+        if (pool[2048] != 0xcc || pool[2304] != 0x10 || pool[768] != 0xcc || pool[1024] != 0xcc) return false;
+        if (std::memcmp(pool.data() + 1280u, pool.data() + 512u, 8u)) return false;
+        if (std::memcmp(pool.data() + 1288u, pool.data() + 256u, 8u)) return false;
+        if (std::memcmp(pool.data() + 1296u, pool.data(), 4u)) return false;
+        if (std::memcmp(pool.data() + 1300u, pool.data() + 540u, 4u)) return false;
+        if (std::memcmp(pool.data() + 1304u, pool.data() + 8u, 4u)) return false;
+        if (std::memcmp(pool.data() + 1308u, pool.data() + 540u, 8u)) return false;
+        return pool[264u] == 1u && pool[267u] == 4u;
     }
 };
 } // namespace mariachii::gpu

@@ -2694,7 +2694,19 @@ private:
         bool copy_old_prefix = false;
         bool is_absorbed_copy = false;
         std::vector<uint8_t> staged_tail;
+        bool intermediate = false;
     };
+    // Complete the child in its retired slice before overlaying the parent.
+    // Its index can be reused immediately, but its slice lives past the drain.
+    static inline void AdoptDeferredGwCopies(std::vector<DeferredGwGrowth>& growths,
+                                             uint32_t child, uint32_t parent) {
+        for (auto& g : growths) {
+            if (g.entry_idx != child) continue;
+            g.entry_idx = parent;
+            g.is_absorbed_copy = true;
+            g.intermediate = true;
+        }
+    }
     static inline bool ApplyDeferredGwGrowthCopies(uint8_t* pool_base, size_t cap,
                                                    const std::vector<DeferredGwGrowth>& growths,
                                                    void (*flush_range)(size_t off, size_t len, void* u) = nullptr,
@@ -2720,7 +2732,7 @@ private:
                                                  uint32_t entry_idx, size_t prev_off,
                                                  size_t next_off) {
         for (auto& g : growths) {
-            if (g.entry_idx != entry_idx) continue;
+            if (g.entry_idx != entry_idx || g.intermediate) continue;
             if (g.is_absorbed_copy) {
                 if (g.new_off >= prev_off) {
                     g.new_off = next_off + (g.new_off - prev_off);

@@ -2813,7 +2813,7 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
     const bool word_aligned_sizes = ((e0.size & 3u) == 0u) && ((new_sz & 3u) == 0u);
     bool overlap_deferred = already_deferred;
     bool can_defer_absorb =
-        !isolated && !already_deferred && !e0.host_va[1] && !was_large0 && !now_large0 &&
+        !isolated && !e0.host_va[1] && !was_large0 && !now_large0 &&
         prev_slot_active && word_aligned_sizes &&
         (!e0.shadow_words.empty() || e0.cpu_no_access) &&
         ctx_ != nullptr && ctx_->CmdUpdateBuffer != nullptr;
@@ -2831,7 +2831,7 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
                 if (o.UsesLargeShadow() || o.host_va[1] != 0ull ||
                     (o.shadow_words.empty() && !o.cpu_no_access) ||
                     (rel_off & 3ull) != 0ull || (copy_len & 3u) != 0u ||
-                    is_entry_deferred(oidx) || is_entry_in_prev_rb(oidx)) {
+                    is_entry_in_prev_rb(oidx)) {
                     can_defer_absorb = false;
                 }
             }
@@ -2845,7 +2845,8 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
         prev_slot_may_touch && prev_slot_active && word_aligned_sizes &&
         !is_entry_in_prev_rb(eidx) && ctx_ != nullptr && ctx_->CmdUpdateBuffer != nullptr;
     const bool chained_ok =
-        already_deferred && isolated && !e0.host_va[1] && !was_large0 && !now_large0 &&
+        already_deferred && (isolated || can_defer_absorb) &&
+        !e0.host_va[1] && !was_large0 && !now_large0 &&
         prev_slot_active && word_aligned_sizes &&
         (!e0.shadow_words.empty() || e0.cpu_no_access) &&
         ctx_ != nullptr && ctx_->CmdUpdateBuffer != nullptr;
@@ -2859,7 +2860,7 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
         (!prev_slot_active || !prev_slot_may_touch || !e0.shadow_words.empty() || e0.cpu_no_access || was_large0) &&
         (!prev_slot_active || (e0.size & 63u) == 0u || (!now_large0 && word_aligned_sizes));
     const bool in_place_chained =
-        chained_ok && new_sz <= e0.pool_sz &&
+        isolated && chained_ok && new_sz <= e0.pool_sz &&
         (deferred_gw_growths_[static_cast<size_t>(existing_dg_idx)].copy_old_prefix ||
          (!deferred_gw_growths_[static_cast<size_t>(existing_dg_idx)].staged_tail.empty() &&
           deferred_gw_growths_[static_cast<size_t>(existing_dg_idx)].old_bytes +
@@ -3124,6 +3125,7 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
             const uint64_t rel_off = o.guest_va - base_gva;
             const uint32_t copy_len = (rel_off + o.size <= new_sz) ? o.size : static_cast<uint32_t>(new_sz - rel_off);
             if (o.last_presync_frame != cur_frame) absorbed_unsynced = true;
+            if (defer_reloc && overlap_deferred) AdoptDeferredGwCopies(deferred_gw_growths_, oidx, eidx);
             if (o.guest_va >= base_gva + old_sz || o.last_gpu_write_frame >= e.last_gpu_write_frame) {
                 if (defer_reloc) {
                     deferred_gw_growths_.push_back(
