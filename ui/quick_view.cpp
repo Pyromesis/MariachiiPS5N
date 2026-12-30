@@ -10,6 +10,10 @@
 #include <ctime>
 #include <utility>
 
+#ifndef MARIACHII_DISPLAY_VERSION
+#define MARIACHII_DISPLAY_VERSION "dev"
+#endif
+
 namespace mariachii::ui::sol {
 namespace {
 constexpr int glyphs = UiRenderer::kFirstArt, game = glyphs + 1, soft = game + 1, blur = soft + 1,
@@ -319,6 +323,9 @@ void Painter::Header() {
                  550 / 576.f, H(0xc97131, .18f));
     Art(hat, 899, 81, 31);
     Text(935, 92, "Mariachii", 17.3f, red);
+    const float ver_x = 935.f + Measure("Mariachii", 17.3f) + 10.f;
+    const float ver_max = std::max(60.f, (x0 + w - 28.f) - ver_x);
+    Text(ver_x, 92, "·  " MARIACHII_DISPLAY_VERSION, 14.5f, H(0xb96331), L, ver_max);
     const char* word = kPageTitles[int(m.page)];
     if (m.page == Page::Confirm) {
         if (m.confirm == Action::Remove) word = "Delete shot?";

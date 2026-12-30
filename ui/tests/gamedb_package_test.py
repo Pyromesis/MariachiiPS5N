@@ -81,6 +81,16 @@ class GameDBPackaging(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Conflicting Alpha"):
                 release.display_version("01.000.004", notes)
 
+    def test_display_version_override(self):
+        self.assertEqual(release.resolve_display_version("01.000.004", "Nightly-ab74895"), "Nightly-ab74895")
+        self.assertEqual(release.resolve_display_version("01.000.004", "  Nightly-20261230-ab74895  "),
+                         "Nightly-20261230-ab74895")
+        self.assertEqual(release.resolve_display_version("01.000.004", ""),
+                         release.display_version("01.000.004"))
+        for bad in ('Nightly-"bad"', "Nightly-line\nbreak", "Nightly-\\slash", "N" * 41):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                release.resolve_display_version("01.000.004", bad)
+
     def test_ps5_release_identity(self):
         self.assertEqual(release.TITLE, "PPSA99021")
         self.assertEqual(package_release.BINARY, release.TITLE + ".zip")

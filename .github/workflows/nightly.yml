@@ -1,0 +1,240 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+name: Nightly PS5 Pre-Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Optional custom build ID suffix (defaults to 7-char commit SHA)"
+        required: false
+        default: ""
+      force_rebuild_deps:
+        description: "Ignore cached PS5 SDK/Mesa/media deps and rebuild from scratch"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nightly-ps5-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_KIT_TAG: "01.000.004"
+  PS5_MESA_REPO: "https://github.com/mihawk-99/PS5_Mesa.git"
+  PS5_MESA_REF: "a5d38abe5c55545d7babc97422249b34e2055252"
+  KEEP_NIGHTLY_RELEASES: "15"
+
+jobs:
+  nightly-ps5:
+    name: Build & Publish Nightly PS5 Pre-Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout PS5_Mariachii
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 25
+
+      - name: Resolve Nightly Build Identity
+        env:
+          INPUT_BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
+          short_sha=$(git rev-parse --short=7 HEAD)
+          rev12=$(git rev-parse --short=12 HEAD)
+          full_sha=$(git rev-parse HEAD)
+          build_id="${INPUT_BUILD_ID:-$short_sha}"
+          if [[ ! "$build_id" =~ ^[A-Za-z0-9._-]{1,28}$ ]]; then
+            echo "::error::Invalid build_id '$build_id' (must match ^[A-Za-z0-9._-]{1,28}$)"
+            exit 1
+          fi
+          display_version="Nightly-${build_id}"
+          tag_name="nightly-${build_id}"
+          build_date=$(date -u +"%Y-%m-%d %H:%M UTC")
+          {
+            echo "BUILD_ID=$build_id"
+            echo "DISPLAY_VERSION=$display_version"
+            echo "TAG_NAME=$tag_name"
+            echo "SHORT_SHA=$short_sha"
+            echo "REV12=$rev12"
+            echo "FULL_SHA=$full_sha"
+            echo "BUILD_DATE=$build_date"
+          } >> "$GITHUB_ENV"
+          echo "Resolved Nightly build: $display_version (tag=$tag_name, commit=$rev12)"
+
+      - name: Run Offline Packaging & Display-Version Unit Tests
+        run: |
+          python3 -B ui/tests/gamedb_package_test.py
+          python3 -B tools/test_package_source.py
+          MARIACHII_DISPLAY_VERSION="$DISPLAY_VERSION" python3 -B tools/package_homebrew.py --display-version | grep -Fx "$DISPLAY_VERSION"
+
+      - name: Compute Platform Dependency Cache Key
+        id: deps-key
+        env:
+          FORCE_REBUILD: ${{ inputs.force_rebuild_deps }}
+        run: |
+          set -euo pipefail
+          scripts_hash=$(sha256sum tools/prepare-source.sh tools/build-ports.sh tools/build-media.sh tools/build-artwork-http.sh tools/ci_nightly_container.sh | sha256sum | awk '{print substr($1,1,16)}')
+          if [[ "$FORCE_REBUILD" == "true" ]]; then
+            key="ps5-nightly-deps-v1-force-${{ github.run_id }}"
+          else
+            key="ps5-nightly-deps-v1-${SOURCE_KIT_TAG}-${PS5_MESA_REF:0:12}-${scripts_hash}"
+          fi
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "Deps cache key: $key"
+
+      - name: Restore Cached PS5 Platform Dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: ci-cache
+          key: ${{ steps.deps-key.outputs.key }}
+
+      - name: Fetch Verified Source Kit & Latest PS5_Mesa (Cache Miss Only)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          kit_dir="$RUNNER_TEMP/source-kit"
+          mkdir -p "$kit_dir"
+          gh release download "$SOURCE_KIT_TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern "Mariachii-Source.tar.gz" \
+            --pattern "SHA256SUMS" \
+            --dir "$kit_dir"
+          (cd "$kit_dir" && grep 'Mariachii-Source.tar.gz$' SHA256SUMS | sha256sum --check --strict)
+          tar -xzf "$kit_dir/Mariachii-Source.tar.gz" --strip-components=1 "PS5_Mariachii/sources"
+
+          # Overlay pinned public PS5_Mesa while preserving Meson's offline zlib packagecache.
+          mkdir -p "$kit_dir/mesa-cache"
+          cp -a sources/PS5_Mesa/subprojects/packagecache "$kit_dir/mesa-cache/packagecache"
+          rm -rf sources/PS5_Mesa
+          git clone --filter=blob:none --no-checkout "$PS5_MESA_REPO" sources/PS5_Mesa
+          git -C sources/PS5_Mesa checkout --detach "$PS5_MESA_REF"
+          rm -rf sources/PS5_Mesa/.git
+          mkdir -p sources/PS5_Mesa/subprojects
+          cp -a "$kit_dir/mesa-cache/packagecache" sources/PS5_Mesa/subprojects/packagecache
+          rm -rf "$kit_dir"
+
+      - name: Build & Verify Public Nightly PS5 Package (Arch Container)
+        run: |
+          set -euo pipefail
+          chmod +x tools/ci_nightly_container.sh
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e DISPLAY_VERSION="$DISPLAY_VERSION" \
+            -e MARIACHII_MESA_REV="$PS5_MESA_REF" \
+            -e JOBS=4 \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            archlinux:latest \
+            bash /work/tools/ci_nightly_container.sh
+
+      - name: Upload Nightly Workflow Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mariachii-${{ env.DISPLAY_VERSION }}
+          path: |
+            dist/nightly/PPSA99021.zip
+            dist/nightly/SHA256SUMS
+          retention-days: 14
+
+      - name: Publish Nightly Pre-Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          zip_sha=$(awk '{print $1}' dist/nightly/SHA256SUMS)
+          commit_subject=$(git log -1 --pretty=%s HEAD)
+          recent_log=$(git log -n 10 --pretty='- `%h` %s' HEAD)
+
+          notes_file="$RUNNER_TEMP/nightly-notes.md"
+          cat > "$notes_file" <<EOF
+          # Mariachii ${DISPLAY_VERSION}
+
+          **PS5 & PS5 Pro · Automated Nightly Pre-Release · Commit [\`${REV12}\`](https://github.com/${{ github.repository }}/commit/${FULL_SHA})**
+
+          > [!NOTE]
+          > Automated public build produced directly from \`main\` on ${BUILD_DATE}.
+          > Every in-app UI surface (Performance Overlay, Home header, Splash, Quick Menu, About, Licenses, and Loading screen) displays **\`${DISPLAY_VERSION}\`**.
+          > Built with \`MARIACHII_PUBLIC_BUILD=1\` and symbol-verified: **no bug-reporting client, no telemetry, and no developer debug listener are linked**.
+
+          ## Highlights
+          - Latest commit: ${commit_subject}
+
+          ### Recent commits
+          ${recent_log}
+
+          ## Verification & Checksum
+          - **Asset:** \`PPSA99021.zip\` (extract \`PPSA99021/\` to \`/data/homebrew/PPSA99021/\`)
+          - **SHA-256:** \`${zip_sha}\`
+          - **PS5_Mesa revision:** [\`${PS5_MESA_REF:0:12}\`](https://github.com/mihawk-99/PS5_Mesa/commit/${PS5_MESA_REF})
+
+          ## Source, Downloads & Licenses
+          - **Offline / Downloads:** See [DOWNLOADS.md](https://github.com/${{ github.repository }}/blob/${FULL_SHA}/DOWNLOADS.md) for Home network behavior and how to start offline (\`/data/mariachii/offline.mode\`).
+          - **License (GPL-3.0-only + Sec. 7(b)/(c)):** Copyright © 2026 Mihawk (\`https://github.com/mihawk-99\`) — PS5_Mariachii. Corresponding source: [this commit](https://github.com/${{ github.repository }}/tree/${FULL_SHA}), [PS5_Mesa \`${PS5_MESA_REF:0:12}\`](https://github.com/mihawk-99/PS5_Mesa/tree/${PS5_MESA_REF}), and the companion platform source kit in release [\`${SOURCE_KIT_TAG}\`](https://github.com/${{ github.repository }}/releases/tag/${SOURCE_KIT_TAG}) (\`Mariachii-Source.tar.gz\`).
+          - **FFmpeg (LGPL-2.1+):** Mariachii uses [FFmpeg](https://ffmpeg.org/) under the GNU LGPL v2.1 or later; its source and relinking instructions are included in \`Mariachii-Source.tar.gz\`.
+          EOF
+
+          if gh release view "$TAG_NAME" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/nightly/PPSA99021.zip dist/nightly/SHA256SUMS \
+              --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG_NAME" \
+              --repo "${{ github.repository }}" \
+              --title "Mariachii ${DISPLAY_VERSION}" \
+              --notes-file "$notes_file" \
+              --prerelease
+          else
+            gh release create "$TAG_NAME" dist/nightly/PPSA99021.zip dist/nightly/SHA256SUMS \
+              --repo "${{ github.repository }}" \
+              --target "$FULL_SHA" \
+              --title "Mariachii ${DISPLAY_VERSION}" \
+              --notes-file "$notes_file" \
+              --prerelease \
+              --latest=false
+          fi
+
+      - name: Prune Older Nightly Pre-Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          keep = int(os.environ.get("KEEP_NIGHTLY_RELEASES", "15"))
+          current_tag = os.environ["TAG_NAME"]
+
+          raw = subprocess.check_output(
+              ["gh", "api", f"repos/{repo}/releases?per_page=100"],
+              text=True,
+          )
+          releases = json.loads(raw)
+          nightlies = [
+              r for r in releases
+              if r.get("prerelease") and str(r.get("tag_name", "")).startswith("nightly-")
+          ]
+          nightlies.sort(key=lambda r: r.get("created_at", ""), reverse=True)
+
+          for old in nightlies[keep:]:
+              tag = old["tag_name"]
+              if tag == current_tag:
+                  continue
+              print(f"Pruning old nightly pre-release: {tag}")
+              subprocess.run(
+                  ["gh", "release", "delete", tag, "--repo", repo, "--yes", "--cleanup-tag"],
+                  check=False,
+              )
+          PYEOF

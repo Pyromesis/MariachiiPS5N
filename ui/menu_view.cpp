@@ -13,6 +13,10 @@
 #include <ctime>
 #include <string_view>
 
+#ifndef MARIACHII_DISPLAY_VERSION
+#define MARIACHII_DISPLAY_VERSION "dev"
+#endif
+
 namespace mariachii::ui {
 namespace {
 constexpr char kAppName[] = "Mariachii";
@@ -414,10 +418,6 @@ void MenuPainter::Welcome() {
 }
 
 void MenuPainter::Header() {
-    Icon(Hat, 143, 71, 81, white);
-    Text(195, 65, kAppName, 35, ink, true);
-    Icon(GitHub, 208, 109, 24, ink);
-    Text(226, 109, "by mihawk-99", 18, ink, true);
     float lengths[3]{}, total = 0;
     for (int i = 0; i < 3; ++i) {
         lengths[i] = r.MeasureText(tabs[i], 23, true);
@@ -426,6 +426,20 @@ void MenuPainter::Header() {
     const float scale = std::min(1.f, 415.f / std::max(total, 1.f));
     const float half = (total * scale + 98.f) * .5f;
     float tab_x = 960 - half;
+
+    Icon(Hat, 143, 71, 81, white);
+    Text(195, 65, kAppName, 35, ink, true);
+    const float badge_x = 195.f + r.MeasureText(kAppName, 35, true) + 14.f;
+    const float max_badge_w = (tab_x - 102.f) - badge_x;
+    if (max_badge_w >= 68.f) {
+        const float text_w = std::min(max_badge_w - 22.f, r.MeasureText(MARIACHII_DISPLAY_VERSION, 16.5f, true));
+        const float pill_w = text_w + 22.f;
+        const Color badge_fg = dark ? gold : accent;
+        r.DrawRect(badge_x, 51, pill_w, 28, 14, badge_fg.WithAlpha(dark ? .16f : .13f), badge_fg.WithAlpha(.45f), 1.3f);
+        Text(badge_x + pill_w * .5f, 65, MARIACHII_DISPLAY_VERSION, 16.5f, badge_fg, true, Center, text_w);
+    }
+    Icon(GitHub, 208, 109, 24, ink);
+    Text(226, 109, "by mihawk-99", 18, ink, true);
     Shoulder(tab_x - 57, 79, "L1");
     Shoulder(960 + half + 57, 79, "R1");
     for (int i = 0; i < 3; ++i) {
@@ -724,7 +738,8 @@ void MenuPainter::Intro() {
     }
     const auto label = r.Mark();
     Text(960, 608 + 22 * (1 - arrive), kAppName, 81, ink, true, Center);
-    Credits(610, 708, 700, true);
+    Text(960, 666 + 22 * (1 - arrive), MARIACHII_DISPLAY_VERSION, 22, dark ? gold : accent, true, Center, 520);
+    Credits(610, 720, 700, true);
     r.TransformFrom(label, Smooth((s - .09f) / .33f) * (1 - Smooth(dock * 3)));
     r.TransformFrom(mark, 1 - Smooth((dock - .86f) * 7));
 }
@@ -1122,8 +1137,9 @@ void MenuPainter::KeyboardPanel() {
 void MenuPainter::AboutPanel() {
     Panel(502, 124, 916, 832, words.about);
     Icon(Hat, 960, 297, 148, white);
-    Text(960, 411, kAppName, 49, ink, true, Center);
-    Credits(553, 481, 814, true);
+    Text(960, 403, kAppName, 49, ink, true, Center);
+    Text(960, 447, MARIACHII_DISPLAY_VERSION, 21, dark ? gold : accent, true, Center, 520);
+    Credits(553, 488, 814, true);
     r.DrawRect(843, 526, 234, 234, 19, white);
     r.DrawImage(m.qr_, 855, 538, 210, 210, 0);
     Text(960, 804, words.scan_code, 21, muted, false, Center, 814);
@@ -1135,7 +1151,7 @@ void MenuPainter::AboutPanel() {
 
 void MenuPainter::LicensesPanel() {
     Panel(502, 196, 916, 688, words.licenses);
-    Text(960, 354, "PS5_Mariachii  ·  © 2026 Mihawk", 31, ink, true, Center, 814);
+    Text(960, 354, "PS5_Mariachii  ·  " MARIACHII_DISPLAY_VERSION "  ·  © 2026 Mihawk", 29, ink, true, Center, 814);
     Text(960, 408, words.license_summary, 22, ink, false, Center, 814);
     Text(960, 452, "GPL-3.0-only (+ Sec. 7(b)/(c))  ·  github.com/mihawk-99  ·  ui/LICENSE-Mariachii.txt", 19, muted, false, Center, 814);
     r.DrawRect(553, 501, 814, 1, 0, stroke);

@@ -26,7 +26,9 @@
 #include <pthread.h>
 #include <unistd.h>
 
-
+#ifndef MARIACHII_DISPLAY_VERSION
+#define MARIACHII_DISPLAY_VERSION "dev"
+#endif
 
 namespace mariachii::ui {
 namespace {
@@ -1056,6 +1058,8 @@ void MariachiiFrontend::PresentLoadingFrame(UiRenderer* r, const LaunchSelection
             MariachiiConfig::QuitShortcut(sel.quit_hotkey, sel.interface_language);
         r->DrawText(960, 885, hint.c_str(), 22, muted, false, TextAlign::Center);
     }
+    r->DrawText(960, 952, MARIACHII_DISPLAY_VERSION, 18, dark ? Color::Hex(0xffca41) : muted, true,
+                TextAlign::Center, 520);
     const float split = 960 + (r->MeasureText(kGitHubProfile, 21, true) - XCreditWidth(*r, 21)) * .5f;
     r->DrawText(split - 22, 995, kGitHubProfile, 21, ink, true, TextAlign::Right);
     r->DrawRect(split, 994, 1.5f, 32, 0, ink.WithAlpha(.25f));

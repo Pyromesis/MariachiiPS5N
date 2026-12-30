@@ -12,6 +12,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
+
+#ifndef MARIACHII_DISPLAY_VERSION
+#define MARIACHII_DISPLAY_VERSION "dev"
+#endif
 
 namespace mariachii::ui {
 
@@ -413,8 +418,13 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
     const float fps = std::min(999.9f, 1000.f / std::max(ema_dt_ms_, 1.f));
     const auto rate_color = fps >= 58.f ? p.good : fps >= 45.f ? p.warm : p.bad;
 
+    const bool nightly = std::string_view(MARIACHII_DISPLAY_VERSION).starts_with("Nightly-");
     const float w = full ? 496.f : compact ? 422.f : 194.f;
-    const float h = full ? 365.f : compact ? 102.f : 64.f;
+#ifdef MARIACHII_PUBLIC_BUILD
+    const float h = full ? 365.f : compact ? 102.f : (nightly ? 78.f : 64.f);
+#else
+    const float h = full ? 365.f : compact ? (nightly ? 116.f : 102.f) : (nightly ? 78.f : 64.f);
+#endif
     float panel_w = w;
 #ifndef MARIACHII_PUBLIC_BUILD
     const auto ballast = HOT_PARAM(sim_dm_ballast_mib);
@@ -435,17 +445,25 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
         std::snprintf(hardware, sizeof(hardware), "PS5 FAT/SLIM %u%%", gpu_scale);
     }
     const float hw_width = extended ? 135.f : simulated ? 110.f : 82.f;
+    const float dev_ver_w = full ? std::min(136.f, r.MeasureText(MARIACHII_DISPLAY_VERSION, 15.5f, true)) : 0.f;
+    const float hw_x = full ? std::max(247.f, 171.f + dev_ver_w + 10.f) : compact ? 151.f : w - 50;
     if (!full && !compact) panel_w += hw_width + 12;
+    else if (full && hw_x + hw_width + 24.f > panel_w) panel_w = hw_x + hw_width + 24.f;
 #endif
     Panel(r, panel_w, h, opacity_, p, full);
     char buf[128];
     if (full) {
         hat.Draw(r, 19, 17, 37);
         Text(r, 61, 32, "Mariachii", 21, p.text, true, left, 101);
-        Text(r, 171, 34, MARIACHII_DISPLAY_VERSION, 15.5f, p.gold, true, left, 68);
 #ifdef MARIACHII_PUBLIC_BUILD
+        const float max_ver_w = 195.f;
+        const float ver_w = std::min(max_ver_w, r.MeasureText(MARIACHII_DISPLAY_VERSION, 15.5f, true));
+        Text(r, 171, 34, MARIACHII_DISPLAY_VERSION, 15.5f, p.gold, true, left, max_ver_w);
         constexpr Sprite flourish{388, 337, 76, 28};
-        flourish.Draw(r, 251, 27, 35, p.gold);
+        const float fl_x = 171.f + ver_w + 12.f;
+        if (fl_x + 35.f <= w - 88.f) flourish.Draw(r, fl_x, 27, 35, p.gold);
+#else
+        Text(r, 171, 34, MARIACHII_DISPLAY_VERSION, 15.5f, p.gold, true, left, 136.f);
 #endif
     }
     const float cy = full ? 77.f : 32.f;
@@ -453,8 +471,18 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
     std::snprintf(buf, sizeof(buf), "%.1f", fps);
     Text(r, 40, cy, buf, full ? 45.f : 31.f, rate_color, true, left, full ? 101.f : 70.f);
     Text(r, full ? 150 : 115, cy + (full ? 9 : 6), "FPS", full ? 17 : 14, p.gold);
+    if (nightly && !full) {
+        if (compact) {
+#ifdef MARIACHII_PUBLIC_BUILD
+            Text(r, 152, 33, MARIACHII_DISPLAY_VERSION, 12.5f, p.gold, true, left, 110.f);
+#else
+            Text(r, 23, 100, MARIACHII_DISPLAY_VERSION, 12.f, p.gold, true, left, 240.f);
+#endif
+        } else {
+            Text(r, 21, 63, MARIACHII_DISPLAY_VERSION, 11.5f, p.gold, true, left, panel_w - 42.f);
+        }
+    }
 #ifndef MARIACHII_PUBLIC_BUILD
-    const float hw_x = full ? 247.f : compact ? 151.f : w - 50;
     Badge(r, hw_x, full ? 32.f : cy, hw_width, hardware, simulated ? p.warm : p.blue);
 #endif
     if (full || compact) {
