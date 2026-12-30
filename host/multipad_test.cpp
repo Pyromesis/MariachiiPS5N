@@ -1105,3 +1105,1046 @@ int RunKeyboardSelfTest() {
     return 0;
 #undef KB_CHECK
 }
+
+int RunBatchCIpcSelfTest() {
+#define BC_CHECK(cond)                                                                             \
+    do {                                                                                           \
+        if (!(cond)) {                                                                             \
+            std::fprintf(stderr, "batch-c-ipc-self-test FAIL at line %d: %s\n", __LINE__, #cond);  \
+            return 1;                                                                              \
+        }                                                                                          \
+    } while (0)
+
+    std::vector<uint8_t> fastmem(8u * 1024u * 1024u, 0u);
+    constexpr uint64_t tls_va = 0x100000ull;
+    auto* tls = reinterpret_cast<uint32_t*>(fastmem.data() + tls_va);
+    auto ipc = std::make_unique<kernel::IpcHle>();
+    ipc->Init(fastmem.data(), nullptr);
+    ipc->SetProgramId(0x0400000000001234ull);
+    uint32_t last_signaled_ev = 0u;
+    ipc->SetEventSignaler(
+        [](void* ctx, uint32_t h) { *static_cast<uint32_t*>(ctx) = h; },
+        &last_signaled_ev);
+
+    auto read_cmif_resp = [](const uint32_t* t, bool is_domain, uint64_t* out_rc,
+                             uint32_t* out_move, uint32_t* out_copy_cnt, uint32_t* out_copies,
+                             uint32_t* out_dom_obj, uint32_t* out_words, uint32_t max_words) {
+        uint32_t w = 2u;
+        uint32_t move_h = 0u, ncopy = 0u;
+        if ((t[1] >> 31) & 1u) {
+            const uint32_t sh = t[w++];
+            if (sh & 1u) w += 2u;
+            ncopy = (sh >> 1) & 0xFu;
+            const uint32_t nmove = (sh >> 5) & 0xFu;
+            for (uint32_t i = 0; i < ncopy; ++i) {
+                if (out_copies && i < 8u) out_copies[i] = t[w];
+                ++w;
+            }
+            if (nmove > 0u) move_h = t[w];
+            w += nmove;
+        }
+        while ((w & 3u) != 0u) ++w;
+        uint32_t num_dom = 0u;
+        if (is_domain) {
+            num_dom = t[w] & 0xFFu;
+            w += 4u;
+        }
+        const uint64_t r = static_cast<uint64_t>(t[w + 2u]) |
+                           (static_cast<uint64_t>(t[w + 3u]) << 32);
+        w += 4u;
+        if (out_rc) *out_rc = r;
+        if (out_move) *out_move = move_h;
+        if (out_copy_cnt) *out_copy_cnt = ncopy;
+        if (out_words && max_words > 0u) {
+            for (uint32_t i = 0; i < max_words; ++i) out_words[i] = t[w + i];
+        }
+        if (out_dom_obj) {
+            *out_dom_obj = (num_dom > 0u) ? t[w] : 0u;
+        }
+    };
+
+    auto open_svc = [&](uint32_t sm_h, const char* name, bool tipc, uint64_t* out_rc, uint32_t* out_h) {
+        std::memset(tls, 0, 256);
+        uint32_t name_w[2]{};
+        std::memcpy(name_w, name, std::strlen(name) < 8 ? std::strlen(name) : 8);
+        if (tipc) {
+            tls[0] = 16u + 1u; // TIPC cmd 1 (GetService)
+            tls[1] = 2u;
+            tls[2] = name_w[0];
+            tls[3] = name_w[1];
+            ipc->SendSyncRequest(sm_h, tls_va);
+            uint32_t w = 2u;
+            uint32_t mh = 0u;
+            if ((tls[1] >> 31) & 1u) {
+                const uint32_t sh = tls[w++];
+                if (sh & 1u) w += 2u;
+                const uint32_t nc = (sh >> 1) & 0xFu;
+                const uint32_t nm = (sh >> 5) & 0xFu;
+                w += nc;
+                if (nm > 0u) mh = tls[w];
+                w += nm;
+            }
+            if (out_rc) *out_rc = tls[w];
+            if (out_h) *out_h = mh;
+        } else {
+            BuildCmifReq(tls, 1u, name_w, 2u);
+            ipc->SendSyncRequest(sm_h, tls_va);
+            read_cmif_resp(tls, false, out_rc, out_h, nullptr, nullptr, nullptr, nullptr, 0u);
+        }
+    };
+
+    // 1. sm::GetService (CMIF & TIPC) refuses bsd:s / bsd:a with ResultNotAllowed (0x1015), allows bsd:u.
+    const uint64_t sm_name_va = 0x101000ull;
+    std::memcpy(fastmem.data() + sm_name_va, "sm:", 4);
+    uint32_t sm_h = 0u;
+    BC_CHECK(ipc->ConnectToNamedPort(&sm_h, sm_name_va) == 0ull && sm_h != 0u);
+    for (bool tipc : {false, true}) {
+        uint64_t rc = 0;
+        uint32_t h = 0;
+        open_svc(sm_h, "bsd:s", tipc, &rc, &h);
+        BC_CHECK(rc == 0x1015ull && h == 0u);
+        if (tipc) {
+            // TIPC sm::GetService must always include the 1 move-handle descriptor (null handle on error).
+            BC_CHECK(((tls[1] >> 31) & 1u) == 1u && ((tls[2] >> 5) & 0xFu) == 1u && tls[3] == 0u);
+        }
+        open_svc(sm_h, "bsd:a", tipc, &rc, &h);
+        BC_CHECK(rc == 0x1015ull && h == 0u);
+        if (tipc) {
+            BC_CHECK(((tls[1] >> 31) & 1u) == 1u && ((tls[2] >> 5) & 0xFu) == 1u && tls[3] == 0u);
+        }
+    }
+    uint64_t rc = 0;
+    uint32_t bsd_h = 0;
+    open_svc(sm_h, "bsd:u", false, &rc, &bsd_h);
+    BC_CHECK(rc == 0ull && bsd_h != 0u);
+
+    // 2. bsd:u Switch 2 commands: 41 (6 copy event handles), 39 (NoSfEventFd >= 1), 2 + 20 (SO_TYPE/SO_PROTOCOL), 42/43.
+    {
+        uint32_t copies[8]{}, ncopy = 0u, outw[10]{};
+        BuildCmifReq(tls, 41u, nullptr, 0u);
+        ipc->SendSyncRequest(bsd_h, tls_va);
+        read_cmif_resp(tls, false, &rc, nullptr, &ncopy, copies, nullptr, outw, 2u);
+        BC_CHECK(rc == 0ull && ncopy == 6u && outw[0] == 0u && outw[1] == 0u);
+        BC_CHECK(copies[0] != 0u && copies[0] == copies[1] && copies[2] != copies[0] && copies[2] == copies[3]);
+
+        const uint32_t nosf_args[4] = {0u, 0u, 0u, 0u};
+        BuildCmifReq(tls, 39u, nosf_args, 4u);
+        ipc->SendSyncRequest(bsd_h, tls_va);
+        read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, outw, 2u);
+        BC_CHECK(rc == 0ull && outw[0] >= 1u && outw[1] == 0u);
+
+        const uint32_t sock_args[3] = {2u, 2u, 17u}; // AF_INET, SOCK_DGRAM, IPPROTO_UDP
+        BuildCmifReq(tls, 2u, sock_args, 3u);
+        ipc->SendSyncRequest(bsd_h, tls_va);
+        read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, outw, 2u);
+        const uint32_t sock_fd = outw[0];
+        BC_CHECK(rc == 0ull && sock_fd >= 1u);
+
+        // cmd 20 GetSockOpt(fd, SOL_SOCKET=0xFFFF, SO_TYPE=0x1008 & SO_PROTOCOL=0x1029)
+        const uint64_t opt_va = 0x200000ull;
+        for (uint32_t opt : {0x1008u, 0x1029u}) {
+            std::memset(fastmem.data() + opt_va, 0, 8);
+            std::memset(tls, 0, 256);
+            tls[0] = 4u | (1u << 24); // num_b = 1
+            tls[2] = 4u;
+            tls[3] = static_cast<uint32_t>(opt_va);
+            tls[4] = 0u;
+            uint32_t w = 8u;
+            tls[w++] = 0x49434653u;
+            tls[w++] = 0u;
+            tls[w++] = 20u;
+            tls[w++] = 0u;
+            tls[w++] = sock_fd;
+            tls[w++] = 0xFFFFu;
+            tls[w++] = opt;
+            tls[1] = ((w - 5u) + 4u) & 0x3FFu;
+            ipc->SendSyncRequest(bsd_h, tls_va);
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, outw, 3u);
+            BC_CHECK(rc == 0ull && outw[0] == 0u && outw[1] == 0u && outw[2] == 4u);
+            const uint32_t val = ReadU32(fastmem.data() + opt_va);
+            BC_CHECK(val == (opt == 0x1008u ? 2u : 17u));
+        }
+
+        // cmd 42/43 SendMMsgNoMem / RecvMMsgNoMem offline -> {-1, ENOTCONN=57, 0..0}
+        const uint64_t req_va = 0x201000ull;
+        std::memcpy(fastmem.data() + req_va, &sock_fd, 4);
+        for (uint32_t nomem_cmd : {42u, 43u}) {
+            BuildCmifReq(tls, nomem_cmd, nullptr, 0u, req_va, 0x140u);
+            ipc->SendSyncRequest(bsd_h, tls_va);
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, outw, 9u);
+            BC_CHECK(rc == 0ull && outw[0] == 0xFFFFFFFFu && outw[1] == 57u);
+        }
+    }
+
+    // 3. acc:u0 -> AccManager(101) -> LoadNetworkServiceLicenseKindAsync(170) -> AccLicenseAsync
+    {
+        uint32_t acc_h = 0;
+        open_svc(sm_h, "acc:u0", false, &rc, &acc_h);
+        BC_CHECK(rc == 0ull && acc_h != 0u);
+        std::memset(tls, 0, 256);
+        tls[0] = 5u; // Control: ConvertCurrentObjectToDomain
+        tls[4] = 0x49434653u;
+        tls[6] = 0u;
+        tls[1] = 8u;
+        ipc->SendSyncRequest(acc_h, tls_va);
+        uint32_t root_obj = 0u;
+        read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, &root_obj, 1u);
+        BC_CHECK(rc == 0ull && root_obj != 0u);
+
+        BuildDomainReq(tls, root_obj, 101u, nullptr, 0u);
+        ipc->SendSyncRequest(acc_h, tls_va);
+        uint32_t mgr_obj = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &mgr_obj, nullptr, 0u);
+        BC_CHECK(rc == 0ull && mgr_obj != 0u);
+
+        BuildDomainReq(tls, mgr_obj, 170u, nullptr, 0u);
+        ipc->SendSyncRequest(acc_h, tls_va);
+        uint32_t lic_obj = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &lic_obj, nullptr, 0u);
+        BC_CHECK(rc == 0ull && lic_obj != 0u);
+
+        uint32_t copies[8]{}, ncopy = 0u, outw[4]{};
+        last_signaled_ev = 0u;
+        BuildDomainReq(tls, lic_obj, 0u, nullptr, 0u); // GetSystemEvent
+        ipc->SendSyncRequest(acc_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, &ncopy, copies, nullptr, nullptr, 0u);
+        BC_CHECK(rc == 0ull && ncopy == 1u && copies[0] != 0u && last_signaled_ev == copies[0]);
+
+        BuildDomainReq(tls, lic_obj, 2u, nullptr, 0u); // HasDone
+        ipc->SendSyncRequest(acc_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, outw, 2u);
+        BC_CHECK(rc == 0ull && outw[0] == 1u);
+
+        BuildDomainReq(tls, lic_obj, 3u, nullptr, 0u); // GetResult -> NSA registration required
+        ipc->SendSyncRequest(acc_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+        BC_CHECK(rc == ((200ull << 9) | 124ull));
+
+        BuildDomainReq(tls, lic_obj, 4u, nullptr, 0u); // GetNetworkServiceLicenseKind -> 0
+        ipc->SendSyncRequest(acc_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, outw, 2u);
+        BC_CHECK(rc == 0ull && outw[0] == 0u);
+    }
+
+    // 4. nvdrv: ioctl trailing-byte zeroing, GetCharacteristics3 (0xB8=0x3, 0xBC=0x7),
+    //    zeroed syncpoint (0,0) EventWait, and NVMAP_IOC_FREE unmapping owned GPU VAs.
+    {
+        uint32_t nv_h = 0;
+        open_svc(sm_h, "nvdrv", false, &rc, &nv_h);
+        BC_CHECK(rc == 0ull && nv_h != 0u);
+
+        auto nv_open = [&](const char* path) -> uint32_t {
+            const uint64_t pva = 0x210000ull;
+            std::memset(fastmem.data() + pva, 0, 64);
+            std::memcpy(fastmem.data() + pva, path, std::strlen(path) + 1);
+            BuildCmifReq(tls, 0u, nullptr, 0u, pva, std::strlen(path) + 1);
+            ipc->SendSyncRequest(nv_h, tls_va);
+            uint32_t outw[2]{};
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, outw, 2u);
+            BC_CHECK(rc == 0ull && outw[1] == 0u);
+            return outw[0];
+        };
+
+        auto nv_ioctl = [&](uint32_t cmd, uint32_t fd, uint32_t ioctl_id,
+                            uint64_t in_va, uint64_t in_sz, uint64_t out_va, uint64_t out_sz,
+                            uint64_t inl_out_va = 0, uint64_t inl_out_sz = 0) -> uint32_t {
+            std::memset(tls, 0, 256);
+            const uint32_t num_a = (in_va && in_sz) ? 1u : 0u;
+            const uint32_t num_b = ((out_va && out_sz) ? 1u : 0u) + ((inl_out_va && inl_out_sz) ? 1u : 0u);
+            tls[0] = 4u | (num_a << 20) | (num_b << 24);
+            uint32_t w = 2u;
+            if (num_a) {
+                tls[w++] = static_cast<uint32_t>(in_sz);
+                tls[w++] = static_cast<uint32_t>(in_va);
+                tls[w++] = 0u;
+            }
+            if (out_va && out_sz) {
+                tls[w++] = static_cast<uint32_t>(out_sz);
+                tls[w++] = static_cast<uint32_t>(out_va);
+                tls[w++] = 0u;
+            }
+            if (inl_out_va && inl_out_sz) {
+                tls[w++] = static_cast<uint32_t>(inl_out_sz);
+                tls[w++] = static_cast<uint32_t>(inl_out_va);
+                tls[w++] = 0u;
+            }
+            const uint32_t raw_start = w;
+            while ((w & 3u) != 0u) ++w;
+            tls[w++] = 0x49434653u;
+            tls[w++] = 0u;
+            tls[w++] = cmd;
+            tls[w++] = 0u;
+            tls[w++] = fd;
+            tls[w++] = ioctl_id;
+            tls[1] = ((w - raw_start) + 4u) & 0x3FFu;
+            ipc->SendSyncRequest(nv_h, tls_va);
+            uint32_t outw[2]{};
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, outw, 2u);
+            BC_CHECK(rc == 0ull);
+            return outw[0];
+        };
+
+        const uint32_t ctrl_gpu_fd = nv_open("/dev/nvhost-ctrl-gpu");
+        const uint64_t in_va = 0x220000ull, out_va = 0x221000ull, inl_va = 0x222000ull;
+        const uint64_t req_bsz = 0xD8ull;
+        std::memset(fastmem.data() + in_va, 0, 16);
+        std::memcpy(fastmem.data() + in_va, &req_bsz, 8);
+        std::memset(fastmem.data() + out_va, 0xCC, 0x100);
+        std::memset(fastmem.data() + inl_va, 0xDD, 0x100);
+        BC_CHECK(nv_ioctl(12u, ctrl_gpu_fd, 0xC0104705u, in_va, 16u, out_va, 0x100u, inl_va, 0x100u) == 0u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x40u) == 0x806u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x64u) == 0xC76Fu);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x98u) == 1u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0xB4u) == 64u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0xB8u) == 0x3u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0xBCu) == 0x7u);
+        BC_CHECK(fastmem[out_va + 0xF8u] == 0u && fastmem[inl_va + 0xF8u] == 0u);
+
+        // Switch 2 NVN2 0xD0 layout: preserve big_page_size, gpfifo_class=0xC56F, and zero gr_compbit_store_base_hw at 0x98.
+        const uint64_t req_bsz_d0 = 0xD0ull;
+        std::memset(fastmem.data() + in_va, 0, 16);
+        std::memcpy(fastmem.data() + in_va, &req_bsz_d0, 8);
+        std::memset(fastmem.data() + out_va, 0xCC, 0x100);
+        std::memset(fastmem.data() + inl_va, 0xDD, 0x100);
+        BC_CHECK(nv_ioctl(12u, ctrl_gpu_fd, 0xC0104705u, in_va, 16u, out_va, 0x100u, inl_va, 0x100u) == 0u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x28u) == 0x20000u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x34u) == 0x30000u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x40u) == 0x808u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x44u) == 0x80u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x64u) == 0xC56Fu);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0x98u) == 0u);
+        BC_CHECK(ReadU32(fastmem.data() + inl_va + 0xB4u) == 64u);
+
+        const uint32_t ctrl_fd = nv_open("/dev/nvhost-ctrl");
+        std::memset(fastmem.data() + in_va, 0, 16);
+        std::memset(fastmem.data() + out_va, 0xAA, 16);
+        BC_CHECK(nv_ioctl(1u, ctrl_fd, 0xC010001Du, in_va, 16u, out_va, 16u) == 0u);
+
+        const uint32_t nvmap_fd = nv_open("/dev/nvmap");
+        const uint32_t as_fd = nv_open("/dev/nvhost-as-gpu");
+
+        // AllocAsEx (0x4109): Switch 2 NVN2 (0xD0) with big_ps=0 + va_split=0 keeps va_end
+        // unchanged for 0x410B shim_addr (ve - 256 MiB <= ve) while exposing 2 contiguous VA
+        // regions via 0x4108 (small + big below shim) AND honoring partial 24B inline copy.
+        {
+            const uint32_t as_nvn2_fd = nv_open("/dev/nvhost-as-gpu");
+            std::memset(fastmem.data() + in_va, 0, 48);
+            const uint32_t flags_nvn2 = 5u;
+            const uint64_t vs2 = 0x8000000ull, ve2 = 0xC000000000ull;
+            std::memcpy(fastmem.data() + in_va + 0, &flags_nvn2, 4);
+            std::memcpy(fastmem.data() + in_va + 16, &vs2, 8);
+            std::memcpy(fastmem.data() + in_va + 24, &ve2, 8);
+            BC_CHECK(nv_ioctl(1u, as_nvn2_fd, 0x40284109u, in_va, 40u, out_va, 40u) == 0u);
+
+            std::memset(fastmem.data() + out_va, 0, 32);
+            BC_CHECK(nv_ioctl(1u, as_nvn2_fd, 0x8010410Bu, in_va, 16u, out_va, 16u) == 0u);
+            const uint64_t shim_va = ReadU64(fastmem.data() + out_va);
+            BC_CHECK(shim_va == 0xBFF0000000ull && ReadU32(fastmem.data() + out_va + 8u) == 0x1000u);
+
+            // Full 48B query returns 2 non-overlapping regions covering [vs2, shim_va).
+            std::memset(fastmem.data() + in_va, 0, 16);
+            std::memset(fastmem.data() + out_va, 0, 80);
+            std::memset(fastmem.data() + inl_va, 0, 80);
+            BC_CHECK(nv_ioctl(12u, as_nvn2_fd, 0xC0404108u, in_va, 16u, out_va, 80u, inl_va, 80u) == 0u);
+            BC_CHECK(ReadU32(fastmem.data() + out_va + 8u) == 48u);
+            const uint64_t r0_off = ReadU64(fastmem.data() + inl_va + 0u);
+            const uint32_t r0_ps = ReadU32(fastmem.data() + inl_va + 8u);
+            const uint64_t r0_pg = ReadU64(fastmem.data() + inl_va + 16u);
+            const uint64_t r1_off = ReadU64(fastmem.data() + inl_va + 24u);
+            const uint32_t r1_ps = ReadU32(fastmem.data() + inl_va + 32u);
+            const uint64_t r1_pg = ReadU64(fastmem.data() + inl_va + 40u);
+            BC_CHECK(r0_off == vs2 && r0_ps == 0x1000u && r1_ps == 0x20000u);
+            BC_CHECK(r0_off + r0_pg * r0_ps == r1_off && r1_off + r1_pg * r1_ps == shim_va);
+
+            // Partial 24B inline copy must copy Region 0 instead of dropping all bytes.
+            std::memset(fastmem.data() + inl_va, 0xEE, 48);
+            BC_CHECK(nv_ioctl(12u, as_nvn2_fd, 0xC0404108u, in_va, 16u, out_va, 40u, inl_va, 24u) == 0u);
+            BC_CHECK(ReadU64(fastmem.data() + inl_va + 0u) == vs2);
+            BC_CHECK(ReadU32(fastmem.data() + inl_va + 8u) == 0x1000u);
+            BC_CHECK(ReadU64(fastmem.data() + inl_va + 16u) == r0_pg);
+        }
+
+        // AllocAsEx (0x4109): explicit big_page_size=0x20000 exposes both small + big VA regions via 0x4108.
+        {
+            std::memset(fastmem.data() + in_va, 0, 48);
+            const uint32_t big_ps = 0x20000u;
+            const uint64_t vs = 0x1000000ull, ve = 0x100000000ull;
+            std::memcpy(fastmem.data() + in_va + 8, &big_ps, 4);
+            std::memcpy(fastmem.data() + in_va + 16, &vs, 8);
+            std::memcpy(fastmem.data() + in_va + 24, &ve, 8);
+            BC_CHECK(nv_ioctl(1u, as_fd, 0x40284109u, in_va, 40u, out_va, 40u) == 0u);
+
+            std::memset(fastmem.data() + in_va, 0, 16);
+            std::memset(fastmem.data() + out_va, 0, 80);
+            std::memset(fastmem.data() + inl_va, 0, 80);
+            BC_CHECK(nv_ioctl(12u, as_fd, 0xC0104108u, in_va, 16u, out_va, 80u, inl_va, 80u) == 0u);
+            BC_CHECK(ReadU32(fastmem.data() + out_va + 8u) == 48u);
+            BC_CHECK(ReadU32(fastmem.data() + inl_va + 8u) == 0x1000u);
+            BC_CHECK(ReadU32(fastmem.data() + inl_va + 32u) == 0x20000u);
+        }
+        const uint32_t alloc_sz = 0x20000u;
+        std::memset(fastmem.data() + in_va, 0, 32);
+        std::memcpy(fastmem.data() + in_va, &alloc_sz, 4);
+        BC_CHECK(nv_ioctl(1u, nvmap_fd, 0xC0080101u, in_va, 8u, out_va, 8u) == 0u);
+        const uint32_t nv_handle = ReadU32(fastmem.data() + out_va + 4u);
+        BC_CHECK(nv_handle != 0u);
+
+        const uint64_t backing_cpu = 0x300000ull;
+        std::memset(fastmem.data() + in_va, 0, 32);
+        std::memcpy(fastmem.data() + in_va + 0, &nv_handle, 4);
+        std::memcpy(fastmem.data() + in_va + 24, &backing_cpu, 8);
+        BC_CHECK(nv_ioctl(1u, nvmap_fd, 0xC0200104u, in_va, 32u, out_va, 32u) == 0u);
+
+        const uint64_t map_gva = 0x50000000ull;
+        const uint32_t map_flags = 1u; // fixed VA
+        const uint64_t map_sz = 0x20000ull;
+        std::memset(fastmem.data() + in_va, 0, 40);
+        std::memcpy(fastmem.data() + in_va + 0, &map_flags, 4);
+        std::memcpy(fastmem.data() + in_va + 8, &nv_handle, 4);
+        std::memcpy(fastmem.data() + in_va + 24, &map_sz, 8);
+        std::memcpy(fastmem.data() + in_va + 32, &map_gva, 8);
+        BC_CHECK(nv_ioctl(1u, as_fd, 0xC0284106u, in_va, 40u, out_va, 40u) == 0u);
+        BC_CHECK(ipc->TestTranslateGpuVa(map_gva) == backing_cpu);
+
+        const uint64_t epoch_before = ipc->TestGpuTlbEpoch();
+        std::memset(fastmem.data() + in_va, 0, 24);
+        std::memcpy(fastmem.data() + in_va, &nv_handle, 4);
+        BC_CHECK(nv_ioctl(1u, nvmap_fd, 0xC0180105u, in_va, 24u, out_va, 24u) == 0u);
+        BC_CHECK(ipc->TestTranslateGpuVa(map_gva) == 0ull);
+        BC_CHECK(ipc->TestGpuTlbEpoch() > epoch_before);
+
+        // 0x4106 MODIFY (flags & 0x100) maps at gpu_va + buf_ofs without shrinking nv_as_mappings_[gpu_va],
+        // and 0x4103 FREE_SPACE unmaps & trims live mappings cleanly.
+        {
+            const uint32_t sz_mod = 0x40000u;
+            std::memset(fastmem.data() + in_va, 0, 32);
+            std::memcpy(fastmem.data() + in_va, &sz_mod, 4);
+            BC_CHECK(nv_ioctl(1u, nvmap_fd, 0xC0080101u, in_va, 8u, out_va, 8u) == 0u);
+            const uint32_t h_mod = ReadU32(fastmem.data() + out_va + 4u);
+            const uint64_t cpu_mod = 0x340000ull;
+            std::memset(fastmem.data() + in_va, 0, 32);
+            std::memcpy(fastmem.data() + in_va + 0, &h_mod, 4);
+            std::memcpy(fastmem.data() + in_va + 24, &cpu_mod, 8);
+            BC_CHECK(nv_ioctl(1u, nvmap_fd, 0xC0200104u, in_va, 32u, out_va, 32u) == 0u);
+
+            const uint64_t gva_mod = 0x52000000ull;
+            const uint32_t fl_fix = 1u;
+            const uint64_t full_sz = 0x40000ull;
+            std::memset(fastmem.data() + in_va, 0, 40);
+            std::memcpy(fastmem.data() + in_va + 0, &fl_fix, 4);
+            std::memcpy(fastmem.data() + in_va + 8, &h_mod, 4);
+            std::memcpy(fastmem.data() + in_va + 24, &full_sz, 8);
+            std::memcpy(fastmem.data() + in_va + 32, &gva_mod, 8);
+            BC_CHECK(nv_ioctl(1u, as_fd, 0xC0284106u, in_va, 40u, out_va, 40u) == 0u);
+
+            // MODIFY middle 0x10000 at buf_ofs=0x10000: must map gva_mod+0x10000 -> cpu_mod+0x10000
+            // and keep full 0x40000 mapping intact on both ends.
+            const uint32_t fl_mod = 0x101u;
+            const uint64_t sub_ofs = 0x10000ull, sub_sz = 0x10000ull;
+            std::memset(fastmem.data() + in_va, 0, 40);
+            std::memcpy(fastmem.data() + in_va + 0, &fl_mod, 4);
+            std::memcpy(fastmem.data() + in_va + 8, &h_mod, 4);
+            std::memcpy(fastmem.data() + in_va + 16, &sub_ofs, 8);
+            std::memcpy(fastmem.data() + in_va + 24, &sub_sz, 8);
+            std::memcpy(fastmem.data() + in_va + 32, &gva_mod, 8);
+            BC_CHECK(nv_ioctl(1u, as_fd, 0xC0284106u, in_va, 40u, out_va, 40u) == 0u);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod) == cpu_mod);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod + 0x10000ull) == cpu_mod + 0x10000ull);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod + 0x30000ull) == cpu_mod + 0x30000ull);
+
+            // FREE_SPACE (0x4103) of [gva_mod+0x20000, gva_mod+0x40000) unmaps upper half only.
+            const uint64_t free_off = gva_mod + 0x20000ull;
+            const uint32_t free_pgs = 0x20u, free_ps = 0x1000u;
+            std::memset(fastmem.data() + in_va, 0, 16);
+            std::memcpy(fastmem.data() + in_va + 0, &free_off, 8);
+            std::memcpy(fastmem.data() + in_va + 8, &free_pgs, 4);
+            std::memcpy(fastmem.data() + in_va + 12, &free_ps, 4);
+            BC_CHECK(nv_ioctl(1u, as_fd, 0xC0104103u, in_va, 16u, out_va, 16u) == 0u);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod) == cpu_mod);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod + 0x20000ull) == 0ull);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod + 0x30000ull) == 0ull);
+
+            // UNMAP_BUFFER (0x4105) clears remaining lower half.
+            std::memset(fastmem.data() + in_va, 0, 8);
+            std::memcpy(fastmem.data() + in_va, &gva_mod, 8);
+            BC_CHECK(nv_ioctl(1u, as_fd, 0xC0084105u, in_va, 8u, out_va, 8u) == 0u);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod) == 0ull);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_mod + 0x10000ull) == 0ull);
+        }
+    }
+
+    // 5. nx2:gsv (via appletOE -> AmSelfController cmd 2000) bounds (991/911/426)
+    //    + GameChat native_imgs_ primary/alias GMMU mapping (429/426/427/112)
+    //    + Nx2Video 311 refusing native_imgs_ IDs.
+    uint32_t am_h = 0u, am_proxy = 0u;
+    {
+        open_svc(sm_h, "appletOE", false, &rc, &am_h);
+        BC_CHECK(rc == 0ull && am_h != 0u);
+        std::memset(tls, 0, 256);
+        tls[0] = 5u;
+        tls[4] = 0x49434653u;
+        tls[6] = 0u;
+        tls[1] = 8u;
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t am_root = 0u;
+        read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, &am_root, 1u);
+        BC_CHECK(rc == 0ull && am_root != 0u);
+
+        BuildDomainReq(tls, am_root, 0u, nullptr, 0u); // OpenApplicationProxy
+        ipc->SendSyncRequest(am_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &am_proxy, nullptr, 0u);
+        BC_CHECK(rc == 0ull && am_proxy != 0u);
+
+        BuildDomainReq(tls, am_proxy, 1u, nullptr, 0u); // GetSelfController
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t self_ctrl = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &self_ctrl, nullptr, 0u);
+        BC_CHECK(rc == 0ull && self_ctrl != 0u);
+
+        BuildDomainReq(tls, self_ctrl, 2000u, nullptr, 0u); // GetNx2GraphicsSystemSession -> copy handle
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t copies[8]{}, ncopy = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, &ncopy, copies, nullptr, nullptr, 0u);
+        const uint32_t gsv_h = (ncopy >= 1u) ? copies[0] : 0u;
+        BC_CHECK(rc == 0ull && gsv_h != 0u);
+
+        auto tipc_call = [&](uint32_t h, uint32_t cmd, const uint32_t* a, uint32_t n,
+                             uint32_t* out_rc32, uint32_t* out_words, uint32_t max_out,
+                             uint32_t* out_move = nullptr) {
+            std::memset(tls, 0, 256);
+            tls[0] = 16u + cmd;
+            tls[1] = n;
+            for (uint32_t i = 0; i < n; ++i) tls[2u + i] = a[i];
+            ipc->SendSyncRequest(h, tls_va);
+            uint32_t w = 2u;
+            uint32_t mh = 0u;
+            if ((tls[1] >> 31) & 1u) {
+                const uint32_t sh = tls[w++];
+                if (sh & 1u) w += 2u;
+                const uint32_t nc = (sh >> 1) & 0xFu;
+                const uint32_t nm = (sh >> 5) & 0xFu;
+                if (nc > 0u) mh = tls[w];
+                w += nc;
+                if (nm > 0u) mh = tls[w];
+                w += nm;
+            }
+            if (out_rc32) *out_rc32 = tls[w];
+            if (out_words) {
+                for (uint32_t i = 0; i < max_out; ++i) out_words[i] = tls[w + 1u + i];
+            }
+            if (out_move) *out_move = mh;
+        };
+
+        uint32_t pref[18]{};
+        pref[2] = (127u) | (127u << 16);
+        pref[16] = 200u;
+        uint32_t trc = 0u, tw[40]{};
+        tipc_call(gsv_h, 991u, pref, 17u, &trc, tw, 4u);
+        BC_CHECK(trc == 0x1c226fu);
+        tipc_call(gsv_h, 911u, pref, 18u, &trc, tw, 1u);
+        BC_CHECK(trc == 0x1c226fu);
+
+        const uint32_t cm_small[3] = {0u, 0x1000u, 0u};
+        tipc_call(gsv_h, 111u, cm_small, 3u, &trc, tw, 1u);
+        const uint32_t small_mem = tw[0];
+        BC_CHECK(trc == 0u && small_mem != 0u);
+        const uint32_t bind_small[5] = {small_mem, 0x400000u, 0u, 0x1000u, 0u};
+        tipc_call(gsv_h, 114u, bind_small, 5u, &trc, tw, 0u);
+        BC_CHECK(trc == 0u);
+        pref[16] = 1u;
+        pref[17] = small_mem;
+        tipc_call(gsv_h, 911u, pref, 18u, &trc, tw, 1u);
+        const uint32_t oob_dec_img = tw[0];
+        BC_CHECK(trc == 0u && oob_dec_img != 0u);
+        tipc_call(gsv_h, 426u, &oob_dec_img, 1u, &trc, tw, 37u);
+        BC_CHECK(trc == 0x1c226fu);
+
+        const uint32_t cm_cam[3] = {0u, 0x100000u, 0u};
+        tipc_call(gsv_h, 111u, cm_cam, 3u, &trc, tw, 1u);
+        const uint32_t cam_mem = tw[0];
+        const uint32_t bind_cam[5] = {cam_mem, 0x500000u, 0u, 0x100000u, 0u};
+        tipc_call(gsv_h, 114u, bind_cam, 5u, &trc, tw, 0u);
+        uint32_t npref[18]{};
+        npref[1] = 2u;
+        npref[2] = (63u) | (63u << 16);
+        npref[4] = 4u;
+        npref[5] = 4u;
+        npref[6] = 1u;
+        npref[16] = 1u;
+        npref[17] = cam_mem;
+        tipc_call(gsv_h, 429u, npref, 18u, &trc, tw, 1u);
+        const uint32_t cam_img = tw[0];
+        BC_CHECK(trc == 0u && cam_img != 0u);
+
+        tipc_call(gsv_h, 426u, &cam_img, 1u, &trc, tw, 37u);
+        const uint64_t gva1 = static_cast<uint64_t>(tw[0]) | (static_cast<uint64_t>(tw[1]) << 32);
+        BC_CHECK(trc == 0u && gva1 == 0x500000ull && ipc->TestTranslateGpuVa(gva1) == 0x500000ull);
+
+        tipc_call(gsv_h, 426u, &cam_img, 1u, &trc, tw, 37u);
+        const uint64_t gva2 = static_cast<uint64_t>(tw[0]) | (static_cast<uint64_t>(tw[1]) << 32);
+        BC_CHECK(trc == 0u && gva2 != 0ull && gva2 != gva1 && ipc->TestTranslateGpuVa(gva2) == 0x500000ull);
+
+        uint32_t vdec_h = 0u;
+        tipc_call(gsv_h, 902u, nullptr, 0u, &trc, tw, 0u, &vdec_h);
+        BC_CHECK(trc == 0u && vdec_h != 0u);
+        tipc_call(vdec_h, 311u, &cam_img, 1u, &trc, tw, 4u);
+        BC_CHECK(trc == 0x1c226fu);
+
+        const uint32_t unmap_alias[4] = {cam_img, 0u, static_cast<uint32_t>(gva2), static_cast<uint32_t>(gva2 >> 32)};
+        tipc_call(gsv_h, 427u, unmap_alias, 4u, &trc, tw, 0u);
+        BC_CHECK(trc == 0u && ipc->TestTranslateGpuVa(gva2) == 0ull);
+        tipc_call(gsv_h, 112u, &cam_mem, 1u, &trc, tw, 0u);
+        BC_CHECK(trc == 0u && ipc->TestTranslateGpuVa(gva1) == 0ull);
+
+        // 5b. nx2:gpu cmd=101 implicit identity fallback MUST NEVER override explicit cmd=211 maps
+        //     (nor must cmd=102 destroying an overlapping CPU buffer clobber explicit GPU VAs),
+        //     and TLB spans + CompactGpuMaps() must preserve strict explicit-over-implicit priority.
+        uint32_t gpu_h = 0u;
+        tipc_call(gsv_h, 497u, nullptr, 0u, &trc, tw, 0u, &gpu_h);
+        BC_CHECK(trc == 0u && gpu_h != 0u);
+
+        auto gpu_reg101 = [&](uint64_t start, uint64_t sz, uint32_t* out_h) -> int {
+            const uint64_t last = start + sz - 1ull;
+            const uint32_t args[4] = {
+                static_cast<uint32_t>(start), static_cast<uint32_t>(start >> 32),
+                static_cast<uint32_t>(last), static_cast<uint32_t>(last >> 32),
+            };
+            uint32_t r = 1u, outw[4]{};
+            tipc_call(gpu_h, 101u, args, 4u, &r, outw, 1u);
+            BC_CHECK(r == 0u && outw[0] != 0u);
+            *out_h = outw[0];
+            return 0;
+        };
+        auto gpu_map211 = [&](uint64_t gva, uint64_t sz, uint32_t h, uint64_t ofs) -> int {
+            const uint64_t last = gva + sz - 1ull;
+            uint32_t args[16]{};
+            args[0] = 1u;
+            args[1] = static_cast<uint32_t>(gva);
+            args[2] = static_cast<uint32_t>(gva >> 32);
+            args[3] = static_cast<uint32_t>(last);
+            args[4] = static_cast<uint32_t>(last >> 32);
+            args[5] = h;
+            args[6] = static_cast<uint32_t>(ofs);
+            args[7] = static_cast<uint32_t>(ofs >> 32);
+            args[10] = 6u;
+            uint32_t r = 1u, outw[4]{};
+            tipc_call(gpu_h, 211u, args, 16u, &r, outw, 1u);
+            BC_CHECK(r == 0u);
+            return 0;
+        };
+        auto gpu_unmap213 = [&](uint64_t gva, uint64_t sz) -> int {
+            const uint64_t last = gva + sz - 1ull;
+            uint32_t args[7]{};
+            args[0] = 1u;
+            args[1] = static_cast<uint32_t>(gva);
+            args[2] = static_cast<uint32_t>(gva >> 32);
+            args[3] = static_cast<uint32_t>(last);
+            args[4] = static_cast<uint32_t>(last >> 32);
+            uint32_t r = 1u;
+            tipc_call(gpu_h, 213u, args, 7u, &r, nullptr, 0u);
+            BC_CHECK(r == 0u);
+            return 0;
+        };
+        auto gpu_destroy102 = [&](uint32_t h) -> int {
+            const uint32_t args[2] = {h, 0u};
+            uint32_t r = 1u;
+            tipc_call(gpu_h, 102u, args, 2u, &r, nullptr, 0u);
+            BC_CHECK(r == 0u);
+            return 0;
+        };
+
+        uint32_t h_cmdbuf = 0u, h_bss = 0u, h_bss2 = 0u;
+        BC_CHECK(gpu_reg101(0x09907000ull, 0x80000ull, &h_cmdbuf) == 0);
+        BC_CHECK(gpu_map211(0x576a0000ull, 0x80000ull, h_cmdbuf, 0ull) == 0);
+        // Register a 32 MiB CPU BSS range overlapping GPU VA 0x576a0000..0x57720000.
+        BC_CHECK(gpu_reg101(0x570b1000ull, 0x2000000ull, &h_bss) == 0);
+        // Probe implicit prefix first to exercise TLB span clipping around explicit 0x576a0000.
+        uint64_t contig = 0ull;
+        BC_CHECK(ipc->TestTranslateGpuVaSpanIpc(0x57600000ull, &contig) == 0x57600000ull);
+        BC_CHECK(contig == 0xa0000ull); // Clipped strictly before 0x576a0000!
+        BC_CHECK(ipc->TestTranslateGpuVa(0x576f6a00ull) == 0x0995da00ull);
+        BC_CHECK(ipc->TestTranslateGpuVaSpanIpc(0x576f6a00ull, &contig) == 0x0995da00ull);
+        BC_CHECK(contig == 0x29600ull);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x57721000ull) == 0x57721000ull);
+
+        // Compaction must preserve explicit map over implicit fallback and keep surrounding pieces.
+        BC_CHECK(ipc->TestCompactGpuMaps() > 0u);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x57600000ull) == 0x57600000ull);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x576f6a00ull) == 0x0995da00ull);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x57721000ull) == 0x57721000ull);
+
+        // Destroying h_bss (cmd=102) must clear implicit parts without touching explicit 0x576a0000.
+        BC_CHECK(gpu_destroy102(h_bss) == 0);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x57600000ull) == 0ull);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x57721000ull) == 0ull);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x576f6a00ull) == 0x0995da00ull);
+
+        // Re-register overlapping BSS, then explicit unmap (cmd=213) must stay unmapped.
+        BC_CHECK(gpu_reg101(0x570b1000ull, 0x2000000ull, &h_bss2) == 0);
+        BC_CHECK(gpu_unmap213(0x576a0000ull, 0x80000ull) == 0);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x576f6a00ull) == 0ull);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x57600000ull) == 0x57600000ull);
+        BC_CHECK(ipc->TestCompactGpuMaps() > 0u);
+        BC_CHECK(ipc->TestTranslateGpuVa(0x576f6a00ull) == 0ull);
+        BC_CHECK(gpu_destroy102(h_bss2) == 0);
+        BC_CHECK(gpu_destroy102(h_cmdbuf) == 0);
+
+        // Older explicit tombstone MUST NOT override a newer cmd=101 implicit registration
+        // (consistent before AND after CompactGpuMaps), and OnCpuMemoryUnmap on a superseded
+        // CPU backing C1 MUST NOT tombstone a newer live mapping G -> C2!
+        {
+            uint32_t h_old = 0u, h_new = 0u, h_imp = 0u;
+            const uint64_t gva_reuse = 0x58000000ull;
+            const uint64_t cpu_c1 = 0x14000000ull;
+            const uint64_t cpu_c2 = 0x15000000ull;
+            BC_CHECK(gpu_reg101(cpu_c1, 0x20000ull, &h_old) == 0);
+            BC_CHECK(gpu_map211(gva_reuse, 0x20000ull, h_old, 0ull) == 0);
+            BC_CHECK(gpu_reg101(cpu_c2, 0x20000ull, &h_new) == 0);
+            BC_CHECK(gpu_map211(gva_reuse, 0x20000ull, h_new, 0ull) == 0);
+            // Unmapping superseded C1 must preserve live gva_reuse -> C2!
+            ipc->OnCpuMemoryUnmap(cpu_c1, 0x20000ull);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_reuse) == cpu_c2);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_reuse + 0x10000ull) == cpu_c2 + 0x10000ull);
+            // Explicitly unmap gva_reuse (tombstone), then register a NEWER cmd=101 at gva_reuse:
+            // must resolve to gva_reuse both before and after CompactGpuMaps().
+            BC_CHECK(gpu_unmap213(gva_reuse, 0x20000ull) == 0);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_reuse) == 0ull);
+            BC_CHECK(gpu_reg101(gva_reuse, 0x20000ull, &h_imp) == 0);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_reuse) == gva_reuse);
+            BC_CHECK(ipc->TestCompactGpuMaps() > 0u);
+            BC_CHECK(ipc->TestTranslateGpuVa(gva_reuse) == gva_reuse);
+            BC_CHECK(gpu_destroy102(h_imp) == 0);
+            BC_CHECK(gpu_destroy102(h_new) == 0);
+            BC_CHECK(gpu_destroy102(h_old) == 0);
+        }
+
+        // An explicit unmap can conceal only part of an older explicit
+        // mapping. Registering a new identity range must not make the
+        // surviving suffix depend on which side populated a TLB first.
+        auto check_window = [&](uint64_t base, uint64_t page, uint64_t size, unsigned copies, bool reverse) -> int {
+            const uint64_t backing = base + (1ull << 32);
+            uint32_t h = 0, identity = 0;
+            BC_CHECK(gpu_reg101(backing, size + page, &h) == 0);
+            for (unsigned i = 0; i < copies; ++i) BC_CHECK(gpu_map211(base, size, h, page) == 0);
+            BC_CHECK(gpu_unmap213(base, page) == 0);
+            BC_CHECK(gpu_reg101(base, size, &identity) == 0);
+            BC_CHECK(ipc->TestGpuMapOverflow() == (copies > 512u));
+            for (int phase = 0; phase < 2; ++phase) {
+                for (unsigned j = 0; j < 2; ++j) {
+                    const bool suffix = reverse != (j != 0);
+                    const uint64_t addr = base + (suffix ? page : 0);
+                    const uint64_t expect = suffix ? backing + 2 * page : base;
+                    uint64_t span = 0;
+                    BC_CHECK(ipc->TestTranslateGpuVaSpanIpc(addr, &span) == expect);
+                    BC_CHECK(suffix ? (span >= page && span <= size - page) : span == page);
+                    BC_CHECK(ipc->TestTranslateGpuVa(addr + page - 1) == expect + page - 1);
+                    for (unsigned lane = 0; lane < 4; ++lane) {
+                        BC_CHECK(ipc->TestGpuWorkerSpan(addr + 17, &span, lane) == expect + 17);
+                        BC_CHECK(suffix ? (span >= page - 17 && span <= size - page - 17) : span == page - 17);
+                    }
+                }
+                if (!phase) BC_CHECK(ipc->TestCompactGpuMaps() != 0);
+                BC_CHECK(!ipc->TestGpuMapOverflow());
+            }
+            return 0;
+        };
+        uint64_t window = 2ull << 32;
+        for (uint64_t page : {4096u, 16384u, 65536u}) {
+            for (bool reverse : {false, true}) {
+                BC_CHECK(check_window(window, page, page * 2, 1, reverse) == 0);
+                window += 1u << 22;
+                BC_CHECK(check_window(window - page, page, 2 * page, 1, reverse) == 0);
+                window += 1u << 22;
+            }
+        }
+        // More than 128 buckets uses the big-map list. Fill it to exercise
+        // the fallback lookup and check that compaction restores the index.
+        BC_CHECK(check_window(4ull << 32, 4096, 129ull << 21, 1, true) == 0);
+        BC_CHECK(check_window(6ull << 32, 4096, 129ull << 21, 513, false) == 0);
+
+        // Independent page model. Explicit mappings survive later implicit
+        // registrations. Unmapping clears both until a subsequent write.
+        constexpr unsigned kPages = 96;
+        unsigned observations = 0;
+        for (uint64_t page : {4096u, 16384u, 65536u}) {
+            constexpr uint64_t g = (10ull << 32) - 65536u;
+            constexpr uint64_t cpu[] = {11ull << 32, 12ull << 32};
+            uint32_t ids[2]{};
+            for (unsigned i = 0; i < 2; ++i) BC_CHECK(gpu_reg101(cpu[i], kPages * page, &ids[i]) == 0);
+            for (unsigned seed = 0; seed < 32; ++seed) {
+                BC_CHECK(gpu_unmap213(g, kPages * page) == 0);
+                ipc->TestCompactGpuMaps();
+                uint64_t model[kPages]{};
+                bool mapped[kPages]{};
+                uint32_t rng = 0x67183u + seed * 0x9e3779b9u;
+                auto next = [&](unsigned n) {
+                    rng = rng * 1664525u + 1013904223u;
+                    return (rng >> 8) % n;
+                };
+                for (unsigned op = 0; op < 384; ++op) {
+                    const unsigned action = next(6), first = next(kPages - 16), len = 1 + next(16);
+                    const unsigned offset = next(kPages - len);
+                    const uint64_t addr = g + first * page;
+                    if (action <= 2) {
+                        const unsigned source = next(2);
+                        BC_CHECK(gpu_map211(addr, len * page, ids[source], offset * page) == 0);
+                        for (unsigned j = 0; j < len; ++j) {
+                            model[first + j] = cpu[source] + (offset + j) * page;
+                            mapped[first + j] = true;
+                        }
+                    } else if (action == 3) {
+                        BC_CHECK(gpu_unmap213(addr, len * page) == 0);
+                        for (unsigned j = first; j < first + len; ++j) {
+                            model[j] = 0;
+                            mapped[j] = false;
+                        }
+                    } else if (action == 4) {
+                        uint32_t h = 0;
+                        BC_CHECK(gpu_reg101(addr, len * page, &h) == 0);
+                        for (unsigned j = first; j < first + len; ++j)
+                            if (!mapped[j]) model[j] = g + j * page;
+                    } else {
+                        const uint64_t lo = cpu[next(2)] + offset * page;
+                        ipc->OnCpuMemoryUnmap(lo, len * page);
+                        for (unsigned j = 0; j < kPages; ++j) {
+                            if (model[j] >= lo && model[j] < lo + len * page) {
+                                model[j] = 0;
+                                mapped[j] = false;
+                            }
+                        }
+                    }
+                    for (unsigned pass = 0; pass <= static_cast<unsigned>(op % 11 == 0); ++pass) {
+                        if (pass) ipc->TestCompactGpuMaps();
+                        for (unsigned j = 0; j < kPages; ++j) {
+                            const unsigned i = (op + pass) % 2 ? kPages - 1 - j : j;
+                            const uint64_t va = g + i * page;
+                            uint64_t span = 0;
+                            BC_CHECK(ipc->TestTranslateGpuVa(va) == model[i]);
+                            BC_CHECK(ipc->TestTranslateGpuVaSpanIpc(va, &span) == model[i]);
+                            BC_CHECK(ipc->TestTranslateGpuVa(va + page - 1) == (model[i] ? model[i] + page - 1 : 0));
+                            ++observations;
+                            if (!model[i]) {
+                                BC_CHECK(span == 0);
+                                continue;
+                            }
+                            unsigned run = 1;
+                            while (i + run < kPages && model[i + run] == model[i] + run * page) ++run;
+                            BC_CHECK(span >= page && span <= run * page);
+                        }
+                    }
+                }
+            }
+        }
+        BC_CHECK(observations == 3861504u);
+
+        // hid JCMS 3110..3114: invalid tmem handle rejected cleanly; 3111..3114 succeed.
+        {
+            uint32_t hid_h = 0u;
+            open_svc(sm_h, "hid", false, &rc, &hid_h);
+            BC_CHECK(rc == 0ull && hid_h != 0u);
+            const uint32_t jcms_args[4] = {0u, 0u, 0x4000u, 0u};
+            BuildCmifReq(tls, 3110u, jcms_args, 4u);
+            ipc->SendSyncRequest(hid_h, tls_va);
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+            BC_CHECK(rc == 0xE401ull);
+            for (uint32_t jcmd : {3111u, 3112u, 3113u, 3114u}) {
+                BuildCmifReq(tls, jcmd, jcms_args, 2u);
+                ipc->SendSyncRequest(hid_h, tls_va);
+                read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+                BC_CHECK(rc == 0ull);
+            }
+        }
+    }
+
+    // 5c. audout:u 6-channel (5.1) vs stereo pacing:
+    //     OpenAudioOut(48000, 0xcafe0006) must honor channel_count=6 (ignoring upper 16-bit padding),
+    //     compute frames_total = data_sz / 12 (12288 B = 1024 frames = 21.33 ms, NOT 3072 frames = 64 ms),
+    //     and release after 4x256 PumpAudOut grains while rejecting invalid channel counts.
+    {
+        uint32_t audout_u = 0u;
+        open_svc(sm_h, "audout:u", false, &rc, &audout_u);
+        BC_CHECK(rc == 0ull && audout_u != 0u);
+
+        // Invalid channel count (4) must return ResultInvalidChannelCount.
+        {
+            const uint32_t args[4] = {48000u, 4u, 0u, 0u};
+            BuildCmifReq(tls, 1u, args, 4u);
+            ipc->SendSyncRequest(audout_u, tls_va);
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+            BC_CHECK(rc != 0ull);
+        }
+
+        auto run_audout_pacing_case = [&](uint32_t req_ch_word, uint32_t expect_ch,
+                                          uint32_t expect_grains) -> int {
+            const uint64_t name_out_va = 0x181000ull;
+            const uint64_t desc_va = 0x182000ull;
+            const uint64_t samples_va = 0x184000ull;
+            const uint64_t rel_out_va = 0x183000ull;
+            const uint64_t data_sz = 12288ull;
+            std::memset(fastmem.data() + samples_va, 0x11, data_sz);
+            // OpenAudioOut(cmd=1): in_params={48000, req_ch_word}, B recv buf for DeviceOut name.
+            std::memset(tls, 0, 0x100);
+            tls[0] = 4u | (1u << 24); // num_b = 1
+            tls[1] = 16u;             // raw_words = 16 (pad + SFCI + cmd + args)
+            tls[2] = 0x100u;
+            tls[3] = static_cast<uint32_t>(name_out_va);
+            tls[4] = static_cast<uint32_t>(((name_out_va >> 32) & 0xFu) << 28);
+            const uint32_t raw_off = 8u; // 16-byte aligned (32 bytes)
+            tls[raw_off + 0] = 0x49434653u; // SFCI
+            tls[raw_off + 2] = 1u;          // OpenAudioOut
+            tls[raw_off + 4] = 48000u;
+            tls[raw_off + 5] = req_ch_word;
+            ipc->SendSyncRequest(audout_u, tls_va);
+            uint32_t aud_s = 0u;
+            uint32_t cfg[4]{};
+            read_cmif_resp(tls, false, &rc, &aud_s, nullptr, nullptr, nullptr, cfg, 4u);
+            BC_CHECK(rc == 0ull && aud_s != 0u);
+            BC_CHECK(cfg[0] == 48000u && cfg[1] == expect_ch && cfg[2] == 2u && cfg[3] == 1u);
+            BC_CHECK(ipc->TestAudOutChannels() == expect_ch);
+
+            // Start(cmd=1)
+            BuildCmifReq(tls, 1u, nullptr, 0u);
+            ipc->SendSyncRequest(aud_s, tls_va);
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+            BC_CHECK(rc == 0ull);
+
+            // AppendAudioOutBufferAuto(cmd=7) with 12288-byte buffer.
+            uint64_t buf_desc[5] = {0ull, samples_va, data_sz, data_sz, 0ull};
+            std::memcpy(fastmem.data() + desc_va, buf_desc, sizeof(buf_desc));
+            std::memset(tls, 0, 0x100);
+            tls[0] = 4u | (1u << 20); // num_a = 1
+            tls[1] = 16u;
+            tls[2] = 0x28u;
+            tls[3] = static_cast<uint32_t>(desc_va);
+            tls[4] = static_cast<uint32_t>(((desc_va >> 32) & 0xFu) << 28);
+            tls[raw_off + 0] = 0x49434653u;
+            tls[raw_off + 2] = 7u;
+            tls[raw_off + 4] = 0x11223344u;
+            tls[raw_off + 5] = 0x00000001u;
+            ipc->SendSyncRequest(aud_s, tls_va);
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+            BC_CHECK(rc == 0ull);
+
+            auto poll_released = [&](uint32_t* out_cnt, uint64_t* out_ptr) {
+                std::memset(fastmem.data() + rel_out_va, 0, 64u);
+                std::memset(tls, 0, 0x100);
+                tls[0] = 4u | (1u << 24); // num_b = 1
+                tls[1] = 16u;
+                tls[2] = 64u;
+                tls[3] = static_cast<uint32_t>(rel_out_va);
+                tls[4] = static_cast<uint32_t>(((rel_out_va >> 32) & 0xFu) << 28);
+                tls[raw_off + 0] = 0x49434653u;
+                tls[raw_off + 2] = 8u; // GetReleasedAudioOutBuffersAuto
+                ipc->SendSyncRequest(aud_s, tls_va);
+                uint32_t cnt = 0xFFFFFFFFu;
+                read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, &cnt, 1u);
+                *out_cnt = cnt;
+                std::memcpy(out_ptr, fastmem.data() + rel_out_va, 8u);
+            };
+
+            // Pump expect_grains - 1 grains: buffer must NOT be released yet.
+            for (uint32_t g = 0u; g + 1u < expect_grains; ++g) ipc->TestPumpAudOut(256u);
+            uint32_t rel_cnt = 99u;
+            uint64_t rel_ptr = 0ull;
+            poll_released(&rel_cnt, &rel_ptr);
+            BC_CHECK(rc == 0ull && rel_cnt == 0u);
+
+            // Final 256-frame grain must release the buffer cleanly.
+            ipc->TestPumpAudOut(256u);
+            poll_released(&rel_cnt, &rel_ptr);
+            BC_CHECK(rc == 0ull && rel_cnt == 1u && rel_ptr == 0x0000000111223344ull);
+
+            // GetAudioOutPlayedSampleCount(cmd=10) must equal expect_grains * 256.
+            BuildCmifReq(tls, 10u, nullptr, 0u);
+            ipc->SendSyncRequest(aud_s, tls_va);
+            uint32_t played_w[2]{};
+            read_cmif_resp(tls, false, &rc, nullptr, nullptr, nullptr, nullptr, played_w, 2u);
+            const uint64_t played = static_cast<uint64_t>(played_w[0]) | (static_cast<uint64_t>(played_w[1]) << 32);
+            BC_CHECK(rc == 0ull && played == static_cast<uint64_t>(expect_grains) * 256ull);
+            return 0;
+        };
+
+        // 6-channel (with upper 16-bit stack padding 0xcafe): 12288 / 12 = 1024 frames = 4x256 grains.
+        BC_CHECK(run_audout_pacing_case(0xcafe0006u, 6u, 4u) == 0);
+        // 2-channel stereo: 12288 / 4 = 3072 frames = 12x256 grains.
+        BC_CHECK(run_audout_pacing_case(0x00000002u, 2u, 12u) == 0);
+    }
+
+    // 6. MiiEdit (0x0F): PushInData (32B CommonArguments + 0x100B input) + PopOutData (24B result=1 Cancel).
+    {
+        BuildDomainReq(tls, am_proxy, 11u, nullptr, 0u); // GetLibraryAppletCreator
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t creator = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &creator, nullptr, 0u);
+        BC_CHECK(rc == 0ull && creator != 0u);
+
+        const uint32_t create_args[2] = {0x12u, 0u}; // AppletId::MiiEdit, mode=AllForeground
+        BuildDomainReq(tls, creator, 0u, create_args, 2u);
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t mii_acc = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &mii_acc, nullptr, 0u);
+        BC_CHECK(rc == 0ull && mii_acc != 0u);
+
+        BuildDomainReq(tls, mii_acc, 10u, nullptr, 0u); // Start
+        ipc->SendSyncRequest(am_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+        BC_CHECK(rc == 0ull);
+
+        BuildDomainReq(tls, mii_acc, 101u, nullptr, 0u); // PopOutData -> IStorage
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t out_st = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &out_st, nullptr, 0u);
+        BC_CHECK(rc == 0ull && out_st != 0u);
+
+        BuildDomainReq(tls, out_st, 0u, nullptr, 0u); // Open -> IStorageAccessor
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t st_acc = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &st_acc, nullptr, 0u);
+        BC_CHECK(rc == 0ull && st_acc != 0u);
+
+        const uint64_t mii_out_va = 0x230000ull;
+        std::memset(fastmem.data() + mii_out_va, 0xFF, 32);
+        const uint32_t read_off[2] = {0u, 0u};
+        BuildDomainReq(tls, st_acc, 11u, read_off, 2u, 0u, 0ull, 0ull, mii_out_va, 24u); // Read
+        ipc->SendSyncRequest(am_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+        BC_CHECK(rc == 0ull && ReadU32(fastmem.data() + mii_out_va) == 1u);
+
+        // 7. AppletId::Nx2Web (0x32): PopOutData must return a full 0x1010B WebCommonReturnValue (not 16B).
+        const uint32_t web_args[2] = {0x32u, 0u};
+        BuildDomainReq(tls, creator, 0u, web_args, 2u);
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t web_acc = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &web_acc, nullptr, 0u);
+        BC_CHECK(rc == 0ull && web_acc != 0u);
+
+        BuildDomainReq(tls, web_acc, 10u, nullptr, 0u); // Start
+        ipc->SendSyncRequest(am_h, tls_va);
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, nullptr, 0u);
+        BC_CHECK(rc == 0ull);
+
+        BuildDomainReq(tls, web_acc, 101u, nullptr, 0u); // PopOutData -> IStorage
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t web_st = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &web_st, nullptr, 0u);
+        BC_CHECK(rc == 0ull && web_st != 0u);
+
+        BuildDomainReq(tls, web_st, 0u, nullptr, 0u); // Open -> IStorageAccessor
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t web_st_acc = 0u;
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, &web_st_acc, nullptr, 0u);
+        BC_CHECK(rc == 0ull && web_st_acc != 0u);
+
+        BuildDomainReq(tls, web_st_acc, 0u, nullptr, 0u); // GetSize
+        ipc->SendSyncRequest(am_h, tls_va);
+        uint32_t sz_words[2]{};
+        read_cmif_resp(tls, true, &rc, nullptr, nullptr, nullptr, nullptr, sz_words, 2u);
+        const uint64_t web_sz = static_cast<uint64_t>(sz_words[0]) | (static_cast<uint64_t>(sz_words[1]) << 32);
+        BC_CHECK(rc == 0ull && web_sz == 0x1010ull);
+    }
+
+    ipc->Shutdown();
+    std::puts("PASS: Batch C NVDRV, sm/bsd/acc Switch 2, MiiEdit, and nx2:gsv/vdec IPC specs");
+    return 0;
+#undef BC_CHECK
+}

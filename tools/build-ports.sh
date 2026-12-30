@@ -7,20 +7,49 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 src="$root/sources"
 work="$root/build/ports"
 prefix="$work/install"
-sdk="${PS5_PAYLOAD_SDK:-$src/PS5_Lichii/.deps/native/ps5-payload-sdk}"
+sdk="${PS5_PAYLOAD_SDK:-$root/build/deps/native/ps5-payload-sdk}"
 export PS5_PAYLOAD_SDK="$sdk"
 jobs=${JOBS:-4}
+if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "build-ports.sh: JOBS must be a positive integer (got '$jobs')" >&2
+    exit 2
+fi
+for tool in cmake ninja meson tar sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-ports.sh: missing required host tool '$tool'" >&2
+        exit 2
+    fi
+done
+for sdk_tool in "$sdk/bin/prospero-clang" "$sdk/bin/prospero-ar" "$sdk/bin/prospero-strip"; do
+    if [[ ! -x "$sdk_tool" ]]; then
+        echo "build-ports.sh: missing SDK tool '$sdk_tool'" >&2
+        exit 2
+    fi
+done
 zlib="$src/PS5_Vulkan/.deps/native/zlib/root/usr"
+if [[ ! -d "$zlib/include" ]]; then
+    echo "build-ports.sh: missing zlib headers at $zlib/include" >&2
+    exit 2
+fi
 mkdir -p "$prefix"/{include/minizip,lib,share/licenses} "$work/src"
+
+_tmp_unpack=""
+cleanup_tmp_unpack() {
+    if [[ -n "$_tmp_unpack" ]]; then
+        rm -rf -- "$_tmp_unpack"
+        _tmp_unpack=""
+    fi
+}
+trap cleanup_tmp_unpack EXIT ERR
 
 unpack() {
     local name=$1 archive="$src/$2" digest=$3
     [[ -d "$work/src/$name" ]] && return
     printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --strict
-    local tmp
-    tmp=$(mktemp -d "$work/src/unpack.XXXXXX")
-    tar -xf "$archive" --no-same-owner --strip-components=1 -C "$tmp"
-    mv -T "$tmp" "$work/src/$name"
+    _tmp_unpack=$(mktemp -d "$work/src/unpack.XXXXXX")
+    tar -xf "$archive" --no-same-owner --strip-components=1 -C "$_tmp_unpack"
+    mv -T "$_tmp_unpack" "$work/src/$name"
+    _tmp_unpack=""
 }
 
 unpack bzip2 bzip2-1.0.8.tar.gz ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
@@ -52,7 +81,11 @@ extra=(-DUSE_FILE32API -DNOUNCRYPT -DNOCRYPT)
 static_archive minizip "$mini" ioapi mztools unzip zip
 cp "$mini"/{ioapi,ints,unzip,zip}.h "$prefix/include/minizip/"
 cp "$zlib"/include/{zconf,zlib}.h "$prefix/include/"
-cp "$src/PS5_Lichii/.cache/cpm/zstd/33618c8/lib/"{zstd,zstd_errors}.h "$prefix/include/"
+if [[ -d "$src/zstd/lib" ]]; then
+    cp "$src/zstd/lib/"{zstd,zstd_errors}.h "$prefix/include/"
+else
+    cp "$src/hexkyz-zstd/lib/"{zstd,zstd_errors}.h "$prefix/include/"
+fi
 
 port() {
     local name=$1
@@ -91,7 +124,11 @@ needs_exe_wrapper = true
 [built-in options]
 c_args = ['-march=znver2', '-ffile-prefix-map=$root=.']
 EOF
-meson setup "$work/fribidi" "$work/src/fribidi" --cross-file "$work/fribidi-cross.ini" \
+fribidi_opts=()
+if [[ -f "$work/fribidi/build.ninja" ]]; then
+    fribidi_opts+=(--reconfigure)
+fi
+meson setup "${fribidi_opts[@]}" "$work/fribidi" "$work/src/fribidi" --cross-file "$work/fribidi-cross.ini" \
     --prefix="$prefix" --libdir=lib --buildtype=release --default-library=static \
     -Ddocs=false -Dbin=false -Dtests=false --wrap-mode=nodownload
 ninja -j "$jobs" -C "$work/fribidi" install

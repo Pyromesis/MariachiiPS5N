@@ -4,7 +4,8 @@
 #pragma once
 
 #include "gpu/vk_context.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
+#include "shader/heap_access.h"
 #include "shader/nx2_sass_compiler.h"
 
 #include <atomic>
@@ -14,6 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <deque>
 #include <vector>
 
 namespace mariachii::shader {
@@ -34,6 +36,7 @@ struct CompiledPipeline {
     bool owns_layouts = false;
     bool owns_mesh_cs_pipes = true;
     bool uses_split_sets = false;
+    bool is_tier0 = false;
     size_t desc_set_size_vs = 0;
     size_t desc_set_size_fs = 0;
     uint32_t frag_color_mask = 0xFFFFFFFFu;
@@ -56,11 +59,16 @@ struct CompiledPipeline {
     uint32_t ssbo_cbuf_mask[5]{0u, 0u, 0u, 0u, 0u};       // cbuf banks read to resolve type == 1 SSBO bindings
     uint32_t tex_cbuf_mask[5]{0u, 0u, 0u, 0u, 0u};        // cbuf banks read to resolve type in {2,4,5} texture bindings
     bool has_ssbo_handle_program = false;                 // true if any tex handle program reads Op::Storage
+    bool has_bda_span_table = false;                      // true if any binding is a BDA GVA->host span table
     std::vector<std::vector<uint32_t>> handle_programs;
     uint32_t cbuf_need_mask[5]{0x3FFFFu, 0x3FFFFu, 0x3FFFFu, 0x3FFFFu, 0x3FFFFu};
     uint32_t cbuf_need_sizes[5][18]{};
     bool uses_render_area = false;
     bool uses_rescaling = false;
+    bool uses_bindless_tic_heap = false;
+    TicAccessPlan tic_access{};
+    uint8_t bindless_table_ssbo_bi[2]{0xFFu, 0xFFu};
+    uint8_t bindless_table_count = 0u;
     bool has_ssbo_write = false;
     bool has_wr_ssbo = false;
     bool uses_vertex_id = false;
@@ -70,6 +78,7 @@ struct CompiledPipeline {
     bool is_compute = false;
     bool uses_hmma = false;
     bool aco_deferred_hmma = false;
+    bool aco_failed = false;
     bool is_mesh_emul = false;
     bool mesh_has_task = false;
     VkPipeline mesh_cs_pipeline = VK_NULL_HANDLE;
@@ -77,13 +86,21 @@ struct CompiledPipeline {
     VkPipeline dist_cs_pipeline = VK_NULL_HANDLE;
     VkPipelineLayout dist_layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout dist_desc_layout = VK_NULL_HANDLE;
+    VkPipelineLayout task_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout task_desc_layout = VK_NULL_HANDLE;
+    VkPipelineLayout mesh_layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout mesh_desc_layout = VK_NULL_HANDLE;
+    size_t mesh_desc_off_task = 0;
+    size_t mesh_desc_off_mesh = 0;
+    size_t mesh_gfx_aux_offsets[2]{}; // output, args inside emul_vs Set 0 (split-set mesh)
+    size_t task_payload_offset = 0;   // payload inside task_cs Set 0 (relative to draw d_off)
     size_t dist_desc_set_size = 0;
     size_t dist_binding_offsets[4]{};
     uint32_t mesh_block_words = 0;
     uint32_t mesh_max_primitives = 0;
     uint32_t mesh_prim_verts = 3;
     uint32_t mesh_payload_stride = 2;
-    size_t mesh_aux_offsets[4]{}; // output, payload, offsets, args inside main descriptor set
+    size_t mesh_aux_offsets[4]{}; // output, payload, offsets, args inside main (or mesh_cs Set 0) descriptor set
 };
 
 // Compiles Switch 2 SM86 SASS vertex/fragment pairs -> SPIR-V 1.5 -> PS5 RADV ACO VkPipelines
@@ -92,6 +109,12 @@ class PipelineCache {
 public:
     bool Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
               uint64_t program_id = 0);
+    void SetHasSharedMeshDistPipe(bool has_shared) { has_shared_dist_pipe_ = has_shared; }
+    void SetBindlessHeapLayouts(VkDescriptorSetLayout empty_dsl, VkDescriptorSetLayout heap_dsl) {
+        empty_set_dsl_ = empty_dsl;
+        bindless_heap_dsl_ = heap_dsl;
+    }
+    void AdvanceRetireEpoch(uint64_t completed_epoch);
     void Shutdown();
 
     const CompiledPipeline* GetOrCompile(const Sm86Insn* vs_sass, size_t vs_count,
@@ -135,6 +158,7 @@ public:
     bool HasAnyPtrListFill() const { return has_ptr_list_fill_; }
     bool HasAnyBatchTransfer() const { return has_batch_transfer_; }
     bool HasAnyGraphicsSsboWrite() const { return has_any_gfx_ssbo_write_.load(std::memory_order_acquire); }
+    bool HasAnyBindlessTicHeap() const { return has_any_bindless_tic_heap_.load(std::memory_order_acquire); }
 
     enum class PendingAcoKind : uint8_t { Graphics = 0, Mesh = 1, Compute = 2 };
     struct PendingAcoJob {
@@ -149,6 +173,8 @@ public:
         uint32_t patch_vertices = 0;
         bool async_tag = false;
         bool is_swapchain = false;
+        bool allow_tier0 = false;
+        bool is_tier1_upgrade = false;
         Switch2GraphicsSpirvPair gfx_pair{};
         Switch2MeshSpirvBundle mesh_bundle{};
         Switch2SpirvOutput cs_out{};
@@ -168,7 +194,9 @@ public:
         bool has_rt_blend = false;
         uint32_t stencil_state = 0;
         VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+        uint8_t msaa_samples = 1;
         uint32_t workgroup[3]{1, 1, 1};
+        uint8_t oom_retries = 0u;
 
         // Publication only needs identity, layout and timing information.
         // A transient failure retains the full program for a later retry.
@@ -201,7 +229,8 @@ public:
                                 uint64_t tcs_gpu_va = 0ull,
                                 uint64_t tes_gpu_va = 0ull,
                                 uint32_t tess_params = 0u,
-                                uint32_t patch_vertices = 0u) const;
+                                uint32_t patch_vertices = 0u,
+                                uint8_t msaa_samples = 1u) const;
     bool ReflectSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                     uint64_t fs_gpu_va,
                                     Switch2MeshSpirvBundle&& bundle,
@@ -215,7 +244,8 @@ public:
                                     VkFormat depth_fmt,
                                     bool async_tag,
                                     CompiledPipeline* out_cp,
-                                    PendingAcoJob* out_job) const;
+                                    PendingAcoJob* out_job,
+                                    uint8_t msaa_samples = 1u) const;
     const CompiledPipeline* ReflectAndEnqueueSwitch2Compute(uint64_t cs_gpu_va,
                                                             Switch2SpirvOutput&& cs_out,
                                                             const uint32_t workgroup[3]);
@@ -223,7 +253,8 @@ public:
                                      const Switch2SpirvOutput& cs_out,
                                      const uint32_t workgroup[3],
                                      CompiledPipeline* out_cp,
-                                     bool* out_transient_oom = nullptr) const;
+                                     bool* out_transient_oom = nullptr,
+                                     bool allow_tier0 = false) const;
     void EnqueuePendingAco(PendingAcoJob&& job) { pending_aco_.push_back(std::move(job)); }
     bool HasPendingAco() const { return !pending_aco_.empty(); }
     // Only the render thread can mutate the pending list. Move an early
@@ -239,6 +270,24 @@ public:
     // Stage B (post-wake, thread-safe across 4 CCX-1 workers): compile PendingAcoJob via RADV ACO.
     bool CompilePendingAco(const PendingAcoJob& job, CompiledPipeline* out_vk,
                            bool* out_transient_oom = nullptr) const;
+    // Decoupled GPL stage-library compilation work item (compiled in parallel before fast-link).
+    struct GplStageTask {
+        uint8_t kind = 0; // 0 = GfxVs, 1 = GfxFs, 2 = MeshTaskCs, 3 = MeshCs, 4 = MeshVs, 5 = MeshFs
+        uint32_t job_index = 0;
+        uint32_t spirv_words = 0;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        bool use_sg32 = false;
+        bool with_bindless = false;
+        bool prov_last = false;
+        bool has_fs = false;
+        bool allow_tier0 = false;
+        uint8_t msaa_samples = 1u;
+    };
+    void CollectUniqueGplStageTasks(const PendingAcoJob* jobs, uint32_t count,
+                                    std::vector<GplStageTask>* out_tasks) const;
+    bool ExecuteGplStageTask(const GplStageTask& task, const PendingAcoJob& job,
+                             bool* out_transient_oom = nullptr) const;
     // Returns true if a GPL graphics PendingAcoJob already has BOTH VS and FS libraries cached
     // in RAM (so fast-link finishes in ~0.03 ms with zero ACO compile and should never be deferred).
     bool IsGplFastLinkReady(const PendingAcoJob& job) const;
@@ -266,7 +315,9 @@ public:
                               uint64_t tcs_gpu_va = 0ull,
                               uint64_t tes_gpu_va = 0ull,
                               uint32_t tess_params = 0u,
-                              uint32_t patch_vertices = 0u) const;
+                              uint32_t patch_vertices = 0u,
+                              bool allow_tier0 = false,
+                              uint8_t msaa_samples = 1u) const;
     bool BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                   uint64_t fs_gpu_va,
                                   const Switch2MeshSpirvBundle& bundle,
@@ -279,7 +330,9 @@ public:
                                   uint32_t stencil_state,
                                   VkFormat depth_fmt,
                                   CompiledPipeline* out_cp,
-                                  bool* out_transient_oom = nullptr) const;
+                                  bool* out_transient_oom = nullptr,
+                                  bool allow_tier0 = false,
+                                  uint8_t msaa_samples = 1u) const;
     // Main-thread publish & cleanup helpers for async compiled pipelines.
     const CompiledPipeline* PublishCompiledPipeline(CompiledPipeline&& cp, uint64_t vs_gpu_va = 0,
                                                     uint64_t gs_gpu_va = 0, uint64_t fs_gpu_va = 0,
@@ -288,7 +341,16 @@ public:
     void DestroyCompiledPipeline(CompiledPipeline& e) const;
     // Invalidates cached pipelines matching `gpu_va` (or all pipelines if `gpu_va == UINT64_MAX`).
     // Caller must drain in-flight GPU fences and background ACO workers before calling.
-    uint32_t InvalidateShaderByVa(uint64_t gpu_va);
+    uint32_t InvalidateShaderByVa(uint64_t gpu_va, uint32_t* out_gfx_evicted = nullptr);
+#ifdef MARIACHII_HOST_BUILD
+    uint64_t TestComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
+                                   const Switch2GraphicsSpirvPair& pair,
+                                   uint8_t msaa_samples = 1u) const {
+        return ComputeSwitch2Key(vs_gpu_va, fs_gpu_va, pair, nullptr, nullptr, 4u, 0u,
+                                 VK_FORMAT_R8G8B8A8_UNORM, 1u, 0u, 0xFu, nullptr, nullptr, 0u,
+                                 VK_FORMAT_UNDEFINED, 0ull, 0ull, 0ull, 0u, 0u, msaa_samples);
+    }
+#endif
 
 private:
     mutable std::atomic<uint64_t> compile_ns_{0};
@@ -311,7 +373,8 @@ private:
                                uint64_t tcs_gpu_va = 0ull,
                                uint64_t tes_gpu_va = 0ull,
                                uint32_t tess_params = 0u,
-                               uint32_t patch_vertices = 0u) const;
+                               uint32_t patch_vertices = 0u,
+                               uint8_t msaa_samples = 1u) const;
     uint64_t ComputeSwitch2MeshKey(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                    uint64_t fs_gpu_va,
                                    uint32_t draw_flags,
@@ -321,7 +384,8 @@ private:
                                    const VkFormat* color_fmts,
                                    const uint32_t* rt_blend,
                                    uint32_t stencil_state,
-                                   VkFormat depth_fmt, bool f2i_nan_indefinite) const;
+                                   VkFormat depth_fmt, bool f2i_nan_indefinite,
+                                   uint8_t msaa_samples = 1u) const;
     void SaveDiskCache();
 
     struct GplKey128 {
@@ -337,49 +401,82 @@ private:
     struct LayoutPairKey {
         VkDescriptorSetLayout dsl0 = VK_NULL_HANDLE;
         VkDescriptorSetLayout dsl1 = VK_NULL_HANDLE;
-        bool operator==(const LayoutPairKey& o) const { return dsl0 == o.dsl0 && dsl1 == o.dsl1; }
+        bool with_bindless_heap = false;
+        bool operator==(const LayoutPairKey& o) const {
+            return dsl0 == o.dsl0 && dsl1 == o.dsl1 && with_bindless_heap == o.with_bindless_heap;
+        }
     };
     struct LayoutPairKeyHash {
         size_t operator()(const LayoutPairKey& k) const noexcept {
             const uint64_t a = reinterpret_cast<uint64_t>(k.dsl0);
             const uint64_t b = reinterpret_cast<uint64_t>(k.dsl1);
-            return static_cast<size_t>((a * 0x9E3779B97F4A7C15ull) ^ (b * 0xBF58476D1CE4E5B9ull));
+            return static_cast<size_t>((a * 0x9E3779B97F4A7C15ull) ^ (b * 0xBF58476D1CE4E5B9ull) ^
+                                       (k.with_bindless_heap ? 0x94D049BB133111EBull : 0ull));
         }
     };
 
+    VkResult CreateGraphicsPipelineTiered(const VkGraphicsPipelineCreateInfo& base_ci, bool allow_tier0,
+                                          bool* out_used_tier0, VkPipeline* out_pipe) const;
+    VkResult CreateComputePipelineTiered(const VkComputePipelineCreateInfo& base_ci, bool allow_tier0,
+                                         bool* out_used_tier0, VkPipeline* out_pipe) const;
     VkDescriptorSetLayout GetOrCreateCachedDsl(const std::vector<VkDescriptorSetLayoutBinding>& bindings,
                                                uint32_t stage_tag) const;
-    VkPipelineLayout GetOrCreateIndependentLayout(VkDescriptorSetLayout dsl0, VkDescriptorSetLayout dsl1) const;
+    VkPipelineLayout GetOrCreateIndependentLayout(VkDescriptorSetLayout dsl0, VkDescriptorSetLayout dsl1,
+                                                  bool with_bindless_heap = false) const;
     VkPipelineLayout GetOrCreateSingleSetLayout(VkDescriptorSetLayout dsl, uint32_t push_bytes,
-                                                VkShaderStageFlags push_stages) const;
+                                                VkShaderStageFlags push_stages,
+                                                bool with_bindless_heap = false) const;
     VkPipeline GetOrCreateCachedMeshCompute(const std::vector<uint32_t>& spv, VkPipelineLayout layout,
-                                            bool* out_transient_oom) const;
+                                            bool* out_transient_oom, bool allow_tier0 = false,
+                                            bool* out_used_tier0 = nullptr) const;
     VkPipeline GetOrCreateGplViLib(uint32_t topo_class, VkPrimitiveTopology vk_topo, bool* out_transient_oom) const;
     VkPipeline GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_spirv, VkDescriptorSetLayout vs_dsl,
-                                   VkPipelineLayout vs_layout, bool* out_transient_oom) const;
+                                   VkPipelineLayout vs_layout, bool* out_transient_oom,
+                                   bool allow_tier0 = false, bool* out_used_tier0 = nullptr,
+                                   bool with_bindless_heap = false,
+                                   bool provoking_vertex_last = false) const;
     VkPipeline GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_spirv, bool has_fs, bool use_sg32,
                                    VkDescriptorSetLayout fs_dsl, VkPipelineLayout fs_layout,
-                                   bool* out_transient_oom) const;
+                                   bool* out_transient_oom, bool allow_tier0 = false,
+                                   bool* out_used_tier0 = nullptr,
+                                   bool with_bindless_heap = false,
+                                   uint8_t msaa_samples = 1u) const;
     VkPipeline GetOrCreateGplFoiLib(uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
-                                    bool* out_transient_oom) const;
+                                    bool* out_transient_oom, uint8_t msaa_samples = 1u) const;
     bool BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                  const Switch2GraphicsSpirvPair& pair, uint32_t topology,
                                  uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
-                                 CompiledPipeline* out_cp, bool* out_transient_oom) const;
+                                 CompiledPipeline* out_cp, bool* out_transient_oom,
+                                 bool allow_tier0 = false,
+                                 bool provoking_vertex_last = false,
+                                 uint8_t msaa_samples = 1u) const;
     void DestroyGplCaches();
+
+    struct RetiredPipeline {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout desc_layout = VK_NULL_HANDLE;
+        uint64_t retire_after_epoch = 0;
+    };
 
     gpu::VkContext* ctx_ = nullptr;
     VkPipelineLayout pipe_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout empty_set_dsl_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout bindless_heap_dsl_ = VK_NULL_HANDLE;
     VkFormat color_format_ = VK_FORMAT_R8G8B8A8_UNORM;
     VkPipelineCache vk_pipe_cache_ = VK_NULL_HANDLE;
     size_t last_saved_cache_bytes_ = 0;
     std::string pso_cache_path_;
     std::string pso_cache_tmp_path_;
-    std::vector<CompiledPipeline> entries_;
+    std::deque<CompiledPipeline> entries_;
     std::vector<PendingAcoJob> pending_aco_;
+    std::vector<RetiredPipeline> retired_pipelines_;
+    uint64_t retire_epoch_ = 0;
     bool has_ptr_list_fill_ = false;
     bool has_batch_transfer_ = false;
+    bool has_shared_dist_pipe_ = false;
     std::atomic<bool> has_any_gfx_ssbo_write_{false};
+    std::atomic<bool> has_any_bindless_tic_heap_{false};
 
     mutable pthread_mutex_t gpl_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     mutable pthread_cond_t gpl_cv_ = PTHREAD_COND_INITIALIZER;

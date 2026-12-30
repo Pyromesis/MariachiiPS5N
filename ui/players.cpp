@@ -32,7 +32,7 @@ bool Fetch(const MariachiiConfig& current, unsigned slot, MariachiiConfig& next)
     if (slot >= MariachiiConfig::kPlayers) return false;
     next.data_root = current.data_root;
     next.profile = slot;
-    next.offline = current.offline;
+    next.offline = MariachiiConfig::OfflineModeAllowed() && current.offline;
     if (slot && (!Directory(next.data_root + "/profiles") || !Directory(next.ProfileRoot()))) return false;
     struct stat s{};
     if (platform::StatNoFollow((next.ProfileRoot() + "/config.ini").c_str(), &s)) return !slot && errno == ENOENT;
@@ -43,7 +43,11 @@ bool Fetch(const MariachiiConfig& current, unsigned slot, MariachiiConfig& next)
 bool Players::Open(MariachiiConfig& cfg) {
     cfg.profile_ready = false;
     struct stat s{};
-    cfg.offline = platform::StatNoFollow((cfg.data_root + "/offline.mode").c_str(), &s) == 0 || errno != ENOENT;
+    if (MariachiiConfig::OfflineModeAllowed()) {
+        cfg.offline = platform::StatNoFollow((cfg.data_root + "/offline.mode").c_str(), &s) == 0 || errno != ENOENT;
+    } else {
+        cfg.offline = false;
+    }
     const auto path = cfg.data_root + "/active-player";
     unsigned slot = 0;
     // A missing marker is the original player. Other errors must not silently
@@ -97,7 +101,7 @@ bool Players::Switch(MariachiiConfig& cfg, unsigned slot, const std::string& nam
         if (!slot || name.size() > 18 || name.find_first_not_of(' ') == std::string::npos ||
             name.find_first_of("\r\n") != std::string::npos) return false;
         next.data_root = cfg.data_root;
-        next.offline = cfg.offline;
+        next.offline = MariachiiConfig::OfflineModeAllowed() && cfg.offline;
         next.interface_language = cfg.interface_language;
         next.game_language = cfg.game_language;
         next.profile = slot;
@@ -118,6 +122,15 @@ bool Players::Switch(MariachiiConfig& cfg, unsigned slot, const std::string& nam
 
 bool Players::SetOffline(MariachiiConfig& cfg, bool value) {
     const auto marker = cfg.data_root + "/offline.mode";
+    if (!MariachiiConfig::OfflineModeAllowed()) {
+        if (value) {
+            cfg.offline = false;
+            return false;
+        }
+        if (::unlink(marker.c_str()) && errno != ENOENT) return false;
+        cfg.offline = false;
+        return true;
+    }
     if (value) {
         if (!Marker(marker, 1)) return false;
     } else if (::unlink(marker.c_str()) && errno != ENOENT) return false;

@@ -14,7 +14,7 @@ namespace mariachii::loader {
 
 class NupArchive;
 
-// Virtual Switch RomFS image backed lazily by a host directory tree (e.g. /data/lichii/roms/<game>/romfs)
+// Virtual Switch RomFS image backed lazily by a host directory tree (e.g. /data/mariachii/roms/<game>/romfs)
 // or a native NUP v1 container (NupArchive).
 // Builds the standard Horizon RomFS header + directory/file hash & entry tables in RAM and serves
 // file payload reads on demand via pread() (or NupArchive::ReadFileRange) with zero full-ROM copy.
@@ -63,7 +63,7 @@ private:
     };
 
     static constexpr uint64_t kFilePartitionOfs = 0x200;
-    static constexpr size_t kFdCacheSize = 16;
+    static constexpr size_t kFdCacheSize = 64;
 
     int AcquireFd(size_t span_idx, size_t* lease) const;
     void ReleaseFd(int fd, size_t lease) const;

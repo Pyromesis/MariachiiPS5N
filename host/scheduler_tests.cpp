@@ -152,6 +152,9 @@ void TestAffinityTopology() {
     CHECK(GuestDispatchMask(0x38, 4, 0xfdd, 1) == 0xfc0);
     for (uint32_t core = 0; core < 6; ++core) {
         CHECK(__builtin_popcountll(GuestDispatchMask(1ull << core, core, 0xfdd, 1)) >= 2);
+        const uint64_t def_mask = GuestDispatchMask(1ull << core, core, 0x7ddull, 1);
+        CHECK(__builtin_popcountll(def_mask) >= 2);
+        CHECK((def_mask & (kRendererCpuMask | kDisplayCpuMask | kSoloCpuMask)) == 0ull);
     }
     for (uint64_t lanes = 0; lanes <= kAllCpusMask; ++lanes) {
         for (uint32_t core = 0; core < 6; ++core) {

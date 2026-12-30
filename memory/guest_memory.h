@@ -4,6 +4,7 @@
 #pragma once
 
 #include "memory/packed_slab.h"
+#include "memory/page_codec.h"
 #include "platform/memory_account.h"
 #include "platform/ps5/log.h"
 
@@ -11,9 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <pthread.h>
+#include <semaphore.h>
 #include <time.h>
 #include <vector>
 
+namespace mariachii::state { class Ram; }
 namespace mariachii::memory {
 
 constexpr size_t kGuestPageSize = 4096;
@@ -25,6 +28,10 @@ constexpr size_t kGuestDramSize = 24ull * 1024 * 1024 * 1024; // 24 GiB virtual 
 constexpr size_t kTotalUnits = kGuestDramSize / kUnitSize;    // 393,216 units
 constexpr size_t kTotalPages = kGuestDramSize / kGuestPageSize; // 6,291,456 pages
 constexpr size_t kFastmemSize = 256ull * 1024 * 1024 * 1024;  // 256 GiB (38-bit VA)
+
+// Dedicated Stack/TLS region placed above 128 GiB Alias [4..132 GiB) and Heap [136..146 GiB).
+constexpr uint64_t kStackRegionVa = 0x2500000000ull;   // 148 GiB
+constexpr uint64_t kStackRegionSize = 0x80000000ull;   // 2 GiB (matches Switch 2 InfoType 15)
 
 enum class UnitState : uint64_t {
     Unbacked = 0,
@@ -55,6 +62,24 @@ struct FaultStats {
     uint64_t prefetch_warmed = 0, prefetch_useful = 0, prefetch_wasted = 0;
     uint64_t prefetch_enqueued = 0, prefetch_coalesced = 0, prefetch_cancelled = 0;
     uint64_t prefetch_preempted = 0, prefetch_throttled = 0;
+    uint64_t ksm_hits = 0, ksm_saved_bytes = 0, ksm_collisions = 0, burst_packed_units = 0;
+};
+
+struct ResidencyStats {
+    uint64_t packed_units = 0;
+    uint64_t packed_zero_units = 0;
+    uint64_t packed_swap_units = 0;
+    uint64_t packed_clean_ro_units = 0;
+    uint64_t packed_bytes = 0;
+    uint64_t packed_dm_bytes = 0;
+    uint64_t ksm_hits = 0;
+    uint64_t ksm_saved_bytes = 0;
+    uint64_t ksm_collisions = 0;
+    uint64_t burst_packed_units = 0;
+    uint64_t clean_ro_discards = 0;
+    uint64_t clean_ro_reads = 0;
+    uint64_t errors = 0;
+    uint64_t codec_tier_counts[7]{};
 };
 
 // Lock-free atomic dirty-page bitmap (1 bit per 4 KiB guest page).
@@ -193,7 +218,16 @@ public:
 
     DirtyBitmap& DirtyPages() { return dirty_bitmap_; }
     FaultStats GetFaultStats() const;
+    ResidencyStats GetResidency() const;
     void ResetFaultStats();
+
+    // Minimal read-only test/telemetry helpers for KSM & Burst verification.
+    uint32_t GetPackedSlotMetaRefCountForTest(size_t slot_idx) const;
+    uint32_t GetPackedSlotMetaGenForTest(size_t slot_idx) const;
+    bool IsPackedSlotFrozenForTest(size_t slot_idx) const;
+    bool IsSlabKsmSharedForTest(size_t slab_idx) const;
+    static constexpr size_t kBurstHelperCount = 3u;
+    size_t GetBurstHelperCount() const { return kBurstHelperCount; }
 
     // Signal handler entry point (called from SIGSEGV handler).
     bool HandleFault(void* fault_addr);
@@ -204,6 +238,15 @@ public:
     const uint8_t* ReadFastmemNoUnpack(const uint8_t* fastmem_ptr, size_t len,
                                        uint8_t* dst_buf, size_t dst_cap,
                                        platform::GuestParallelForFn pfor, void* pctx);
+
+    // Fault-safe snapshot copy of a guest fastmem range into dst_buf without unpacking
+    // Packed/Parked units to Direct Memory. Always copies into dst_buf and zero-fills any
+    // unmapped, unreadable, or failed subranges so capture/diagnostic readers never SIGSEGV
+    // on unmapped holes or concurrent guest unmaps/packing.
+    // Returns true if the entire range was readable (or Unbacked zeroed), false if any
+    // subrange was unmapped/unreadable or failed decompression (still zero-filled in dst_buf).
+    bool ReadFastmemSnapshotNoUnpack(const uint8_t* fastmem_ptr, size_t len,
+                                     uint8_t* dst_buf, size_t dst_cap);
 
     // Marks whole interior unpinned 64 KiB lazy-heap units overlapping an uploaded texture's
     // guest fastmem range so PackWorkerLoop prioritizes cooling and packing them first.
@@ -248,15 +291,16 @@ public:
     void EndSceneTransitionReclaim();
     void SetSteadyRendering(bool steady) { steady_rendering_.store(steady, std::memory_order_relaxed); }
 
-    // External Direct Memory waiter (e.g. JIT code-cache lazy commit) requesting immediate
-    // release of stocked/trapped 64 KiB DM sub-units and emergency compaction back to PS5 OS DM.
+    // External Direct Memory waiter (e.g. JIT code-cache lazy commit / GPU sparse chunk alloc) requesting
+    // immediate release of stocked/trapped 64 KiB DM sub-units and compaction back to PS5 OS DM.
     void BeginExternalDmWait() { external_dm_waiters_.fetch_add(1u, std::memory_order_acq_rel); }
     void EndExternalDmWait() { external_dm_waiters_.fetch_sub(1u, std::memory_order_release); }
+    bool ReclaimForExternalDm(size_t min_free_bytes, size_t min_largest_bytes);
 
-    static constexpr uint64_t kGameplayColdWater = 3328ull << 20;
-    static constexpr uint64_t kGameplayColdEnterWater = 3072ull << 20;
-    static constexpr uint64_t kGameplayColdExitWater = 3584ull << 20;
-    static constexpr uint64_t kGameplaySwapCapWater = 3072ull << 20;
+    static constexpr uint64_t kGameplayColdWater = 2048ull << 20;
+    static constexpr uint64_t kGameplayColdEnterWater = 1792ull << 20;
+    static constexpr uint64_t kGameplayColdExitWater = 2304ull << 20;
+    static constexpr uint64_t kGameplaySwapCapWater = 1792ull << 20;
     static constexpr uint64_t kPrefetchMinFreeDm = 512ull << 20;
     static constexpr size_t kPrefetchMinStockUnits = 128u;
     static constexpr size_t kPrefetchQueueCap = 64u;
@@ -294,6 +338,9 @@ public:
 #endif
 
 private:
+    friend class state::Ram;
+    // Only used by an already quiescent state transfer. 0=run, 1=drain, 2=idle.
+    std::atomic<unsigned> state_transfer_{0};
 #ifdef MARIACHII_HOST_BUILD
     friend struct GuestResidencyTest;
     friend struct ResidencyUnitTest;
@@ -315,13 +362,14 @@ private:
 
     uint64_t LockUnit(size_t unit_index);
     bool TryLockUnit(size_t unit_index, uint64_t& word);
+    bool TryLockForPack(size_t unit_index, uint64_t& word);
     void UnlockUnit(size_t unit_index, uint64_t new_word);
     bool WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings* timings, const uint8_t* full_unit,
                   bool primary_fault = false);
     template<class F> bool WithDebugUnit(size_t unit_index, F access) const;
     bool ReserveUnitViews(size_t first, size_t count, uint64_t* words, uint8_t* fastmem);
     void NoteHostIo(size_t u, uint32_t now_sec);
-    void ProtectFromSwap(size_t u, uint32_t until_sec);
+    void ProtectFromSwap(size_t u, uint32_t until_sec, uint32_t touch_now_sec = 0u);
 
     bool PopStockUnit(int64_t* out_phys);
     size_t PopStockRun(size_t limit, int64_t& first_phys);
@@ -374,6 +422,7 @@ private:
     uint64_t dm_has_released_bits_[kMaxDmBlocks / 64]{};
     std::atomic<uint32_t> dm_block_lock_{0};
     std::atomic_flag dm_refill_busy_ = ATOMIC_FLAG_INIT;
+    std::atomic<bool> stock_refill_boosted_{false};
     std::atomic<uint32_t> standalone_units_{0};
     std::atomic<uint64_t> flex_slab_bytes_{0};
     std::atomic<uint64_t> packed_dm_bytes_{0};
@@ -417,6 +466,7 @@ private:
     std::atomic<uint32_t>* park_sec_ = nullptr;
     struct AccessHistory {
         std::atomic<uint32_t> no_swap_until{0};
+        std::atomic<uint32_t> touch_sec{0};
         std::atomic<uint32_t> source_sec{0};
         uint32_t last_io_sec = 0; // unit lock
         uint32_t last_swap_sec = 0; // unit lock
@@ -442,20 +492,22 @@ private:
         uint64_t hash_hi = 0;
     };
     struct CleanRoFragment;
-    static constexpr size_t kFragmentSlots = 256u;
+    static constexpr size_t kFragmentSlots = 1024u;
     CleanRoFragment* clean_ro_fragments_ = nullptr;
     struct CleanRoFdSlot {
         int src_fd = -1;
         int dup_fd = -1;
         uint64_t generation = 0;
     };
-    static constexpr size_t kMaxCleanRoFds = 64u;
+    static constexpr size_t kMaxCleanRoFds = 128u;
+    static_assert(kMaxCleanRoFds <= 255u);
     CleanRoMeta* clean_ro_ = nullptr;
     CleanRoFdSlot clean_ro_fds_[kMaxCleanRoFds]{};
     std::atomic<uint32_t> clean_ro_fd_count_{0};
     pthread_mutex_t clean_ro_fd_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     int RegisterCleanRoFd(int src_fd, uint64_t generation, const char* src_path = nullptr);
     bool ReadCleanRo(uint16_t fd_slot, uint64_t file_off, uint8_t* dst, size_t size, bool lazy);
+    bool VerifyCleanRoUnit(size_t unit_index, const uint8_t* data);
 
     bool IsUnitIncompressible(size_t u) const {
         if (u >= kTotalUnits) return false;
@@ -517,10 +569,14 @@ private:
     }
     bool IsPrefetchThrottled(uint8_t priority) const;
     bool ReserveReadAheadFull() const;
-    void NoteReserveReturn(size_t unit, uint64_t now_ns);
+    void NoteReserveReturn(size_t unit, uint64_t now_ns, uint64_t epoch);
     void ContinueReserveStride(size_t u);
     bool PrefetchSingleUnit(size_t u, uint64_t req_epoch, bool reserve_only = false);
-    void PushSignalSafeStrideHint(size_t first_unit, uint8_t unit_count, bool reserve_only = false);
+    size_t PrefetchUnitRun(size_t u0, size_t max_count, uint64_t req_epoch, bool reserve_only);
+    void SignalPrefetch();
+    void NotifyDemandQuiet();
+    struct FaultActiveGuard;
+    void PushSignalSafeStrideHint(size_t first_unit, uint8_t unit_count, bool reserve_only, uint64_t epoch);
     void DrainStrideRingLocked();
     void SyncMemoryAccount() const;
 
@@ -567,11 +623,43 @@ private:
         bool idle_reserve = false; // Nonzero compressed payloads use IdlePage, including after spill.
     };
     static_assert(sizeof(PackedSlot) == 16);
+    static constexpr uint64_t kSlotMetaRefMask = 0x7FFFFFFFull;
+    static constexpr uint64_t kSlotMetaFrozenBit = 1ull << 31;
+    static constexpr unsigned kSlotMetaGenShift = 32u;
+    static constexpr size_t kKsmBuckets = 32768u;
+    struct KsmBucketEntry {
+        uint64_t hash_lo = 0;
+        uint64_t hash_hi = 0;
+        uint32_t slot_idx = UINT32_MAX;
+        uint32_t slot_gen = 0;
+        uint32_t payload_size = 0;
+        uint32_t pad = 0;
+    };
+    static_assert(sizeof(KsmBucketEntry) == 32);
+    struct KsmBucket {
+        std::atomic<uint32_t> lock{0};
+        uint32_t victim_rr = 0;
+        KsmBucketEntry ways[4]{};
+    };
+    uint32_t AllocPackedSlot();
+    void AbortPackedSlotClaim(uint32_t slot_idx);
+    uint32_t InitSlotMetaRef1(uint32_t slot_idx);
+    void ReleasePackedSlotRef(size_t slot_idx);
+    bool TryAttachKsmSlot(const PageCodec::Digest128& h, const uint8_t* snapshot,
+                          PageCodec::DecoderContext& dctx, uint8_t* gather_tmp, uint8_t* verify_buf,
+                          uint32_t& out_slot, uint32_t& out_payload_size);
+    void InsertKsmSlot(const PageCodec::Digest128& h, uint32_t slot_idx, uint32_t slot_gen,
+                       uint32_t payload_size);
     void RetirePackedSlot(PackedSlot& slot);
     void ReapPackedSlots();
-    uint8_t* FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
-                           size_t* flex_avail_inout, bool allow_dm_overflow);
+    enum class SlabGrowth { FlexOnly, Regular, Reserve };
+    uint8_t* FlexPackAllocLocked(size_t unit, const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
+                                 size_t* flex_avail_inout, SlabGrowth growth);
+    uint8_t* FlexPackAlloc(size_t unit, const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
+                           size_t* flex_avail_inout, SlabGrowth growth);
+    bool IsolatedParkedPage(uint64_t word) const;
     const uint8_t* PackedSource(const PackedSlot& slot, uint8_t* scratch, size_t cap);
+    void FlexPackFreeLocked(uint8_t* ptr, uint16_t slab_idx, uint32_t bytes);
     void FlexPackFree(uint8_t* ptr, uint16_t slab_idx, uint32_t bytes);
     struct SwapCache;
     SwapCache* swap_cache_ = nullptr;
@@ -603,25 +691,36 @@ private:
         std::atomic<uint64_t> ro_full{}, ro_split{}, ro_no_source{}, ro_gaps{}, ro_changed{}, ro_unavailable{};
         std::atomic<uint64_t> ro_no_lazy{}, ro_bad_fd{}, ro_bad_state{}, ro_stage_busy{};
         std::atomic<uint64_t> ram_relocated{}, ram_returned{}, reserve_units{}, reserve_faults{};
+        std::atomic<uint64_t> ksm_hits{}, ksm_saved_bytes{}, ksm_collisions{}, burst_packed_units{};
+        std::atomic<uint64_t> codec_tier_counts[7]{};
     } residency_;
     void LogResidency();
 #ifndef MARIACHII_PUBLIC_BUILD
     struct ColdInventory {
-        uint32_t mapped{}, parked{}, protected_units{}, poor_fit{}, candidates{}, file_hints{};
+        uint32_t mapped{}, parked{}, protected_units{}, too_recent{}, poor_fit{}, candidates{}, file_hints{};
+        uint32_t reserve_live{};
     };
     ColdInventory CountColdUnits(uint32_t now_sec) const;
 #endif
     std::atomic<uint32_t> swap_readers_{0};
     std::atomic<uint64_t> last_swap_read_ns_{0};
     std::atomic<uint64_t> write_after_ns_{0};
+    uint16_t AllocSwapBlockLocked();
+    uint16_t AllocSwapRunLocked(size_t count, const uint16_t* init_refcnts = nullptr);
+    void FreeSwapBlockLocked(uint16_t blk);
+    void FreeSwapSlotLocked(uint16_t blk, uint32_t size_word);
+    uint16_t TryReuseSwapLocked(size_t u, const uint8_t* src);
     uint16_t AllocSwapBlock();
-    uint16_t AllocSwapRun(size_t count);
+    uint16_t AllocSwapRun(size_t count, const uint16_t* init_refcnts = nullptr);
     void FreeSwapBlock(uint16_t blk);
     void FreeSwapSlot(uint16_t blk, uint32_t size_word);
     FlexSlab flex_slabs_[kMaxFlexPackSlabs]{};
+    std::atomic<bool> slab_ksm_shared_[kMaxFlexPackSlabs]{};
     size_t flex_slab_count_ = 0;
     PackedSlot* packed_slots_ = nullptr;
-    uint32_t packed_cursor_ = 0;
+    std::atomic<uint64_t>* slot_meta_ = nullptr;
+    KsmBucket* ksm_table_ = nullptr;
+    std::atomic<uint32_t> packed_cursor_{0};
     uint64_t swap_block_used_[kMaxSwapBlocks / 64]{};
     uint16_t swap_block_refcnt_[kMaxSwapBlocks]{};
     int swap_fd_ = -1;
@@ -645,6 +744,13 @@ private:
     bool pack_thread_running_ = false;
     pthread_t prefetch_thread_{};
     bool prefetch_thread_running_ = false;
+    pthread_t burst_threads_[kBurstHelperCount]{};
+    bool burst_threads_running_[kBurstHelperCount]{};
+    struct BurstWorkerArg {
+        GuestMemory* self = nullptr;
+        uint32_t helper_idx = 0;
+    };
+    BurstWorkerArg burst_args_[kBurstHelperCount]{};
     std::atomic<bool> stop_stock_{false};
 
     DirtyBitmap dirty_bitmap_{};
@@ -678,13 +784,15 @@ private:
         size_t slot = 0;
     };
     size_t SnapshotLazyRanges(LazyRangeSnap* out) const;
-    size_t CompactPackedDm(uint8_t* scratch, const LazyRangeSnap* ranges, size_t count, size_t limit);
+    size_t CompactPackedDm(uint8_t* scratch, const LazyRangeSnap* ranges, size_t count, size_t limit,
+                           bool returning = false, bool compact_flex = false);
     size_t DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp, uint8_t* comp_tmp,
                                    uint8_t* swap_batch_buf, size_t max_batch,
                                    const LazyRangeSnap* ranges, size_t range_cnt,
                                    uint32_t cur_now_sec, uint64_t dm_free_bytes,
                                    size_t max_slabs, size_t max_units, bool pace_sleep,
-                                   bool allow_flex_rotate = false, bool gameplay = false);
+                                   bool allow_flex_rotate = false, bool gameplay = false,
+                                   bool urgent_flex = false);
     bool FindLazyRangeForVa(uint64_t gva, size_t len, LazyRangeSnap* out) const;
     bool FindLazyRangeForUnit(size_t u, LazyRangeSnap* out) const;
 
@@ -717,7 +825,10 @@ private:
         uint64_t epoch = 0ull;
     };
     pthread_mutex_t prefetch_mtx_ = PTHREAD_MUTEX_INITIALIZER;
-    pthread_cond_t prefetch_cv_ = PTHREAD_COND_INITIALIZER;
+    sem_t prefetch_sem_{};
+    std::atomic<bool> prefetch_sem_ready_{false};
+    std::atomic<uint32_t> prefetch_wake_pending_{0};
+    std::atomic<uint32_t> prefetch_waiting_demand_{0};
     PrefetchRequest prefetch_q_[kPrefetchQueueCap]{};
     size_t prefetch_q_count_ = 0;
     std::atomic<uint64_t> prefetch_epoch_{1};
@@ -727,7 +838,7 @@ private:
     std::atomic<uint64_t> stride_ring_[kStrideRingCap]{};
     std::atomic<uint32_t> stride_ring_write_{0};
     std::atomic<uint32_t> stride_ring_pending_{0};
-    std::atomic<size_t> last_fault_unit_{SIZE_MAX};
+    std::atomic<uint64_t> last_fault_unit_{UINT64_MAX}; // epoch : unit
     std::atomic<uint64_t> last_prefetch_read_{UINT64_MAX};
     std::atomic<uint32_t> stride_streak_{0};
     // One miss history per MiB. Time and epoch are only prediction keys.
@@ -735,6 +846,48 @@ private:
     std::atomic<uint64_t> reserve_history_[kTotalUnits / kNeighborhood]{};
 
     pthread_mutex_t park_io_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t flex_alloc_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t swap_alloc_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t burst_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t burst_cond_ = PTHREAD_COND_INITIALIZER;
+    bool mutexes_ready_ = false;
+
+    static constexpr size_t kBurstChunkUnits = 16u;
+    struct BurstWork {
+        std::atomic<uint64_t> epoch{0};
+        std::atomic<uint32_t> total_chunks{0};
+        std::atomic<uint32_t> next_chunk{0};
+        uint32_t range_count = 0;
+        uint32_t trans_sec = 0;
+        uint32_t pack_age = 0;
+        uint8_t mode = 0; // 1 = transition, 2 = ext_dm
+        LazyRangeSnap ranges[kMaxLazyRanges]{};
+        uint32_t range_chunk_prefix[kMaxLazyRanges + 1]{};
+    };
+    BurstWork* burst_work_ = nullptr;
+    std::atomic<uint32_t> burst_active_workers_{0};
+    std::atomic<uint32_t> burst_work_arming_{0};
+    std::atomic<uint32_t> burst_work_readers_{0};
+    std::atomic<uint64_t> uncomp_writes_total_{0};
+    std::atomic<uint64_t> swap_budget_window_ns_{0};
+    std::atomic<uint32_t> swap_budget_spent_{0};
+    std::atomic<uint32_t> trans_uncomp_epoch_{0};
+    std::atomic<uint32_t> trans_uncomp_writes_{0};
+
+    bool IsBurstEligible() const;
+    void ArmBurstWork(bool is_transition, bool is_ext_dm, bool force_new = false);
+    void WakeBurstHelpers();
+    void DrainBurstWorkers(uint32_t max_wait_ms = 500u);
+    static void* BurstWorkerEntry(void* arg);
+    void BurstWorkerLoop(uint32_t helper_idx);
+    void RunBurstChunks(uint64_t my_epoch, bool is_helper,
+                        PageCodec::EncoderContext& enc_ctx,
+                        PageCodec::DecoderContext& dec_ctx,
+                        uint8_t* comp_tmp, size_t comp_cap,
+                        uint8_t* gather_tmp, uint8_t* snapshot, uint8_t* verify_buf,
+                        uint8_t* swap_batch_buf, uint8_t* comp_swap_buf,
+                        uint64_t& out_pass_packed, uint64_t& out_pass_comp_packed);
+
     uint64_t launch_ns_ = 0;
 
 #ifndef MARIACHII_PUBLIC_BUILD

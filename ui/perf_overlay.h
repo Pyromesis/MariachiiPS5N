@@ -6,6 +6,9 @@
 #include "ui/config.h"
 #include "ui/jardin_keyboard.h"
 #include "ui/ui_renderer.h"
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+#include "platform/tester_client.h"
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -49,27 +52,51 @@ public:
 
     void Configure(UiRenderer* renderer, const MariachiiConfig& cfg, const char* title_name);
     void PushFrameSample(const PerfFrameSample& s);
-    void SetFrameGenStatus(FrameGenMode mode, float base_fps, float output_fps, uint32_t target_fps);
 
     // Cycle overlay mode live in-game (Off -> Minimal -> Compact -> Full)
     void CycleMode();
     void SetMode(OverlayMode m) { mode_.store(static_cast<uint32_t>(m), std::memory_order_release); }
     OverlayMode Mode() const { return static_cast<OverlayMode>(mode_.load(std::memory_order_acquire)); }
     void SetKeyboard(const KeyboardSource* source) { keyboard_ = source; }
+    void SetSpeedBadge(unsigned rate, bool held, float achieved = 0);
     bool IsVisible() const {
-        return renderer_ && renderer_->IsReady() && (Mode() != OverlayMode::Off || (keyboard_ && keyboard_->Visible()));
+        return renderer_ && renderer_->IsReady() &&
+               (Mode() != OverlayMode::Off || speed_.load(std::memory_order_relaxed) > 1 ||
+                (keyboard_ && keyboard_->Visible())
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+                || HasActiveUploadToast() || HasActiveUpdateBanner()
+#endif
+               );
     }
     bool PresentKeyboard(const GameBackdrop& backdrop, std::vector<uint8_t>* capture, uint32_t scale);
 
     // Called from ParallelRecorder on primary_cb_ right after WSI blit.
     void Render(VkCommandBuffer cb, VkImageView target_view, uint32_t w, uint32_t h, uint32_t frame_slot);
+    bool LastScreenRect(uint32_t* x0, uint32_t* y0, uint32_t* x1, uint32_t* y1) const noexcept {
+        const uint64_t packed = last_rect_packed_.load(std::memory_order_acquire);
+        if (packed == 0ull) return false;
+        if (x0) *x0 = static_cast<uint32_t>(packed & 0xFFFFu);
+        if (y0) *y0 = static_cast<uint32_t>((packed >> 16) & 0xFFFFu);
+        if (x1) *x1 = static_cast<uint32_t>((packed >> 32) & 0xFFFFu);
+        if (y1) *y1 = static_cast<uint32_t>((packed >> 48) & 0xFFFFu);
+        return true;
+    }
 
 private:
     void Build();
     void DrawCounters(OverlayMode m);
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    bool HasActiveUploadToast(platform::tester::UploadProgress* out_prog = nullptr) const;
+    void DrawUploadToast(const platform::tester::UploadProgress& prog, OverlayMode m);
+    bool HasActiveUpdateBanner(platform::tester::UpdateNotice* out = nullptr) const;
+    void DrawUpdateBanner(const platform::tester::UpdateNotice& notice, OverlayMode m,
+                          bool upload_toast_visible);
+#endif
     const KeyboardSource* keyboard_ = nullptr;
     UiRenderer* renderer_ = nullptr;
     std::atomic<uint32_t> mode_{static_cast<uint32_t>(OverlayMode::Full)};
+    std::atomic<unsigned> speed_{1};
+    char speed_label_[64]{};
     OverlayPos pos_ = OverlayPos::TopLeft;
     OverlayTheme theme_ = OverlayTheme::Jardin;
     float opacity_ = 0.82f;
@@ -96,10 +123,7 @@ private:
     uint64_t shader_active_until_ns_ = 0;
     uint32_t recent_shader_compiled_ = 0;
     float recent_shader_ms_ = 0.0f;
-    std::atomic<uint32_t> fg_mode_{0u};
-    std::atomic<uint32_t> fg_base_fps_x10_{0u};
-    std::atomic<uint32_t> fg_output_fps_x10_{0u};
-    std::atomic<uint32_t> fg_target_fps_{120u};
+    std::atomic<uint64_t> last_rect_packed_{0};
     pthread_mutex_t mtx_{};
 };
 

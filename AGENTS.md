@@ -15,26 +15,27 @@ Every architectural decision and hardware measurement is documented in `docs/`:
 | [README.md](README.md) | High-level project overview, live PS5 Pro status, and quick-start commands |
 | [docs/README.md](docs/README.md) | Master documentation index and the 5 Core Design Laws |
 | [docs/platform-facts.md](docs/platform-facts.md) | PS5 Pro hardware (13 logical Zen 2 CPUs, 13.19 GiB stock / 12.81 GiB configured Direct Memory, PT/flex pools, VA map, kernel syscall timings, `clflushopt`, FTP/toolchain quirks) |
-| [docs/architecture.md](docs/architecture.md) | System architecture, actual directory layout, measured 60 FPS frame budget, thread priority bands, and Lichii reuse boundaries |
+| [docs/architecture.md](docs/architecture.md) | System architecture, actual directory layout, measured 60 FPS frame budget, thread priority bands, and subsystem boundaries |
 | [docs/gpu-architecture.md](docs/gpu-architecture.md) | 3-stage batch-parallel GPU pipeline, 4-pillar Tegra semantics, ring/pool sizing (`ubo_ring_`, `vtx_ring_`, `desc_buf_`, `rt_pool_`, `tex_cache_`), push constants, and sync invariants |
 | [docs/memory-architecture.md](docs/memory-architecture.md) | 256 GiB fastmem (`0xa0_0000_0000`), 16 GiB backing (`0x82_0000_0000`), 16 KiB alignment, 64 KiB units, and lock-free dirty tracking |
 | [docs/cpu-jit.md](docs/cpu-jit.md) | Shared `512 MiB` RX/RW A64→x64 JIT cache, 6-reg pinning, `CMP`/`B.cond` fusion, inline `CNTVCT_EL0`, and Phase 10 Tier-2/AOT plans |
 | [docs/kernel-and-threading.md](docs/kernel-and-threading.md) | 6-core Switch 2 microkernel, lockless bucketed SVCs (`0x34`/`0x35`), `rdtsc` clocks, and `nx2:*` HLE services |
-| [docs/lessons-from-lichii.md](docs/lessons-from-lichii.md) | **Mandatory reading before optimizing:** proven dead ends from `PS5_Lichii` and hard-won graphics bug root causes from `PS5_Mariachii` |
-| [docs/dev-tools.md](docs/dev-tools.md) | **Default dev workflow (Hot-Swap Dev Loop + 6 Velocity Tools):** live TCP debug server (`:6546`), `HotConfig` + native PS5 ELF64 `.o` hot-reloading (`tools/hot_lab.py`), in-process `hot_soft_restart`, `.mframe` Linux host Vulkan replay, sub-second headless Linux `.nro` runner (`mariachii-run-nro` + `ounce-devkit`), CTest unit/SPIR-V/NRO suite, 6-TU `ParallelRecorder` split, and overlapped console runs |
+| [docs/architecture-lessons.md](docs/architecture-lessons.md) | **Mandatory reading before optimizing:** proven Zen 2 / RADV dead ends and hard-won graphics bug root causes from `PS5_Mariachii` |
+| [docs/dev-tools.md](docs/dev-tools.md) | **Default dev workflow (Hot-Swap Dev Loop + 6 Velocity Tools):** live TCP debug server (`:6546`), `HotConfig` + native PS5 ELF64 `.o` hot-reloading (`tools/hot_lab.py`), in-process `hot_soft_restart`, `.mframe` Linux host Vulkan replay, sub-second headless Linux `.nro` runner (`mariachii-run-nro` + `ounce-devkit`), CTest unit/SPIR-V/NRO suite, modular 8-TU `ParallelRecorder` / 5-TU `Stage1FrontEnd` / 5-TU `A64Jit` / `kernel/ipc_*` splits, and overlapped console runs |
 | [docs/roadmap.md](docs/roadmap.md) | Completed phases (0–16, Milestones 3–4: locked 60.0 FPS across Workload A & Workload B) and Phase 17 roadmap |
 
 ---
 
 ## 2. Golden Rules (Non-Negotiable Laws)
 
-1. **Open-Source Stack Only:** Every PS5 API, runtime stub, and driver MUST come from the open **PS5 Payload SDK** (`../PS5_Lichii/.deps/native/ps5-payload-sdk`) and our own open-source **PS5_Mesa (RADV)** (`../PS5_Mesa` / `../PS5_Lichii/.deps/radv-release`) and **PS5_Vulkan** (`../PS5_Vulkan`) repositories. Never use proprietary Sony SDKs, firmware dumps, or decryption keys.
+1. **Open-Source Stack Only:** Every PS5 API, runtime stub, and driver MUST come from the open **PS5 Payload SDK** (`../PS5_Mariachii_deps/native/ps5-payload-sdk`) and our own open-source **PS5_Mesa (RADV)** (`../PS5_Mesa` / `../PS5_Mariachii_deps/radv-release`) and **PS5_Vulkan** (`../PS5_Vulkan`) repositories. Never use proprietary Sony SDKs, firmware dumps, or decryption keys.
 2. **No Quality Compromises & No Per-Title Hacks:** Fix root causes in Tegra register semantics, shader lowering, texture decoding, or GPU/CPU synchronization. Never lower resolution, skip passes, or hardcode title-specific workarounds.
 3. **Preserve the 60 FPS Parallel Architecture:** Never replace Mariachii's Stage 1 POD arenas, 4-worker Stage 2 secondary command buffers, `VK_EXT_descriptor_buffer`, `VK_KHR_dynamic_rendering`, GPU compute ASTC→BC3, native sparse 2D-arrays, or shared-cache Zen 2 JITs with single-threaded mutable caches.
-4. **Reuse `PS5_Lichii` Pure Semantics, Not Its Single-Threaded Runtime:**
-   - Companion reference repo: `../PS5_Lichii` (e.g., `/home/cachyos/Desktop/PS5_Homebrews/PS5_Lichii`).
-   - Always verify Maxwell3D register indices, bitfields, formats, and SPIR-V push-constant/ABI contracts directly against `../PS5_Lichii/src/video_core/engines/maxwell_3d.h`, `maxwell_3d.cpp`, `vk_graphics_pipeline.cpp`, `vk_rasterizer.cpp`, `vk_swapchain.cpp`, and `src/shader_recompiler/`.
-   - Remember: `ASSERT_REG_POSITION(field, byte_offset)` in `maxwell_3d.h` is in **bytes**; the Maxwell3D **method index** is `byte_offset / 4`.
+4. **Verify Switch 2 / NX2 / SM86 Hardware Semantics Against Measured Evidence & Hardware Docs (Never Guess):**
+   - Mariachii is a 100% independent ground-up implementation (`shader/native/`, `gpu/shaders/`, `gpu/texture_codec.*`, `video/`, `cpu/a64_jit.*`, `kernel/`, `memory/`).
+   - For any Switch 2 / NX2 / SM86 hardware question, NVDRV/Horizon HLE behavior, Maxwell/Ampere GPU engine method, MME64/DMA semantics, or shader lowering edge case, verify against hardware conformance tests (`tests/ounce/`), public NVIDIA/Tegra hardware docs, and optional external reference audits (`python3 tools/upstream_radar.py --repo "$MARIACHII_UPSTREAM_REF" --since <sha> --format md|json`, which filters hardware/semantics commits into `[SM86/SPIR-V ISA]`, `[GPU/MME64/DMA/Host1x]`, and `[NVDRV/Horizon HLE]` and rejects per-title workarounds).
+   - Always verify Maxwell3D/Ampere register indices, bitfields, formats, and SPIR-V push-constant/ABI contracts against `gpu/tegra_regs.h` and `shader/native/`.
+   - Remember: Maxwell3D register byte offsets convert to **method indices** via `method = byte_offset / 4`.
 5. **PS5 Kernel & Memory Laws:**
    - **Map freely (~2 µs), unmap rarely (~40–54 µs), never `mprotect` (~26–43 µs) on a hot path.**
    - **Flush host-written direct memory (`FlushWritten()` / `clflushopt` + `mfence`)** before GPU reads; PS5 direct memory is CPU-cached WB and not automatically GPU-coherent.
@@ -42,9 +43,9 @@ Every architectural decision and hardware measurement is documented in `docs/`:
 6. **Zero Compiler Warnings & Clean Commits:** Every build via `./tools/build.sh` must compile with zero warnings. Keep comments concise and relevant. Never commit temporary debug logs.
 7. **ALWAYS Run Dev Tests & Benchmarks Under Simulated PS5 Fat/Slim Hardware (Never Native PS5 Pro Alone):** Desktop estimates do not transfer to PS5 Zen 2 + FreeBSD + RADV, and native PS5 Pro hides non-Pro memory/GPU regressions (`+2 GiB` extra Direct Memory, `60` vs `36` CUs, `576` vs `448 GB/s` GDDR6). Every automated console test, profiling session, and A/B run MUST engage the built-in **PS5 Fat/Slim Hardware Simulator** immediately at boot (`python3 tools/hot_lab.py ps5-fat on` / `ab --ps5-fat`: real `2,048 MiB` unmapped kernel DM ballast `sim_dm_ballast_mib=2048` + closed-loop `145%` GDDR6/GPU ballast `sim_gpu_scale_pct=145`; dev builds display a live `PS5 FAT/SLIM -2G 145%` vs `PS5 PRO` badge in the performance overlay). Verify visual accuracy (consecutive-frame bursts), steady-state 60 FPS (`<= 16.67 ms`), and Direct Memory headroom under Fat/Slim simulation, and only turn `ps5-fat off` (or `restore-baseline`) when handing the console back idle.
 8. **Mandatory Cold-Cache Fat/Slim Acceptance Gate (True First-Time User Experience):** Keep warm-cache runs strictly for isolated live hot-swap steady-state A/B comparisons (`hot_lab.py ab`, where one-time shader compiles would add noise). Every feature, bug fix, optimization, and release acceptance verification MUST pass a **Cold-Cache Fat/Slim Acceptance Gate** under `ps5-fat on` (`-2G 145%`) after wiping persistent emulator caches on `/data/mariachii/` via `python3 tools/hot_lab.py clear-caches` (or `soft-restart --cold-cache --ps5-fat`, which wipes `spirv_cache/sw2_spirv_v6.{bin,idx}`, `spirv_cache/reads_*_v6.idx`, `spirv_cache/radv_pso*_v4.bin`, `jit_plan_*.idx`, and `romfs_cache_*.idx` while strictly preserving `save/` and `config.ini`). Always capture and report full cold-cache compile telemetry (`python3 tools/hot_lab.py cold-report`: `compile_stall_ms`, `sass_gfx_ms`, `gpl_vs_ms`, `gpl_fs_ms`, `aco_cs_ms`, `aco_mesh_ms`, `async_deferred_draws`, cold peak DM pressure, and cold-to-steady-state consecutive-frame visual stability with zero flicker or missing draws) so first-time cold-start performance is continuously pushed faster alongside steady-state 60 FPS.
-9. **Mandatory 4-Layer Anti-Whack-a-Mole Verification Gate:** Every emulator change MUST pass the applicable layers below before console deployment or closing a task — never rely on a single workload or ad-hoc spot check:
-   - **Layer 1 (Unit, Differential & Private SM86 Shader-Corpus Sweep):** Run `ctest --test-dir build-host` + `python3 tools/shader_corpus.py sweep [--vk-compile]` (Linux GPU 1 + Khronos validation) before any shader/compiler/GPU deploy; **0 new `spirv-val` or VUID failures** allowed. Includes dev-build runtime invariant assertions (`#ifndef MARIACHII_PUBLIC_BUILD`) and `A64Jit` differential tests.
-   - **Layer 2 (Hardware-Verified `ounce-devkit` `.nro` NX2 Conformance Suite):** Local open-source Switch 2 devkit: `$HOME/Desktop/Switch2_Tools/ounce-devkit-main/` (`libounce` + `OunceVK` + `libkaihen` — clean-room only; never touch proprietary firmware dumps). Every root-cause emulator bug fixed MUST add a permanent `< 1 s` open-source `.nro` regression test under `tests/ounce/` (registered in `host/CMakeLists.txt` with `VK_LAYER_KHRONOS_validation`) or a Layer 3 `.mframe` regression entry before closing the task. Whenever Horizon OS, NVN2, or SM86 GPU semantics are ambiguous (e.g., timestamp queries, barrier/syncpoint ordering, memory aliasing, arbiter/condvar edge cases), author a self-contained open-source `.nro` under `tests/ounce/` intended as a **real Switch 2 hardware ground-truth oracle** and flag any unverified oracle `.nro` for the user to run once on real hardware to lock in golden expected results rather than guessing.
+9. **Mandatory 6-Layer Anti-Whack-a-Mole Verification Gate:** Every emulator change MUST pass the applicable layers below before console deployment or closing a task — never rely on a single workload or ad-hoc spot check:
+   - **Layer 1 (Unit, Differential & Private SM86 Shader-Corpus Sweep):** Run `ctest --test-dir build-host` + `python3 tools/shader_corpus.py sweep [--vk-compile]` (Linux GPU 1 + Khronos validation) before any shader/compiler/GPU deploy; **0 new `spirv-val` or VUID failures** allowed. Includes dev-build runtime invariant assertions (`#ifndef MARIACHII_PUBLIC_BUILD`), `A64Jit` unit tests, and the deterministic A64→x64 differential JIT fuzzer (`mariachii-a64-fuzz` / CTest `mariachii_a64_fuzz`, covering ALU/logical-imm, bitfield, mul/div, cond, mem, LDXR/STXR/LDXP/STXP/LSE atomics, scalar FP/FMA/sNaN, NEON AdvSIMD, and fused branches with dirty-page tracking and auto-shrinking).
+   - **Layer 2 (Hardware-Verified `ounce-devkit` `.nro` NX2 Conformance Suite):** Local open-source Switch 2 devkit (`$OUNCE_DEVKIT_DIR`, `libounce` + `OunceVK` + `libkaihen` — clean-room only; never touch proprietary firmware dumps). Every root-cause emulator bug fixed MUST add a permanent `< 1 s` open-source `.nro` regression test under `tests/ounce/` (registered in `host/CMakeLists.txt` with `VK_LAYER_KHRONOS_validation`) or a Layer 3 `.mframe` regression entry before closing the task. Whenever Horizon OS, NVN2, or SM86 GPU semantics are ambiguous (e.g., timestamp queries, barrier/syncpoint ordering, memory aliasing, arbiter/condvar edge cases), author a self-contained open-source `.nro` under `tests/ounce/` intended as a **real Switch 2 hardware ground-truth oracle** and flag any unverified oracle `.nro` for the user to run once on real hardware to lock in golden expected results rather than guessing.
    - **Layer 3 (Upgraded Local Golden `.mframe`/`.mseq` Visual, Stage-1 & Multi-Frame Regression Bank — Linux GPU 1):** Before deploying `eboot.bin` for ANY graphics, Stage-1 parser, MME64, recorder, resolve, or sync change, run `python3 tools/mframe_bank.py run` on Linux GPU 1 (`VK_LOADER_LAYERS_DISABLE=VK_LAYER_DUAL3080_offload MESA_VK_DEVICE_SELECT="pci:0000:2e:00.0" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, serialized via `flock /tmp/mariachii_heavy.lock`):
      - **Golden Triad Locked Into `fast_smoke`:** `workload_a_race24`, `workload_b_dive`, and `workload_c_forest` MUST stay tagged `fast_smoke` so inner-loop `--tag fast_smoke` runs always exercise the Golden Triad; full-bank runs (`python3 tools/mframe_bank.py run`) remain mandatory before every PS5 deploy.
      - **Zero-Tolerance Full-Frame Vetting & Metrics:** Never bank a capture with any visual defect into `mframe_bank/golden/` (broken/repro captures belong strictly in `bug_repros/`). Before promoting any golden, visually inspect BOTH the full 1080p PS5 screenshot AND the Linux GPU 1 replay PNG at `high` resolution (never rely on tiny crops alone). Every `mframe_bank.py run` gates **0 Khronos VUID errors**, **0 NaNs**, **0 silent RT shrinks**, and full-frame pixel metrics (`MAE`, `max_channel_diff`, `diff_pct`, `PSNR`, `p99_diff`, `diff_gt20_pct`, and `white_gt245_pct` / `white_delta_pct` to catch concentrated glitches and whiteout flashes).
@@ -53,12 +54,19 @@ Every architectural decision and hardware measurement is documented in `docs/`:
      - **Zero-Recapture Live & Aliasing Torture Gates:** Run `mframe_bank.py run --tag fast_smoke --repeat-live 3 --torture-aliasing` against existing goldens to exercise multi-frame live pool persistence (no `ResetReplayState()` between iterations) and synthetic zombie RT-over-depth / stale `gpu_written` SSBO-over-VB aliasing injection.
      - **Lockstep Shader Corpus Harvest:** Immediately run `python3 tools/shader_corpus.py harvest --from-bank` (and refresh the baseline sweep once verified) whenever new vetted goldens are added so Layer 1B grows in lockstep with Layer 3.
    - **Layer 4 (Unattended PS5 Fat/Slim Hardware Matrix & Multi-Minute Soak):** Single-frame `.mframe` replays and shader sweeps do not catch multi-frame runtime dynamics; pre-release acceptance runs `python3 tools/console_matrix.py` across the full installed workload matrix under `PS5 FAT/SLIM -2G 145%` (warm + cold-cache + 16-frame consecutive bursts + full native RT resolution check) AND includes **multi-minute sustained gameplay & area/course-transition soak runs** verifying Direct Memory fragmentation/reclamation stability (`dm_free_mib` non-drifting, zero OOMs), audio/streaming continuity, cold-cache recovery, and multi-frame timing/sync race immunity.
-10. **Mihawk Authorship, SPDX Copyright Headers & Source Packaging:**
+   - **Layer 5 (Hardware Conformance Oracle Diff Ratchet):** Cross-checks CPU ISA/FP/NEON/atomics, kernel/SVC, IPC/FS, NVDRV/GSV, Vulkan/SM86 compute, tiling, sync, media, and audio invariants against measured NX2 hardware conformance reference results with zero regressions.
+   - **Layer 6 (Offline Boot-to-Title Regression Gate — `tools/boot_gate.py`, 100% Deterministic, Zero PS5 Runs):** Before every PS5 deploy, run `python3 -B tools/boot_gate.py run` (serialized via `/tmp/mariachii_heavy.lock` with `MemAvailable >= 6000 MiB`) to guarantee no boot-to-title regressions across the library:
+     - **6A (`.mboot` Full-Library Boot Choreography Replay, `< 1 s`):** Replays recorded `MBOOT001` (`.mboot.zst`) `IpcHle`/NVDRV/`nx2:gpu`/`nx2:vi2`/`OnCpuMemoryUnmap`/applet/audio boot traces directly against `IpcHle` via `build-host/mariachii-boot-trace` (private bank under `${MARIACHII_QA_DIR}/mboot_bank/`, strictly outside git; zero ROMs/Vulkan/PS5 needed; `0` diverged ioctls/VA-regions/GPFIFO spans allowed).
+     - **6B (Boot-Transition `.mseq` Gate):** Reuses `tools/mframe_bank.py run --tag boot_transition --jobs 1 --from-stage1-if-present --repeat-live 2` on Linux GPU 1 across 3–6 frame **2D splash → first 3D title** `.mseq` windows per engine family (0 VUIDs, 0 NaNs, 0 RT shrinks, non-black, lockstep shader harvest).
+     - **6C (Offline `PS5_Mesa` RADV/ACO `gfx1030` Shader & Hang Gate):** Runs `tools/shader_corpus.py sweep --aco-gfx1030` (`build-host/mariachii-aco-check`) compiling harvested SPIR-V through our local `PS5_Mesa` RADV + ACO `gfx1030` compiler (`ACO_DEBUG=validateir,validatera`, zero AMD GPU required) plus deterministic static SPIR-V hang/hazard checks (`unbounded_loop`, `invalid_image_atomic`, `workgroup_lds_overflow`, `0` new regressions against `aco_baseline.json`).
+10. **Mihawk Authorship, SPDX Copyright Headers & GPL-3.0 Section 7(b)/(c) Attribution:**
     - Every original PS5_Mariachii source, header, assembly, GLSL shader, CMake, and script file MUST carry Mihawk's standard SPDX header at the top (after any `#!` shebang):
       - `SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>`
       - `SPDX-License-Identifier: GPL-3.0-only`
-    - **Preserve upstream & adapted notices:** Never overwrite existing permissive/compatible SPDX licenses (`MIT`, `GPL-3.0-or-later`) or upstream copyright attributions on adapted/third-party files (e.g., `gpu/shaders/astc_decoder.comp`, `gpu/shaders/bc_encoder.comp`, `gpu/astc_gpu_shaders.h`, `video/host1x_{cdma,nvdec,vic}.{h,cpp}`, generated headers `*_spv.h`, `ui/generated/*`, `ui/locales/*`).
-    - **Release & source packaging hygiene:** Whenever adding tracked files or modifying embedded GPU shaders, update `tools/release-inputs.tsv` and verify `python3 tools/build_gpu_shaders.py --check` and `python3 -B tools/test_package_source.py` pass cleanly.
+    - **GPL-3.0 Section 7(b) & 7(c) Additional Terms:** `NOTICE.md` MUST retain the explicit GPL-3.0 Section 7(b) and 7(c) Additional Terms block requiring preservation of `Copyright © 2026 Mihawk (https://github.com/mihawk-99) — PS5_Mariachii` across source headers, `NOTICE.md`, and interactive Appropriate Legal Notices (the in-app **About Mariachii** / **Licenses** screen and startup log banner), and requiring modified versions to be clearly marked as modified. Keep `README.md`'s friendly **"Using This Code?"** credit box separating GPL-3.0-only (+ Section 7(b)/(c)) legal obligations from community credit requests, and never impose a forced gameplay-frame HUD watermark as a license condition.
+    - **Preserve upstream & adapted notices:** Never overwrite existing permissive/compatible SPDX licenses (`MIT`, `GPL-3.0-or-later`) or upstream copyright attributions on adapted/third-party files (e.g., generated headers `*_spv.h`, `ui/generated/*`, `ui/locales/*`, `LICENSES/*`).
+    - **Release & source packaging hygiene:** Whenever adding tracked files, updating `NOTICE.md`, or modifying embedded GPU shaders or companion `PS5_Mesa` sources, update `tools/release-inputs.tsv` (ensuring `NOTICE.md` ships in `Mariachii-Source.tar.gz` and `PPSA99021.zip`) and verify `python3 tools/build_gpu_shaders.py --check` and `python3 -B tools/test_package_source.py` pass cleanly.
+11. **Modularity Guardrail (Thin `kernel/ipc_hle.cpp` Router):** Keep `kernel/ipc_hle.cpp` at **`<= 2,500` lines** (currently `2,426` lines) as a thin CMIF/TIPC transport & router. Place any new or expanded Horizon service handlers in domain-specific `kernel/ipc_*.{h,cpp}` modules and register service fallbacks in the explicit classified `FallbackPolicy` table (never add new inline monolith handlers back into `kernel/ipc_hle.cpp`).
 
 ---
 
@@ -69,15 +77,17 @@ Every architectural decision and hardware measurement is documented in `docs/`:
 - **NEVER assign spread-out PS5 `SCHED_FIFO` priorities across guest threads (`256..767`):** PS5 priorities are strict non-timesharing real-time FIFO. Keep all guest threads at one uniform host priority (`600`, below GPU/WSI `340..384` and above background packers `720..730`) while letting `Microkernel::CoreSched` enforce Horizon's exact 0..63 per-core preemption, and initialize all kernel/IPC/log mutexes with `PTHREAD_PRIO_INHERIT`.
 - **NEVER poll condition variables with 5 ms `pthread_cond_timedwait` loops in hot SVCs (`0x34`/`0x1c`/`0x1a`):** use pure `pthread_cond_wait` on infinite waits (woken via broadcast on `Shutdown()`), and always retry on CAS failure in `AcquireGuestMutex` before sleeping.
 - **NEVER perform write + rename on `/data` during active gameplay.** It stalls file I/O across *every* thread for ~2 seconds. Flush caches/saves only at session end.
-- **NEVER enable global Full LTO (`CMAKE_INTERPROCEDURAL_OPTIMIZATION`)** without automated console boot tests (broke boot in `PS5_Lichii`).
+- **NEVER enable global Full LTO (`CMAKE_INTERPROCEDURAL_OPTIMIZATION`)** without automated console boot tests (previously broke PS5 boot).
 - **NEVER use system `memcmp` on hot paths** (byte-at-a-time on PS5); Mariachii links a 32-byte AVX2 `memcmp`/`bcmp` (`~59 GB/s`).
 - **NEVER add per-draw heap allocations or cross-thread hand-offs** inside Stage 1 or Stage 2 workers.
+- **NEVER grow `kernel/ipc_hle.cpp` past `2,500` lines** with inline Horizon service handlers; route new services into domain-specific `kernel/ipc_*.{h,cpp}` units and classify fallbacks via `FallbackPolicy`.
 - **NEVER run concurrent heavy host replays/builds or `-j$(nproc)` compiles (Host Anti-OOM Law):** The dev host has limited free RAM (~17–19 GiB available) and OOM kills the entire IDE cgroup. ALWAYS serialize every `mariachii-replay`, `mariachii-shader-sweep`, `mframe_bank.py`, `gdb`, `ctest` Vulkan run, and C++/PS5 build with `flock /tmp/mariachii_heavy.lock`, cap all builds to `-j4`, never overlap `VK_LAYER_KHRONOS_validation` across subagents, and keep at most 2 concurrent heavy subagents.
-- **NEVER use `edit_file` on source files `> 450 KiB`** (`kernel/ipc_hle.cpp`, `gpu/parallel_recorder_resolve.cpp`, `gpu/parallel_recorder_frame.cpp`, `gpu/stage1_front.cpp`, `cpu/a64_jit.cpp`): IDE diff previews can truncate files past `512 KiB` with `... [truncated for diff preview]`. Always edit files `> 450 KiB` via a targeted Python script instead.
+- **NEVER wrap self-locking scripts in an outer `flock /tmp/mariachii_heavy.lock`:** `tools/boot_gate.py`, `tools/tester_hub/scripts/05_build_tester_eboot.sh`, and any other self-locking gate script acquire `/tmp/mariachii_heavy.lock` internally — wrapping them in an outer `flock` causes a self-deadlock.
+- **NEVER use `edit_file` on source files `> 450 KiB`** (`ui/generated/font_atlas.h` `734 KiB`, `host/mariachii_replay.cpp` `639 KiB`, `gpu/parallel_recorder_resolve.cpp` `518 KiB`, `host/tests_main.cpp` `515 KiB`, `memory/guest_memory.cpp` `506 KiB`, `gpu/parallel_recorder_frame.cpp` `475 KiB`): IDE diff previews can truncate files past `512 KiB` with `... [truncated for diff preview]`. Always edit files `> 450 KiB` via a targeted Python script instead.
 
 ### Graphics & Vulkan (Hard-Won Traps)
 - **NEVER select `VK_FORMAT_B8G8R8A8_SRGB` or `VK_FORMAT_R8G8B8A8_SRGB` for the WSI swapchain.** Switch 2 tonemapping shaders already output sRGB-encoded color to a `UNORM` swapchain; an `_SRGB` swapchain causes double-gamma washout. Always pick `VK_FORMAT_B8G8R8A8_UNORM` (`fmt=44`).
-- **NEVER omit `RenderAreaLayout` / `RescalingLayout` push constants** on graphics, compute, or mesh-emulation pipelines. Lichii's `BlitConstantsPass` reads `{width, height, 0, 0}` at push-constant offset `0`; omitting it breaks SMAA and fullscreen blits into solid `(0,0)` color smears and 1px H/V lines.
+- **NEVER omit `RenderAreaLayout` / `RescalingLayout` push constants** on graphics, compute, or mesh-emulation pipelines. Mariachii's `shader/native/` blit-constants lowering reads `{width, height, 0, 0}` at push-constant offset `0`; omitting it breaks SMAA and fullscreen blits into solid `(0,0)` color smears and 1px H/V lines.
 - **NEVER ignore Maxwell3D `render_enable` (`0x556`) / `render_enable_override` (`0x651`)** on `ClearSurface` (`0x674`), and never forget to initialize `regs_[0x556] = 1` (`True`) at startup.
 - **NEVER retire `rt_pool_` slots aggressively (e.g. 45 frames)** — frozen menu/transition snapshot RTs (e.g., `0x811e04d000`) are sampled 150–300+ frames later. Keep `600`-frame (10 s) retention so frozen snapshots survive without causing Course Load OOMs.
 - **NEVER cap `tex_cache_` non-sparse VRAM too low (1.4–2.25 GiB thrashes during racing) or too high (3.5 GiB can OOM Course Load on 12 GiB Direct Memory).** Keep it balanced at `2.75–3.20 GiB` (`2750 / 2950 / 3200 MiB`) with paced `ReapRetired()` (`24–48` textures/frame).
@@ -100,13 +110,40 @@ Every architectural decision and hardware measurement is documented in `docs/`:
 
 ## 4. Build, Deploy, Test & Capture Workflows
 
+### Shared PS5 reservation for Codex, Gemini and all subagents
+
+Only the designated lead of each session may operate the PS5. Subagents stay off the PS5 and hand console checks to their lead. Obtain user authorization first. Both sessions must use the same host and the same `/tmp/mariachii_ps5.lock` across all checkouts. Run this local status command at handoff.
+
+```bash
+python3 -B tools/ps5_lock.py status
+```
+
+For an authorized multi-command run, open **one** reservation shell. Substitute the operator and task labels. For an existing live build, omit `--eboot`. Use a short, non-sensitive purpose.
+
+```bash
+python3 -B tools/ps5_lock.py run --owner Codex --purpose acceptance --wait 120 \
+    --eboot dist/PPSA99021/eboot.bin -- bash --noprofile --norc -i
+```
+
+- Run **every** console step below inside that same shell, including the first live status check, backups, FTP, deployment, launch, debug traffic, input, hot swaps, captures, shutdown and cleanup. This includes sibling SDK tools and custom scripts. For a single command replace the shell with that command. The Mariachii tools automatically reserve individual operations. The outer reservation also protects the gaps. Pass the descriptor to console subprocesses using `ps5_lock.child_kwargs()` in Python. Never start competing console runs inside one reservation.
+- The default is immediate refusal when busy (exit 75). A bounded `--wait` is optional. Continue offline work on contention. Never delete, replace or forcibly unlock the file, kill the holder or wrap the helper in another console flock. The kernel releases ownership when the last participating descriptor closes. Status reports only the local reservation. Manual play, old processes, other computers and unwrapped tools can still use the console.
+- After acquisition confirm the console is idle before changing or deploying anything, or verify the exact active session the user assigned to you. On unclear state, a different build or an unexpected app, stop and coordinate. Never close someone else's run. `--eboot` pins the executable digest before waiting. `tools/run.sh` checks the staged snapshot against it before upload. Revalidate the candidate if sources or artifacts changed.
+- Keep the host build and replay lock `/tmp/mariachii_heavy.lock` separate. Finish host preflight and release that lock before waiting for the PS5. Avoid holding the console while queued for host work. Use separate logs for each run.
+- Before exiting the reservation, finish all child commands, release injected input, undo your temporary changes, restore the prior shortcut and follow the agreed handoff. Preserve user files and any changes made by someone else. Report incomplete cleanup or a lost connection to the next operator. If a session died, inspect the actual console state before resuming.
+
 ### Building
 CMake builds in `build/ps5` (not `build/`). Always build through `./tools/build.sh`:
 ```bash
-cd /home/cachyos/Desktop/PS5_Homebrews/PS5_Mariachii
+cd /path/to/PS5_Mariachii
 ./tools/build.sh
 ```
 Output: `dist/PPSA99021/eboot.bin` (must compile with **0 warnings**).
+
+#### Dual `PS5_Mesa` Archive Rebuild Rule
+Whenever modifying `../PS5_Mesa`, rebuild **BOTH** PS5 static archives (plus the host `.so` when changing shared RADV/ACO code):
+1. **Release/public & non-PGO tester builds (`MARIACHII_PUBLIC_BUILD=1`):** rebuild `../PS5_Mariachii_deps/radv-release/lib/libvulkan_radeon.ps5.a` via `flock /tmp/mariachii_heavy.lock ninja -C ../PS5_Mesa/build-ps5-rel -j4 src/amd/vulkan/libvulkan_radeon.a` and atomically copy it into `../PS5_Mariachii_deps/radv-release/lib/libvulkan_radeon.ps5.a`.
+2. **Default dev PGO builds (`MARIACHII_PUBLIC_BUILD=0`):** rebuild `.deps/radv-pgo-use/lib/libvulkan_radeon.ps5.a` via `flock /tmp/mariachii_heavy.lock env JOBS=4 ./tools/build-dev-radv.sh`.
+3. **Host offline ACO checker (`mariachii-aco-check`):** when editing shared RADV/ACO code, also rebuild `../PS5_Mesa/build-host/src/amd/vulkan/libvulkan_radeon.so` via `flock /tmp/mariachii_heavy.lock ninja -C ../PS5_Mesa/build-host -j4 src/amd/vulkan/libvulkan_radeon.so`.
 
 ### Running on PS5 Pro (`192.168.50.115`)
 ```bash
@@ -144,11 +181,15 @@ Always use the **Hardened Hot-Swappable Dev Iteration Loop** and these tools by 
    ```
    Register every permanent `.nro` regression test in `host/CMakeLists.txt` so `ctest` guards it automatically.
 4. **Native Linux Unit, SPIR-V & `.nro` CTest Suite (`build-host` / CTest):** Run `flock /tmp/mariachii_heavy.lock cmake --build build-host -j4 && flock /tmp/mariachii_heavy.lock ctest --test-dir build-host --output-on-failure` before every console deploy. Pass a `.mframe` (`./build-host/mariachii-host-tests /tmp/bug.mframe`) to `spirv-val`-sweep up to 64 unique captured Switch 2 `(VS, FS)` pairs locally.
-5. **6-TU `ParallelRecorder` Split:** Keep edits scoped to the right file (`gpu/parallel_recorder_{init,rt,ssbo,resolve,draws,frame}.cpp` + `parallel_recorder_internal.h`) so incremental PS5 (`PGO=use` / `PS5_PGO=off`) and host rebuilds stay at ~5–8 seconds.
+5. **Modular Multi-TU Splits (`ParallelRecorder`, `Stage1FrontEnd`, `A64Jit`, `IpcHle`):** Keep edits scoped to the right translation unit so incremental PS5 (`PGO=use` / `PS5_PGO=off`) and host rebuilds stay fast:
+   - **8-TU `ParallelRecorder`:** `gpu/parallel_recorder_{init,rt,ssbo,resolve,resolve_cs,draws,frame,frame_submit}.cpp` (+ `_internal.h`, `_resolve_internal.h`, `_frame_internal.h`).
+   - **5-TU `Stage1FrontEnd`:** `gpu/stage1_{front,gpfifo,maxwell3d,compute_dma,pass_emit}.cpp` (+ `stage1_internal.h`).
+   - **5-TU `A64Jit`:** `cpu/a64_jit{,_int,_fp_simd,_mem_atomic,_tier2}.cpp` (+ `a64_jit_internal.h`).
+   - **Domain-split `IpcHle`:** thin `kernel/ipc_hle.cpp` (`<= 2,500` lines) + `kernel/ipc_{hid,gpu_va,save_fs,audio,nvdrv,vi,video,fs,am,sys,account_net,gpu_submit}.{h,cpp}` + `kernel/ipc_{hle_gpu,hle_state,pad}.cpp`.
 6. **Overlapped Console Runs & Parallel Subagents:** Launch 60–165 s PS5 `./tools/run.sh` sessions in the background and use that window productively (live `:6546` queries, host `ctest`/`.mframe`/`.nro` runs, log analysis, or read-only research subagents) rather than sitting idle. Keep clean benchmark runs untouched by live polling or `/data/mariachii/*.flag` files.
 
-### 4-Layer Anti-Whack-a-Mole Verification Commands
-Private QA artifacts live outside git and `/tmp/` under `${MARIACHII_QA_DIR:-$HOME/.local/share/mariachii-qa/}` (`mframe_bank/`, `shader_corpus/`, `matrix_manifest.json`, `matrix_runs/`).
+### 6-Layer Anti-Whack-a-Mole Verification Commands
+Private QA artifacts live outside git and `/tmp/` under `${MARIACHII_QA_DIR:-$HOME/.local/share/mariachii-qa/}` (`mboot_bank/`, `mframe_bank/`, `shader_corpus/`, `matrix_manifest.json`, `matrix_runs/`).
 ```bash
 # Layer 1: Unit/differential CTest + private SM86 shader-corpus sweep (Linux GPU 1 + Khronos validation)
 ctest --test-dir build-host --output-on-failure
@@ -171,6 +212,12 @@ python3 tools/shader_corpus.py harvest --from-bank   # run after every mframe_ba
 python3 tools/console_matrix.py init-manifest
 python3 tools/console_matrix.py run [--tag triad] [--cold-cache] [--capture-bank]
 python3 tools/console_matrix.py report "${MARIACHII_QA_DIR:-$HOME/.local/share/mariachii-qa}/matrix_runs/<run>/matrix_report.json"
+
+# Layer 6: Offline deterministic boot-to-title regression gate (6A .mboot + 6B boot_transition + 6C PS5_Mesa ACO gfx1030)
+python3 -B tools/boot_gate.py init
+python3 -B tools/boot_gate.py run [--only 6a|6b|6c] [--update-aco-baseline]
+python3 -B tools/boot_gate.py status
+python3 -B tools/shader_corpus.py sweep --aco-gfx1030 [--stage cs|all] [--jobs 4]
 ```
 
 ### Picking the Application (`/data/mariachii/launch.txt`)
@@ -194,6 +241,15 @@ Upload `/data/mariachii/burst.flag` with up to 8 `<start_frame> <count>` lines (
 ### Pass-by-Pass GPU Frame Scan (`/data/mariachii/pass_dump.flag`)
 Upload `/data/mariachii/pass_dump.flag` to log per-pass render target stats (`gpu_scan: PASS[i:r]`, `nan`/`inf`/`min`/`max`, top/mid/bot RGB samples, shader VAs, bindings, viewports, scissors, blend/stencil state) and compute dispatch outputs. Remove `pass_dump.flag` before normal runs.
 
+### Automatic CPU / HLE Crash Bundles (`/data/mariachii/latest.mcrash` + `tools/mcrash_triage.py`)
+In dev builds (`MARIACHII_PUBLIC_BUILD=OFF`; 0 overhead in public builds), any fatal guest crash (`SIGSEGV`/`SIGBUS`/`SIGILL`, unmapped GVA, `BAD PC`, `InvalidInsn`, or fatal `svcBreak`) automatically writes a self-contained ~48 KiB binary `.mcrash` bundle (`MCRSH001`) to `/data/mariachii/latest.mcrash` containing full A64 registers (including reconstructed JIT-pinned `X0..X3, X8, X19, FP, SP`), module map, A64 code windows around `PC`/`BLK_PC`/`LR`/`Callee`, stack/TLS/register probes, backtrace, 64-entry per-thread/per-core recent JIT PC trace, last 256 SVCs + IPC HLE calls, and sticky last 64 failing/stub IPC calls. Pull and triage in `< 1 s` (even after process exit via exact FTP `RETR`, never `NLST`):
+```bash
+python3 tools/hot_lab.py mcrash --out /tmp/latest.mcrash --triage
+# or:
+python3 tools/debug_client.py mcrash --out /tmp/latest.mcrash --triage
+python3 tools/mcrash_triage.py /tmp/latest.mcrash [--all-svcs] [--json]
+```
+
 ---
 
 ## 5. Graphics Debugging & Bisection Playbook
@@ -209,8 +265,8 @@ When investigating **any** visual bug or flickering:
    - Use live `debug_client.py pass_dump` / `pass_draws <idx>` (or `mariachii-replay --pass-dump` / `pass_dump.flag`) to find the **first pass** whose output diverges from expected pixels, then inspect its inputs (`rt_pool_`, `vol_pool_`, `depth_pool_`, `tex_cache_`), state flags, UBOs, and shader pair.
 3. **Inspect Translated SPIR-V Before Guessing:**
    - Dump the suspect VS/FS/CS SPIR-V to scratch (never commit!) — e.g. `MARIACHII_DUMP_SPIRV=/tmp/spv ./build-host/mariachii-run-nro ... --pass-dump` on host — and run `spirv-dis` to verify exact bindings, push constants, constant-folding behavior, vertex inputs, and math.
-4. **Cross-Check Lichii's Behavioral Reference:**
-   - Compare register decoding, barrier/sync rules, format mapping, and shader environment callbacks against `../PS5_Lichii/src/video_core/` and `../PS5_Lichii/src/shader_recompiler/`.
+4. **Cross-Check Hardware & Register Specifications:**
+   - Compare register decoding, barrier/sync rules, format mapping, and shader lowering against `gpu/tegra_regs.h`, `shader/native/`, and hardware-verified `ounce-devkit` conformance tests.
 5. **Check Synchronization & Lifetime Invariants for Flickering:**
    - Does `SubmitGpfifo` signal guest syncpoints *before* `Present` reads guest `tic_pool` / dynamic VBs / dynamic SSBOs?
    - Does `kFramesInFlight` (`2`) conflict with the 3-image WSI swapchain or reuse `ubo_ring_` / `vtx_ring_` / `desc_buf_` halves while a frame is still on the GPU?
@@ -226,17 +282,18 @@ When investigating **any** visual bug or flickering:
 | Directory / File | Responsibility |
 |---|---|
 | `gpu/tegra_regs.h` | Pure Maxwell3D register indices, RT/depth/blend/stencil/cull/topology → Vulkan mappings |
-| `gpu/stage1_front.{h,cpp}` | GPFIFO parser, MME64 dispatch, Maxwell3D register file, `ClearSurface` / `RenderEnable`, Stage 1 UBO ring snapshots, `PassBatch` / `DrawPacket` emission |
+| `gpu/stage1_front.h`, `gpu/stage1_{front,gpfifo,maxwell3d,compute_dma,pass_emit}.cpp`, `gpu/stage1_internal.h` | 5-TU GPFIFO parser, MME64 dispatch, Maxwell3D register file, `ClearSurface` / `RenderEnable`, Stage 1 UBO ring snapshots, `PassBatch` / `DrawPacket` emission |
 | `gpu/mme64.{h,cpp}`, `gpu/mme64_jit.{h,cpp}` | 96-bit NX2 MME64 interpreter + Zen 2 x86-64 JIT compiler |
-| `gpu/parallel_recorder.{h,_init.cpp,_rt.cpp,_ssbo.cpp,_resolve.cpp,_draws.cpp,_frame.cpp}` | Split 6-TU Resolve & Stage 2/3 engine (`VBs`, `TIC`/`TSC`, `SSBOs`, pipelines, `rt_pool_`/`vol_pool_`/`depth_pool_`, 4 CCX-1 workers with VK 1.3 dynamic state + `VK_EXT_vertex_input_dynamic_state`, WSI blit) |
+| `gpu/parallel_recorder.h`, `gpu/parallel_recorder_{init,rt,ssbo,resolve,resolve_cs,draws,frame,frame_submit}.cpp`, `gpu/parallel_recorder_{internal,resolve_internal,frame_internal}.h` | Split 8-TU Resolve & Stage 2/3 engine (`VBs`, `TIC`/`TSC`, `SSBOs`, compute dispatch resolution, pipelines, `rt_pool_`/`vol_pool_`/`depth_pool_`, 4 CCX-1 workers with VK 1.3 dynamic state + `VK_EXT_vertex_input_dynamic_state`, WSI blit) |
 | `gpu/debug_server.{h,cpp}`, `gpu/mframe.{h,cpp}` | Live TCP debug server (`:6546`), transactional `HotConfig`/ELF64 hot-load control plane, and standalone `.mframe` capture/replay format |
+| `platform/mcrash.{h,cpp}`, `tools/mcrash_triage.py` | Dev-only async-signal-safe `.mcrash` (`MCRSH001`) CPU/HLE crash auto-bundles (256-entry SVC/IPC + 64-entry sticky failing/stub IPC + 64-entry per-thread/per-core JIT PC rings; 0 overhead in public builds) and `< 1 s` symbolizer/disassembler/upstream-nx2 cross-reference triage CLI |
 | `platform/hot_config.h`, `platform/hot_abi.h`, `platform/hot_loader.{h,cpp}`, `hot_modules/` | Zero-public-overhead `HotConfig` (`HOT_PARAM`), versioned C-ABI `HotHostApi` (`MARIACHII_HOT_ACTIVE_HANDLE`), and PS5 `ps5_exec_alloc` / Linux in-process ELF64 `.o` hot-loader with 4-gen rollback & QSBR |
 | `gpu/texture_cache.{h,cpp}`, `gpu/tegra_swizzle.{h,cpp}`, `gpu/astc_gpu_shaders.h` | Tegra GOB block-linear deswizzle, GPU compute ASTC→BC3, native RADV sparse 2D-arrays, TSC sampler cache, VRAM LRU |
 | `gpu/vk_context.{h,cpp}`, `gpu/ubo_ring.{h,cpp}` | Open PS5 RADV device init, zero-copy UNORM `VK_KHR_swapchain`, `DeviceBumpBuffer` with `clflushopt` flush |
-| `shader/lichii_sass_bridge.{h,cpp}`, `shader/pipeline_cache.{h,cpp}` | Lichii SM86 SASS → SPIR-V 1.5 bridge (graphics/compute/mesh), `RenderArea`/`Rescaling` flags, RADV ACO pipeline cache |
-| `cpu/a64_jit.{h,cpp}`, `cpu/x64_emitter.{h,cpp}`, `cpu/jit_memory.{h,cpp}` | Shared `512 MiB` RX/RW A64→x64 JIT with 6-reg pinning and inline `CNTVCT_EL0` |
-| `kernel/microkernel.{h,cpp}`, `kernel/ipc_hle.{h,cpp}` | 6-core Switch 2 microkernel, lockless SVCs, `nx2:vi2`/`gpu`/`gsv`/`syncpt`/`vdec`/`fs`/`hid`/`audio` HLE |
+| `shader/nx2_sass_compiler.{h,cpp}`, `shader/native/*`, `shader/pipeline_cache.{h,cpp}` | Clean-room SM86/SM53 SASS → SPIR-V 1.5 compiler (graphics/compute/mesh), `RenderArea`/`Rescaling` flags, RADV ACO pipeline cache |
+| `cpu/a64_jit.h`, `cpu/a64_jit{,_int,_fp_simd,_mem_atomic,_tier2}.cpp`, `cpu/a64_jit_internal.h`, `cpu/x64_emitter.{h,cpp}`, `cpu/jit_memory.{h,cpp}` | 5-TU shared `1024 MiB` lazy-committed RX/RW A64→x64 JIT with 6-reg pinning, BorrowScope helper emission, Tier-2 planner, and inline `CNTVCT_EL0` |
+| `kernel/microkernel.{h,cpp}`, `kernel/clock_domains.h`, `kernel/ipc_hle.{h,cpp}`, `kernel/ipc_hle_internal.h`, `kernel/ipc_{hid,gpu_va,save_fs,audio,nvdrv,vi,video,fs,am,sys,account_net,gpu_submit}.{h,cpp}`, `kernel/ipc_{hle_gpu,hle_state,pad}.cpp`, `kernel/mboot.{h,cpp}` | 6-core Switch 2 microkernel, explicit clock-domain contract, lockless SVCs, thin `<= 2,500`-line CMIF/TIPC router + `FallbackPolicy` registry, modular `nx2:*`/Horizon service units, and dev-only `.mboot` boot-choreography trace recorder |
 | `memory/guest_memory.{h,cpp}` | `256 GiB` fastmem + `16 GiB` backing store + fastmem SIGSEGV fault recovery |
 | `src/live_bringup.cpp`, `src/main.cpp` | Retail title bring-up loop, script injection, console startup |
-| `host/` (`CMakeLists.txt`, `tests_main.cpp`, `mariachii_replay.cpp`) | Native Linux CTest unit/SPIR-V validation suite (`mariachii-host-tests`) & offline `.mframe` Vulkan replayer (`mariachii-replay`) |
-| `tools/build.sh`, `tools/run.sh`, `tools/pull_shots.py`, `tools/debug_client.py`, `tools/hot_lab.py` | Build, deploy/run, screenshot retrieval, live `:6546` TCP debug CLI, and automated live hot-swap A/B lab |
+| `host/` (`CMakeLists.txt`, `tests_main.cpp`, `a64_jit_fuzz.cpp`, `mariachii_replay.cpp`, `mariachii_boot_trace.cpp`, `mariachii_aco_check.cpp`) | Native Linux CTest unit/SPIR-V suite, A64→x64 differential fuzzer, `.mframe`/`.mseq` Vulkan replayer, Layer 6A `.mboot` offline replayer, & Layer 6C `PS5_Mesa` ACO `gfx1030` checker |
+| `tools/build.sh`, `tools/run.sh`, `tools/pull_shots.py`, `tools/debug_client.py`, `tools/hot_lab.py`, `tools/boot_gate.py`, `tools/upstream_radar.py` | Build, deploy/run, screenshot retrieval, live `:6546` TCP debug CLI, automated live hot-swap A/B lab, Layer 6 offline boot gate, and hardware spec diff filter |

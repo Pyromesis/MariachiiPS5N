@@ -10,7 +10,7 @@ checks hard FPS/p99/RT-resolution/NaN/burst/DM gates, optionally triggers
 Layer 3 .mframe bank capture, cleans up /data/mariachii/launch.txt in a
 finally block, and writes matrix_report.json + matrix_scorecard.md.
 
-Uses FTP STOR/DELE exclusively (never NLST, which returns 502 on PS5 FTP).
+Uses exact FTP paths with RETR/STOR/DELE (never NLST).
 """
 
 import argparse
@@ -36,8 +36,12 @@ REPO_ROOT = TOOLS_DIR.parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import debug_client  # noqa: E402
-import hot_lab  # noqa: E402
+if __package__:
+    from . import debug_client, hot_lab, ps5_lock
+else:
+    import debug_client  # noqa: E402
+    import hot_lab  # noqa: E402
+    import ps5_lock  # noqa: E402
 
 DEFAULT_HOST = hot_lab.DEFAULT_HOST
 DEFAULT_DEBUG_PORT = 6546
@@ -412,6 +416,23 @@ def compute_burst_metrics(
     even_means = frame_means[0::2]
     odd_means = frame_means[1::2]
     even_odd = float(abs(even_means.mean() - odd_means.mean())) if len(odd_means) > 0 else 0.0
+    if count >= 3:
+        d2 = frame_means[:-2] - 2.0 * frame_means[1:-1] + frame_means[2:]
+        signs = np.where((np.arange(count - 2) % 2) == 0, 1.0, -1.0)
+        even_odd_detrended = float(abs((signs * d2).mean()) * 0.5)
+    else:
+        even_odd_detrended = even_odd
+    if count >= 6:
+        t = np.arange(count, dtype=np.float64)
+        t_c = t - t.mean()
+        y_f = frame_means.astype(np.float64)
+        denom = float((t_c * t_c).sum())
+        slope = float((t_c * (y_f - y_f.mean())).sum() / denom) if denom > 0.0 else 0.0
+        resid = (y_f - y_f.mean()) - slope * t_c
+        p3_means = [float(resid[k::3].mean()) for k in range(3)]
+        period3_diff = float(max(p3_means) - min(p3_means))
+    else:
+        period3_diff = 0.0
     even_odd_pixel_mae = (
         float(np.abs(region[0::2].mean(axis=0) - region[1::2].mean(axis=0)).mean())
         if len(odd_means) > 0
@@ -439,6 +460,8 @@ def compute_burst_metrics(
         "max_luma": round(max_luma, 4),
         "luma_range": round(luma_range, 4),
         "even_odd": round(even_odd, 4),
+        "even_odd_detrended": round(even_odd_detrended, 4),
+        "period3_diff": round(period3_diff, 4),
         "even_odd_pixel_mae": round(even_odd_pixel_mae, 4),
         "tmae": round(tmae, 4),
     }
@@ -559,6 +582,51 @@ def _load_script_actions(script_path: str) -> List[Tuple[str, Any]]:
 # Gate Evaluation & Scorecard Rendering (Pure)
 # ---------------------------------------------------------------------------
 
+TRIAGE_BUCKETS = (
+    "[RT/NaN]",
+    "[Perf/FramePacing]",
+    "[Flicker/Burst]",
+    "[Memory/DM]",
+    "[Transport/Launch]",
+    "[Cleanup]",
+)
+
+
+_RE_WORD_NAN = re.compile(r"\bnan\b|\bnan_producers\b|\binf\b|\binf_producers\b")
+
+
+def classify_failure_buckets(
+    failures: Sequence[str],
+    cleanup_errors: Sequence[str] = (),
+) -> List[str]:
+    """Deterministically tag workload failures/cleanup issues into triage buckets."""
+    found = set()
+    for msg in failures:
+        low = str(msg).lower()
+        if "main_rt" in low or _RE_WORD_NAN.search(low):
+            found.add("[RT/NaN]")
+        if any(tok in low for tok in ("avg_fps", "p99_ms", "low_1pct_fps", "frames=0", "drops", "hitch")):
+            found.add("[Perf/FramePacing]")
+        if any(tok in low for tok in ("luma_range", "even_odd", "tmae", "burst", "not consecutive")):
+            found.add("[Flicker/Burst]")
+        if any(tok in low for tok in ("dm_free_mib", "oom", "direct memory")):
+            found.add("[Memory/DM]")
+        if any(tok in low for tok in (
+            "error:", "ftp", "launch", "debug server", "ps5vkctl", "timeout", "socket", "mframe_capture"
+        )):
+            found.add("[Transport/Launch]")
+        if any(tok in low for tok in ("cleanup", "delete_launch_txt", "kill_title")):
+            found.add("[Cleanup]")
+
+    if cleanup_errors:
+        found.add("[Cleanup]")
+
+    if failures and not found:
+        found.add("[Transport/Launch]")
+
+    return [b for b in TRIAGE_BUCKETS if b in found]
+
+
 def evaluate_workload_gates(spec: WorkloadSpec, result: Dict[str, Any]) -> List[str]:
     """Return list of hard gate failure reasons (empty list => PASS)."""
     failures: List[str] = []
@@ -595,11 +663,22 @@ def evaluate_workload_gates(spec: WorkloadSpec, result: Dict[str, Any]) -> List[
         if not burst.get("consecutive", True):
             failures.append("burst frames not consecutive")
         luma_range = float(burst.get("luma_range", 0.0))
-        if luma_range > spec.max_luma_range:
-            failures.append(f"luma_range={luma_range:.3f} > max_luma_range={spec.max_luma_range:.3f}")
         even_odd = float(burst.get("even_odd", 0.0))
-        if even_odd > spec.max_even_odd:
-            failures.append(f"even_odd={even_odd:.3f} > max_even_odd={spec.max_even_odd:.3f}")
+        even_odd_detrended = float(burst.get("even_odd_detrended", even_odd))
+        period3_diff = float(burst.get("period3_diff", 0.0))
+        # Allow smooth monotonic lighting/camera ramps when detrended periodic flicker is absent,
+        # while still gating large luma swings (e.g. single-frame blackouts) and periodic flicker.
+        ramp_clean = (
+            even_odd_detrended <= spec.max_even_odd * 0.5
+            and period3_diff <= max(spec.max_even_odd * 1.5, 0.25)
+            and luma_range <= max(spec.max_luma_range * 10.0, 15.0)
+        )
+        if luma_range > spec.max_luma_range and not ramp_clean:
+            failures.append(f"luma_range={luma_range:.3f} > max_luma_range={spec.max_luma_range:.3f}")
+        if even_odd_detrended > spec.max_even_odd:
+            failures.append(f"even_odd={even_odd_detrended:.3f} > max_even_odd={spec.max_even_odd:.3f}")
+        if period3_diff > max(spec.max_even_odd * 1.5, 0.25):
+            failures.append(f"period3_diff={period3_diff:.3f} > max_period3={max(spec.max_even_odd * 1.5, 0.25):.3f}")
         tmae = float(burst.get("tmae", 0.0))
         if tmae > spec.max_tmae:
             failures.append(f"tmae={tmae:.3f} > max_tmae={spec.max_tmae:.3f}")
@@ -694,6 +773,225 @@ def render_scorecard_md(report: Dict[str, Any]) -> str:
         for r in cleanup_issues:
             lines.append(f"- **`{r.get('id', '?')}`:** {'; '.join(r['cleanup_errors'])}")
 
+    bucket_map: Dict[str, List[str]] = {b: [] for b in TRIAGE_BUCKETS}
+    for r in results:
+        buckets = r.get("triage_buckets")
+        if buckets is None:
+            buckets = classify_failure_buckets(r.get("failures") or [], r.get("cleanup_errors") or [])
+        wid = str(r.get("id", "?"))
+        for b in buckets:
+            if b in bucket_map and wid not in bucket_map[b]:
+                bucket_map[b].append(wid)
+    active_buckets = [(b, wids) for b, wids in bucket_map.items() if wids]
+    if active_buckets:
+        lines.extend(["", "## Triage Summary", ""])
+        for b, wids in active_buckets:
+            joined = ", ".join(f"`{w}`" for w in wids)
+            lines.append(f"- **{b}** ({len(wids)}): {joined}")
+
+    return "\n".join(lines) + "\n"
+
+
+def _num_delta(base_val: Any, cur_val: Any, digits: Optional[int] = None) -> Any:
+    if base_val is None or cur_val is None:
+        return None
+    diff = float(cur_val) - float(base_val)
+    if digits is None:
+        return int(round(diff))
+    return round(diff, digits)
+
+
+def compare_matrix_reports(baseline: Dict[str, Any], current: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare two matrix_report.json payloads and compute status/metric deltas."""
+    base_list = baseline.get("workloads", [])
+    cur_list = current.get("workloads", [])
+    base_map = {str(w.get("id")): w for w in base_list if w.get("id") is not None}
+    cur_map = {str(w.get("id")): w for w in cur_list if w.get("id") is not None}
+
+    ordered_ids: List[str] = []
+    for w in base_list:
+        wid = str(w.get("id"))
+        if wid not in ordered_ids:
+            ordered_ids.append(wid)
+    for w in cur_list:
+        wid = str(w.get("id"))
+        if wid not in ordered_ids:
+            ordered_ids.append(wid)
+
+    comparisons: List[Dict[str, Any]] = []
+    regressions: List[Dict[str, Any]] = []
+    improvements: List[Dict[str, Any]] = []
+
+    for wid in ordered_ids:
+        bw = base_map.get(wid)
+        cw = cur_map.get(wid)
+        b_status = ("PASS" if bw.get("passed") else "FAIL") if bw is not None else "MISSING"
+        c_status = ("PASS" if cw.get("passed") else "FAIL") if cw is not None else "MISSING"
+        if bw is None:
+            transition = "ADDED"
+        elif cw is None:
+            transition = "REMOVED"
+        else:
+            transition = f"{b_status}->{c_status}"
+
+        bfs = (bw or {}).get("frame_stats") or {}
+        cfs = (cw or {}).get("frame_stats") or {}
+        bpd = (bw or {}).get("pass_dump") or {}
+        cpd = (cw or {}).get("pass_dump") or {}
+        bb = (bw or {}).get("burst") or {}
+        cb = (cw or {}).get("burst") or {}
+        bst = (bw or {}).get("status") or {}
+        cst = (cw or {}).get("status") or {}
+        bcr = (bw or {}).get("cold_report") or {}
+        ccr = (cw or {}).get("cold_report") or {}
+
+        has_rt = (
+            bpd.get("main_rt_w") is not None and bpd.get("main_rt_h") is not None
+            and cpd.get("main_rt_w") is not None and cpd.get("main_rt_h") is not None
+        )
+        if has_rt:
+            bw_rt, bh_rt = int(bpd["main_rt_w"]), int(bpd["main_rt_h"])
+            cw_rt, ch_rt = int(cpd["main_rt_w"]), int(cpd["main_rt_h"])
+            rt_delta = {
+                "baseline": f"{bw_rt}x{bh_rt}",
+                "current": f"{cw_rt}x{ch_rt}",
+                "w_delta": cw_rt - bw_rt,
+                "h_delta": ch_rt - bh_rt,
+                "area_delta": (cw_rt * ch_rt) - (bw_rt * bh_rt),
+                "shrunk": (cw_rt < bw_rt) or (ch_rt < bh_rt),
+            }
+        else:
+            rt_delta = None
+
+        nan_delta = _num_delta(bpd.get("nan_producers"), cpd.get("nan_producers"))
+        cold_stall_delta = _num_delta(bcr.get("compile_stall_ms"), ccr.get("compile_stall_ms"), digits=3)
+
+        deltas = {
+            "avg_fps": _num_delta(bfs.get("avg_fps"), cfs.get("avg_fps"), digits=3),
+            "p99_ms": _num_delta(bfs.get("p99_ms"), cfs.get("p99_ms"), digits=3),
+            "low_1pct_fps": _num_delta(bfs.get("low_1pct_fps"), cfs.get("low_1pct_fps"), digits=3),
+            "dm_free_mib": _num_delta(bst.get("dm_free_mib"), cst.get("dm_free_mib")),
+            "luma_range": _num_delta(bb.get("luma_range"), cb.get("luma_range"), digits=4),
+            "even_odd": _num_delta(bb.get("even_odd"), cb.get("even_odd"), digits=4),
+            "tmae": _num_delta(bb.get("tmae"), cb.get("tmae"), digits=4),
+            "nan_producers": nan_delta,
+            "main_rt": rt_delta,
+            "cold_report": {"compile_stall_ms": cold_stall_delta},
+        }
+
+        reg_reasons: List[str] = []
+        imp_reasons: List[str] = []
+        if transition == "PASS->FAIL":
+            reg_reasons.append("status PASS->FAIL")
+        elif transition == "FAIL->PASS":
+            imp_reasons.append("status FAIL->PASS")
+        if rt_delta is not None:
+            if rt_delta["shrunk"]:
+                reg_reasons.append(f"main_rt shrunk {rt_delta['baseline']}->{rt_delta['current']}")
+            elif rt_delta["area_delta"] > 0:
+                imp_reasons.append(f"main_rt grew {rt_delta['baseline']}->{rt_delta['current']}")
+        if nan_delta is not None:
+            if nan_delta > 0:
+                reg_reasons.append(f"nan_producers +{nan_delta}")
+            elif nan_delta < 0:
+                imp_reasons.append(f"nan_producers {nan_delta}")
+
+        regressed = len(reg_reasons) > 0
+        improved = (not regressed) and len(imp_reasons) > 0
+        if regressed:
+            regressions.append({"id": wid, "transition": transition, "reasons": reg_reasons})
+        if imp_reasons:
+            improvements.append({"id": wid, "transition": transition, "reasons": imp_reasons})
+
+        b_triage = (
+            list(bw.get("triage_buckets"))
+            if bw is not None and bw.get("triage_buckets") is not None
+            else (classify_failure_buckets(bw.get("failures") or [], bw.get("cleanup_errors") or []) if bw else [])
+        )
+        c_triage = (
+            list(cw.get("triage_buckets"))
+            if cw is not None and cw.get("triage_buckets") is not None
+            else (classify_failure_buckets(cw.get("failures") or [], cw.get("cleanup_errors") or []) if cw else [])
+        )
+
+        comparisons.append({
+            "id": wid,
+            "baseline_status": b_status,
+            "current_status": c_status,
+            "transition": transition,
+            "regressed": regressed,
+            "improved": improved,
+            "baseline_triage_buckets": b_triage,
+            "current_triage_buckets": c_triage,
+            "deltas": deltas,
+        })
+
+    return {
+        "schema_version": 1,
+        "baseline_timestamp": baseline.get("timestamp", ""),
+        "current_timestamp": current.get("timestamp", ""),
+        "baseline_passed": bool(baseline.get("passed", False)),
+        "current_passed": bool(current.get("passed", False)),
+        "regressions": regressions,
+        "improvements": improvements,
+        "workloads": comparisons,
+    }
+
+
+def _fmt_signed(val: Any, fmt: str) -> str:
+    if val is None:
+        return "-"
+    return f"{val:{fmt}}"
+
+
+def render_compare_md(diff: Dict[str, Any]) -> str:
+    """Render Markdown comparison report for two matrix_report.json files."""
+    if diff["regressions"]:
+        headline = "REGRESSED"
+    elif diff["improvements"]:
+        headline = "IMPROVED"
+    else:
+        headline = "UNCHANGED"
+
+    lines = [
+        f"# PS5 Fat/Slim Matrix Comparison — {headline}",
+        "",
+        f"- **Baseline:** `{diff.get('baseline_timestamp', '')}` (`{'PASS' if diff.get('baseline_passed') else 'FAIL'}`)",
+        f"- **Current:** `{diff.get('current_timestamp', '')}` (`{'PASS' if diff.get('current_passed') else 'FAIL'}`)",
+        f"- **Regressions:** `{len(diff.get('regressions', []))}` | **Improvements:** `{len(diff.get('improvements', []))}`",
+        "",
+        "| Workload | Transition | ΔFPS | Δ1% Low | Δp99 ms | ΔDM MiB | Main RT | ΔNaN | ΔLuma | ΔEven/Odd | ΔtMAE | ΔCold Stall ms |",
+        "|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|",
+    ]
+    for w in diff.get("workloads", []):
+        d = w["deltas"]
+        rt = d.get("main_rt")
+        rt_str = f"`{rt['baseline']}->{rt['current']}`" if rt is not None else "-"
+        cold_stall = (d.get("cold_report") or {}).get("compile_stall_ms")
+        lines.append(
+            f"| `{w['id']}` | `{w['transition']}` | "
+            f"{_fmt_signed(d.get('avg_fps'), '+.2f')} | "
+            f"{_fmt_signed(d.get('low_1pct_fps'), '+.2f')} | "
+            f"{_fmt_signed(d.get('p99_ms'), '+.2f')} | "
+            f"{_fmt_signed(d.get('dm_free_mib'), '+d')} | "
+            f"{rt_str} | "
+            f"{_fmt_signed(d.get('nan_producers'), '+d')} | "
+            f"{_fmt_signed(d.get('luma_range'), '+.3f')} | "
+            f"{_fmt_signed(d.get('even_odd'), '+.3f')} | "
+            f"{_fmt_signed(d.get('tmae'), '+.3f')} | "
+            f"{_fmt_signed(cold_stall, '+.1f')} |"
+        )
+
+    if diff.get("regressions"):
+        lines.extend(["", "## Regressions", ""])
+        for r in diff["regressions"]:
+            lines.append(f"- **`{r['id']}`** (`{r['transition']}`): {'; '.join(r['reasons'])}")
+
+    if diff.get("improvements"):
+        lines.extend(["", "## Improvements", ""])
+        for imp in diff["improvements"]:
+            lines.append(f"- **`{imp['id']}`** (`{imp['transition']}`): {'; '.join(imp['reasons'])}")
+
     return "\n".join(lines) + "\n"
 
 
@@ -719,18 +1017,53 @@ class ConsoleTransport:
         self.ctl_port = ctl_port
         self.title_id = title_id
         self.launch_cmd_template = launch_cmd_template
+        self._shortcut = None
+        self.title_session = ps5_lock.TitleSession(title_id, self.ps5vkctl)
 
+    @staticmethod
+    def _read_shortcut(ftp, path):
+        data = io.BytesIO()
+        try:
+            ftp.retrbinary(f"RETR {path}", data.write)
+        except ftplib.error_perm as exc:
+            if str(exc).startswith("550"):
+                return None
+            raise
+        return data.getvalue()
+
+    @ps5_lock.session("matrix shortcut")
     def upload_launch_txt(self, rom: str, remote_path: str = DEFAULT_LAUNCH_PATH) -> None:
+        if self._shortcut is not None:
+            raise ps5_lock.ConsoleOccupied("Previous shortcut cleanup failed. Check the console first.")
+        self.title_session.require_idle()
         payload = (rom.strip() + "\n").encode("utf-8")
         with ftplib.FTP() as ftp:
             ftp.connect(self.host, self.ftp_port, timeout=15.0)
             ftp.login()
+            previous = self._read_shortcut(ftp, remote_path)
+            self._shortcut = (remote_path, payload, previous)
             ftp.storbinary(f"STOR {remote_path}", io.BytesIO(payload))
 
+    @ps5_lock.session("matrix cleanup")
     def delete_launch_txt(self, remote_path: str = DEFAULT_LAUNCH_PATH) -> None:
+        if self._shortcut is None:
+            return
+        path, written, previous = self._shortcut
+        if remote_path != path:
+            raise RuntimeError("Refusing to change a different launch shortcut")
         with ftplib.FTP() as ftp:
             ftp.connect(self.host, self.ftp_port, timeout=15.0)
             ftp.login()
+            current = self._read_shortcut(ftp, path)
+            if current == previous:
+                self._shortcut = None
+                return
+            if current != written:
+                raise RuntimeError("Launch shortcut changed externally. Leaving it untouched.")
+            if previous is not None:
+                ftp.storbinary(f"STOR {path}", io.BytesIO(previous))
+                self._shortcut = None
+                return
             try:
                 resp = ftp.sendcmd(f"DELE {remote_path}")
                 if not (resp.startswith("250") or resp.startswith("226")):
@@ -742,7 +1075,9 @@ class ConsoleTransport:
             except ftplib.error_perm as exc:
                 if not str(exc).startswith("550"):
                     raise
+            self._shortcut = None
 
+    @ps5_lock.session("matrix console control")
     def ps5vkctl(self, command: str, timeout: float = 60.0) -> str:
         with socket.create_connection((self.host, self.ctl_port), timeout=timeout) as sock:
             sock.settimeout(timeout)
@@ -755,30 +1090,24 @@ class ConsoleTransport:
                 pending += chunk
         return pending.decode("ascii", "replace").strip()
 
+    @ps5_lock.session("matrix launch")
     def launch_title(self, spec: WorkloadSpec) -> str:
-        if self.launch_cmd_template:
+        def launch_custom():
             cmd = self.launch_cmd_template.format(
                 host=self.host, title_id=self.title_id, rom=spec.rom, id=spec.id
             )
-            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120)
+            res = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=120,
+                                 **ps5_lock.child_kwargs())
             if res.returncode != 0:
-                raise RuntimeError(f"custom launch command failed ({res.returncode}): {res.stderr.strip()}")
+                raise ps5_lock.ConsoleOccupied(
+                    f"custom launch command failed ({res.returncode}): {res.stderr.strip()}")
             return res.stdout.strip()
-        # Close any stale instance first.
-        procs = self.ps5vkctl("procs", timeout=20.0)
-        if self.title_id in procs or (" count=0 " not in f" {procs} " and "count=" in procs):
-            try:
-                self.ps5vkctl(f"kill {self.title_id}", timeout=30.0)
-                time.sleep(1.5)
-            except OSError:
-                pass
-        return self.ps5vkctl(f"launch {self.title_id}", timeout=120.0)
 
+        return self.title_session.launch(launch_custom if self.launch_cmd_template else None)
+
+    @ps5_lock.session("matrix shutdown")
     def kill_title(self) -> None:
-        try:
-            self.ps5vkctl(f"kill {self.title_id}", timeout=30.0)
-        except OSError:
-            pass
+        self.title_session.close()
 
     def send_cmd(self, cmd: str, timeout: float = 20.0) -> Tuple[str, Any]:
         return debug_client.send_cmd(self.host, self.debug_port, cmd, timeout=timeout)
@@ -807,6 +1136,7 @@ class ConsoleTransport:
     def cold_report(self) -> Dict[str, Any]:
         return hot_lab.hot_cold_report(self.host, self.debug_port)
 
+    @ps5_lock.session("matrix capture")
     def capture_mframe_bank(self, capture_id: str) -> Dict[str, Any]:
         bank_script = TOOLS_DIR / "mframe_bank.py"
         if not bank_script.is_file():
@@ -814,12 +1144,12 @@ class ConsoleTransport:
         cmd = [
             sys.executable,
             str(bank_script),
-            "capture",
+            "capture", capture_id,
             "--host", self.host,
             "--port", str(self.debug_port),
-            "--id", capture_id,
         ]
-        res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=390)
+        res = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=390,
+                             **ps5_lock.child_kwargs())
         return {
             "requested": True,
             "id": capture_id,
@@ -834,6 +1164,7 @@ class ConsoleTransport:
 # Matrix Execution Orchestrator
 # ---------------------------------------------------------------------------
 
+@ps5_lock.session("matrix workload")
 def run_single_workload(
     spec: WorkloadSpec,
     transport: Any,
@@ -927,10 +1258,20 @@ def run_single_workload(
         # 8. Optional Layer 3 golden .mframe capture.
         if capture_bank and spec.capture_mframe_id:
             result["mframe_capture"] = transport.capture_mframe_bank(spec.capture_mframe_id)
+    except ps5_lock.ConsoleOccupied as exc:
+        result["console_occupied"] = True
+        result["error"] = str(exc)
     except Exception as exc:
         result["error"] = str(exc)
     finally:
-        # Release any held button, quit cleanly, kill fallback, and ALWAYS delete launch.txt.
+        # A manual relaunch may have replaced our instance, even with the same title ID.
+        if launched and isinstance(transport, ConsoleTransport):
+            try:
+                launched = transport.title_session.owns_current()
+            except Exception as exc:
+                launched = False
+                result["console_occupied"] = True
+                result["cleanup_errors"].append(f"Could not verify app ownership: {exc}")
         if launched:
             try:
                 transport.send_cmd("pad NONE 0", timeout=3.0)
@@ -952,10 +1293,49 @@ def run_single_workload(
 
     result["duration_s"] = round(time.monotonic() - started, 2)
     result["failures"] = evaluate_workload_gates(spec, result)
+    result["triage_buckets"] = classify_failure_buckets(result["failures"], result["cleanup_errors"])
     result["passed"] = len(result["failures"]) == 0
     return result
 
 
+def _check_klog_gpu_fault(host: str, klog_port: int = 3232) -> Optional[str]:
+    """Non-blocking tail peek of PS5 klog (:3232) for fatal GPU faults / hard resets."""
+    import socket as _sock
+    tokens = (
+        "0xa0d0c005",
+        "GPU Protection fault",
+        "GPU_FAULT",
+        "Unmapped page access",
+        "force_reset=1",
+        "GFX pipe1 failed to become ready",
+        "Killing Shell UI since HP3D has timed out",
+        "GC_IOCTL_DUMP",
+    )
+    chunks: List[bytes] = []
+    try:
+        with _sock.create_connection((host, klog_port), timeout=1.5) as s:
+            s.settimeout(0.25)
+            end = time.monotonic() + 1.2
+            while time.monotonic() < end:
+                try:
+                    data = s.recv(65536)
+                    if not data:
+                        break
+                    chunks.append(data)
+                except _sock.timeout:
+                    break
+    except Exception:
+        return None
+    if not chunks:
+        return None
+    tail = "\n".join(b"".join(chunks).decode("utf-8", errors="replace").splitlines()[-300:])
+    for tok in tokens:
+        if tok in tail:
+            return tok
+    return None
+
+
+@ps5_lock.session("console matrix")
 def run_matrix(
     specs: Sequence[WorkloadSpec],
     meta: Dict[str, Any],
@@ -994,6 +1374,19 @@ def run_matrix(
             results.append(res)
             verdict = "PASS" if res["passed"] else f"FAIL ({'; '.join(res['failures'])})"
             print(f"[matrix] {spec.id}: {verdict} [{res['duration_s']:.1f}s]", flush=True)
+            if res.get("console_occupied") or res["cleanup_errors"]:
+                break
+            if not res["passed"] and isinstance(transport, ConsoleTransport):
+                fault_tok = _check_klog_gpu_fault(host)
+                if fault_tok:
+                    res["gpu_fault_circuit_breaker"] = fault_tok
+                    print(
+                        f"[matrix] CIRCUIT-BREAKER: klog reported '{fault_tok}' on {spec.id}; "
+                        "aborting remaining workloads to protect console GPU/kernel stability.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
     except _MatrixInterrupted as exc:
         print(f"[matrix] Interrupted: {exc}", file=sys.stderr, flush=True)
     finally:
@@ -1001,6 +1394,12 @@ def run_matrix(
         signal.signal(signal.SIGTERM, old_sigterm)
 
     all_passed = len(results) == len(specs) and all(r["passed"] for r in results)
+    triage_summary: Dict[str, List[str]] = {}
+    for bucket in TRIAGE_BUCKETS:
+        wids = [str(r["id"]) for r in results if bucket in (r.get("triage_buckets") or [])]
+        if wids:
+            triage_summary[bucket] = wids
+
     report: Dict[str, Any] = {
         "schema_version": 1,
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1009,6 +1408,7 @@ def run_matrix(
         "capture_bank": capture_bank,
         "overlay_exclude": list(overlay_exclude),
         "passed": all_passed,
+        "triage_buckets": triage_summary,
         "meta": {
             "manifest_path": str(manifest_path),
             "title_id": meta.get("title_id", DEFAULT_TITLE_ID),
@@ -1068,6 +1468,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sp_rep.add_argument("report_json", type=Path)
     sp_rep.add_argument("--out", type=Path, default=None)
 
+    sp_cmp = sub.add_parser("compare", help="compare two matrix_report.json files and flag regressions")
+    sp_cmp.add_argument("baseline_json", type=Path)
+    sp_cmp.add_argument("current_json", type=Path)
+    sp_cmp.add_argument("--out", type=Path, default=None, help="write Markdown diff to path")
+    sp_cmp.add_argument("--json-out", type=Path, default=None, help="write JSON diff to path")
+    sp_cmp.add_argument("--fail-on-regression", action="store_true", help="exit 1 if any regression is detected")
+
     return p
 
 
@@ -1091,6 +1498,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(md, encoding="utf-8")
         sys.stdout.write(md)
+        return 0
+
+    if args.cmd == "compare":
+        baseline = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        current = json.loads(args.current_json.read_text(encoding="utf-8"))
+        diff = compare_matrix_reports(baseline, current)
+        md = render_compare_md(diff)
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(md, encoding="utf-8")
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(diff, indent=2) + "\n", encoding="utf-8")
+        sys.stdout.write(md)
+        if args.fail_on_regression and diff["regressions"]:
+            return 1
         return 0
 
     # args.cmd == "run"

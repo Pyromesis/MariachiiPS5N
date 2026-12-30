@@ -26,7 +26,7 @@ L’**émulation de haut niveau** (HLE) reproduit les services système dont les
 
 ## Architecture et compatibilité
 
-L’équipe a conçu le cœur de Mariachii pour la PS5 dès le départ. Il comprend son propre traducteur de code ARM64, son noyau, son gestionnaire de mémoire et son moteur de rendu parallèle Vulkan. Le projet intègre aussi des contributions de PS5_Lichii, d’Eden et du projet yuzu, notamment pour les programmes graphiques et les textures. Consultez les [crédits détaillés](NOTICE.md) et les [mentions par fichier](LICENSES/Lichii-history.txt).
+L’équipe a conçu le cœur de Mariachii pour la PS5 dès le départ. Il comprend son propre traducteur de code ARM64, son noyau, son gestionnaire de mémoire et son moteur de rendu parallèle Vulkan. Il inclut également son propre compilateur de shaders SM86/Maxwell (`shader/native`), ses codecs ASTC/BC3 sur GPU, son décompresseur ZBIC et son pont vidéo Host1x. Consultez les [crédits détaillés et conditions GPL-3.0 §7(b)/(c)](NOTICE.md).
 
 Le moteur répartit les commandes graphiques entre quatre tâches parallèles et conserve leur ordre d’exécution. Le processeur peut préparer l’image suivante une fois que les données de l’image en cours sont protégées. Le [schéma de l’architecture](docs/artwork/architecture.svg) et le [guide technique](docs/architecture.md) détaillent ce fonctionnement.
 
@@ -46,10 +46,10 @@ Les sauvegardes restent sur la console, même avec une clé USB. Le premier prof
 
 ## Bibliothèque et réglages
 
-- **Paramètres → Langue de l’interface** propose 20 langues pour les menus et les titres disponibles. Sur un écran d’accueil vide, **Triangle** ouvre ce choix.
+- **Paramètres → Langue de l’interface** propose 32 langues pour les menus et les titres disponibles, avec prise en charge complète de l’arabe de droite à gauche (RTL). Sur un écran d’accueil vide, **Triangle** ouvre ce choix.
 - **Paramètres → Langue du système et des jeux** propose 18 options par profil. Le choix prend effet au prochain lancement des jeux compatibles. Les réglages de langue du jeu peuvent avoir priorité.
-- **Paramètres → Manettes** permet d’examiner la manette en 3D, de tester les commandes et de réattribuer les touches du jeu. Les commandes des menus restent les mêmes.
-- **Graphismes et affichage** permet de régler la synchronisation verticale. **Suivi des performances** affiche la cadence et la préparation des programmes graphiques en mode **Complet**.
+- **Paramètres → Manettes** permet d’examiner la manette en 3D, de tester les commandes et de réattribuer les touches du jeu. Les commandes des menus restent les mêmes. Lorsqu’un logiciel demande une saisie de texte, le **Clavier Jardin** intégré (`swkbd` HLE) s’ouvre par-dessus le jeu.
+- **Graphismes et affichage** permet de régler la synchronisation verticale. **Suivi des performances** propose les thèmes **Jardín** et **Sol** (taille réglable de **80 % à 130 %**) et affiche la cadence, la résolution interne et la préparation des programmes graphiques en mode **Complet**.
 - **Paramètres → Graphismes et affichage → Mode hors ligne** suspend les téléchargements pour tous les profils. Les options **Télécharger titres et images** et **Télécharger les événements** sont propres à chaque profil.
 - **Vider le cache des images** dans le même menu efface les titres et les images téléchargés pour tout le monde. Activez le mode hors ligne avant de le vider pour éviter de nouveaux téléchargements.
 
@@ -57,7 +57,11 @@ La bibliothèque lit les renseignements intégrés au logiciel et complète les 
 
 ## Contributions
 
-Les contributions se font par [demandes de fusion](https://github.com/mihawk-99/PS5_Mariachii/pulls). Les tickets GitHub sont désactivés. Décrivez les modifications et vos essais. Excluez les fichiers de jeux, les sauvegardes privées et les captures de contenu protégé. Les [guides de développement](docs/README.md) sont disponibles en anglais.
+Les rapports de bugs passent par les [tickets GitHub](https://github.com/mihawk-99/PS5_Mariachii/issues). Les contributions de code se font par [demandes de fusion](https://github.com/mihawk-99/PS5_Mariachii/pulls).
+
+**Aucun code écrit par un humain n’est accepté : PS5_Mariachii accepte uniquement du code écrit par LLM (zéro « human-slop »), et chaque demande de fusion doit déclarer le modèle d’IA ainsi que le niveau de raisonnement utilisé. Lisez [CONTRIBUTING.md](CONTRIBUTING.md) avant d’ouvrir une demande de fusion.**
+
+Décrivez les modifications et vos essais. Excluez les fichiers de jeux, les sauvegardes privées et les captures de contenu protégé. Les [guides de développement](docs/README.md) sont disponibles en anglais.
 
 Pour du code ou des illustrations provenant d’un autre projet, indiquez la version d’origine, précisez vos modifications et joignez la licence et les crédits. Partagez uniquement ce que vous avez le droit de contribuer et de redistribuer.
 

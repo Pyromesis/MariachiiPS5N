@@ -94,7 +94,7 @@ void UnswizzleSubrect3D(uint8_t* dst_linear, size_t dst_cap, const uint8_t* src_
                         uint32_t block_height_gobs, uint32_t block_depth_gobs,
                         uint32_t dst_pitch, bool maxwell_gob = false);
 
-// Exact Lichii/Tegra block-linear mipmap & layer layout math (video_core/texture_cache/util.cpp).
+// Tegra block-linear mipmap & layer layout math.
 struct TegraMipLevelInfo {
     uint32_t width = 1;
     uint32_t height = 1;

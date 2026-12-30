@@ -11,7 +11,7 @@
 
 This product includes software developed by the University of California, Berkeley and its contributors. This product includes software developed by the NetBSD Foundation, Inc. and its contributors. This product includes software developed by Chris Provenzano. This product includes software developed by HD Associates, Inc and Jukka Antero Ukkonen.
 
-Mariachii is an independent Switch 2 emulator for PS5 and PS5 Pro. Its high-level emulation provides system services without guest firmware, a BIOS or game decryption keys. The CPU translator, kernel, memory manager and parallel renderer were built for this project. The shader compiler, texture helpers and related code include work by PS5_Lichii, Eden, the yuzu Emulator Project and other contributors.
+Mariachii is an independent Switch 2 emulator for PS5 and PS5 Pro. Its high-level emulation provides system services without guest firmware, a BIOS or game decryption keys. The CPU translator, kernel, memory manager and parallel renderer were built for this project. See `NOTICE.md` for full third-party component credits and licensing terms.
 
 Alpha 1.1 restores 197 historical copyright notices and includes additional licenses and editable library sources. Thank you to [Vampinity](https://github.com/Vampinity) and the upstream contributors. This update leaves the original Alpha 1 files unchanged. [Previous release notes](alpha-1.md)
 
@@ -28,7 +28,7 @@ On a PS5 already configured for homebrew, extract **PPSA99021.zip** and copy the
 - **Repérez les touches.** La manette 3D affiche ×, ○, □ et △ pendant les essais et la réattribution des commandes.
 - **Contenu additionnel.** Les opérations de préparation et de montage non prises en charge indiquent maintenant leur état. Mariachii ne fournit aucun renseignement d’achat.
 
-Cette préversion rétablit 197 mentions de droits d’auteur et ajoute des licences et des sources modifiables. Le cœur de Mariachii a été conçu pour la PS5. Le projet intègre aussi du code de PS5_Lichii, d’Eden, du projet yuzu et d’autres contributeurs.
+Cette préversion rétablit 197 mentions de droits d’auteur et ajoute des licences et des sources modifiables. Le cœur de Mariachii a été conçu pour la PS5. Consultez `NOTICE.md` pour l’ensemble des crédits et licences des composants tiers.
 
 Sauvegardez les données de chaque profil. Copiez le dossier `PPSA99021` extrait dans `/data/homebrew/` sans effacer `/data/mariachii/`. Aucun jeu n’est fourni. Utilisez uniquement des logiciels et contenus que vous êtes autorisé à exécuter et à copier. Les téléchargements sont activés par défaut. Une demande d’image peut révéler un jeu de votre bibliothèque. Consultez le [guide des données locales](../../DOWNLOADS.md#français).
 

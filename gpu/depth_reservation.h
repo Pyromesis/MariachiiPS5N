@@ -16,7 +16,8 @@ public:
     DepthReservation(const DepthReservation&) = delete;
     DepthReservation& operator=(const DepthReservation&) = delete;
 
-    static VkImageCreateInfo Describe(uint32_t w, uint32_t h, uint32_t layers, VkFormat format) {
+    static VkImageCreateInfo Describe(uint32_t w, uint32_t h, uint32_t layers, VkFormat format,
+                                      VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
         VkImageCreateInfo info{};
         info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         info.imageType = VK_IMAGE_TYPE_2D;
@@ -24,7 +25,7 @@ public:
         info.extent = {w, h, 1};
         info.mipLevels = 1;
         info.arrayLayers = layers;
-        info.samples = VK_SAMPLE_COUNT_1_BIT;
+        info.samples = samples;
         info.tiling = VK_IMAGE_TILING_OPTIMAL;
         info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -32,8 +33,9 @@ public:
         return info;
     }
 
+    template<class Reclaim>
     bool Prepare(uint64_t va, uint32_t w, uint32_t h, uint32_t layers, VkFormat format,
-                 uint64_t arena_limit) {
+                 uint64_t arena_limit, Reclaim reclaim) {
         if (image_ || !va || !w || !h || !layers) return false;
         const auto info = Describe(w, h, layers, format);
         VkImage image = VK_NULL_HANDLE;
@@ -46,8 +48,17 @@ public:
         alloc.allocationSize = req.size;
         alloc.memoryTypeIndex = type;
         VkDeviceMemory mem = VK_NULL_HANDLE;
-        if (type == UINT32_MAX || req.size <= arena_limit ||
-            ctx_.AllocateMemory(ctx_.device, &alloc, nullptr, &mem) != VK_SUCCESS || !mem) {
+        if (type == UINT32_MAX || req.size <= arena_limit) {
+            ctx_.DestroyImage(ctx_.device, image, nullptr);
+            return false;
+        }
+        VkResult status = ctx_.AllocateMemory(ctx_.device, &alloc, nullptr, &mem);
+        // A previous sparse unbind may have finished since the last submit.
+        // Retry the identical request only if completed backing was returned.
+        if (status == VK_ERROR_OUT_OF_DEVICE_MEMORY && reclaim()) {
+            status = ctx_.AllocateMemory(ctx_.device, &alloc, nullptr, &mem);
+        }
+        if (status != VK_SUCCESS || !mem) {
             ctx_.DestroyImage(ctx_.device, image, nullptr);
             return false;
         }

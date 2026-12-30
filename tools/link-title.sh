@@ -28,16 +28,31 @@ while (( $# )); do
 done
 [[ -n $output ]] || { echo "link-title.sh: no -o in link line" >&2; exit 2; }
 pgo_link_flags=()
-if [[ -n ${PS5_PGO_RUNTIME:-} && -f ${PS5_PGO_RUNTIME:-} ]]; then
+if [[ -n ${PS5_PGO_RUNTIME:-} ]]; then
+    if [[ ! -f $PS5_PGO_RUNTIME ]]; then
+        echo "link-title.sh: missing PS5_PGO_RUNTIME $PS5_PGO_RUNTIME" >&2
+        exit 2
+    fi
     inputs+=("$PS5_PGO_RUNTIME")
     pgo_link_flags+=(-L"$(dirname "$PS5_PGO_RUNTIME")")
 fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ -n "${MARIACHII_DIST_DIR:-}" && "$MARIACHII_DIST_DIR" != /* ]]; then
+    echo "link-title.sh: MARIACHII_DIST_DIR must be an absolute path" >&2
+    exit 2
+fi
 work="$(dirname "$output")/link"
 tool="$vulkan/build/host/ps5-native-tool"
 native="$vulkan/tooling/native"
 param="$root/platform/ps5/sce_sys/param.json"
+
+for req_tool in "$sdk/bin/llvm-nm" python3 sha256sum; do
+    if ! command -v "$req_tool" >/dev/null 2>&1 && [[ ! -x $req_tool ]]; then
+        echo "link-title.sh: missing required tool '$req_tool'" >&2
+        exit 2
+    fi
+done
 
 for file in "$archive" "$tool" "$param" "$sdk/bin/prospero-lld" "$vulkan/tools/radv-link.sh" "$vulkan/runtime/libc.prx"; do
     [[ -e $file ]] || { echo "link-title.sh: missing $file" >&2; exit 2; }
@@ -144,10 +159,10 @@ link() {
 }
 link
 
-weak=$(comm -23 <("$sdk/bin/llvm-nm" -D --undefined-only "$work/llvm-pie.elf" | awk '$1 == "w" { sub(/@.*/, "", $2); print $2 }' | sort -u) \
+mapfile -t weak_syms < <(comm -23 <("$sdk/bin/llvm-nm" -D --undefined-only "$work/llvm-pie.elf" | awk '$1 == "w" { sub(/@.*/, "", $2); print $2 }' | sort -u) \
     <(exported))
-if [[ -n $weak ]]; then
-    printf -- '--defsym=%s=0\n' $weak > "$work/weak.rsp"
+if (( ${#weak_syms[@]} > 0 )); then
+    printf -- '--defsym=%s=0\n' "${weak_syms[@]}" > "$work/weak.rsp"
     link "@$work/weak.rsp"
 fi
 
@@ -164,15 +179,13 @@ fi
     --module-sdk 0x02000009 --companion-sdk 0x08050001 --file-name eboot.elf
 
 title_id=$(python3 -B "$root/tools/package_homebrew.py" --title-id)
-app="$root/dist/$title_id"
+app="${MARIACHII_DIST_DIR:-$root/dist}/$title_id"
 mkdir -p "$app/sce_sys" "$app/sce_module"
 "$tool" self --sign --in "$work/eboot.elf" --out "$app/eboot.bin" --magic 0x1D3D154F
 "$tool" self --inspect --file "$app/eboot.bin" > /dev/null
 cp "$param" "$app/sce_sys/"
 if [[ -f "$root/platform/ps5/sce_sys/icon0.png" ]]; then
     cp "$root/platform/ps5/sce_sys/icon0.png" "$app/sce_sys/"
-elif [[ -f "$root/../PS5_Lichii/ps5/sce_sys/icon0.png" ]]; then
-    cp "$root/../PS5_Lichii/ps5/sce_sys/icon0.png" "$app/sce_sys/"
 fi
 (cd "$vulkan/runtime" && sha256sum --check --strict --quiet libc.prx.sha256)
 cp "$vulkan/runtime/libc.prx" "$app/sce_module/libc.prx"

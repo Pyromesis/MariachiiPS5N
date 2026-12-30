@@ -2,13 +2,46 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "platform/memory_account.h"
+#include "platform/ps5/log.h"
+#include "platform/upload_reserve.h"
 #include <ps5platform/kernel.h>
 #include <ps5platform/memory.h>
 
+#include <atomic>
+#include <csignal>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
+
+namespace {
+std::atomic<int> g_sig_slot_ok{0};
+
+void TestWatchdogSignalHandler(int) {
+    using namespace mariachii::platform;
+    StallSlot* sl = StallWatchdog::TryGetInitializedThreadSlot();
+    if (!sl) {
+        g_sig_slot_ok.store(-1, std::memory_order_relaxed);
+        return;
+    }
+    const uint32_t before_depth = sl->depth.load(std::memory_order_relaxed);
+    {
+        ScopedSignalSafeStallNote inner(StallWaitKind::UnitLockSpin, 0x77ull);
+        if (sl->kind.load(std::memory_order_acquire) != static_cast<uint32_t>(StallWaitKind::UnitLockSpin) ||
+            sl->arg.load(std::memory_order_relaxed) != 0x77ull ||
+            sl->depth.load(std::memory_order_relaxed) != before_depth + 1u) {
+            g_sig_slot_ok.store(-2, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (sl->depth.load(std::memory_order_relaxed) != before_depth) {
+        g_sig_slot_ok.store(-3, std::memory_order_relaxed);
+        return;
+    }
+    g_sig_slot_ok.store(1, std::memory_order_relaxed);
+}
+} // namespace
 
 int main() {
     using namespace mariachii::platform::MemoryAccount;
@@ -108,5 +141,162 @@ int main() {
     const auto final = DirectUsage();
     CHECK(!final.live_bytes && !final.faults && final.peak_bytes == capacity);
     CHECK(ps5_memory_query(&ms) && ms.free_bytes == capacity && ms.free_ranges == 1);
+
+    // (a) StallWatchdog signal-safe TryGetInitializedThreadSlot & thread-exit slot reclamation
+    {
+        using namespace mariachii::platform;
+        StallWatchdog::TickCoarseClock(5000ull);
+        // Unregistered thread returns nullptr and ScopedSignalSafeStallNote is a safe no-op.
+        std::thread unreg([] {
+            if (StallWatchdog::TryGetInitializedThreadSlot() == nullptr) {
+                ScopedSignalSafeStallNote noop_note(StallWaitKind::DmFallbackWait, 1u);
+                if (StallWatchdog::TryGetInitializedThreadSlot() == nullptr) {
+                    g_sig_slot_ok.store(10, std::memory_order_release);
+                }
+            }
+        });
+        unreg.join();
+        CHECK(g_sig_slot_ok.load(std::memory_order_acquire) == 10);
+
+        // Registered thread receives SIGUSR1 and updates its slot signal-safely.
+        std::thread sig_thr([&] {
+            g_sig_slot_ok.store(0, std::memory_order_relaxed);
+            StallWatchdog::SetCurrentThreadName("sig-worker");
+            struct sigaction sa{};
+            struct sigaction old_sa{};
+            sa.sa_handler = &TestWatchdogSignalHandler;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGUSR1, &sa, &old_sa);
+            {
+                ScopedStallNote outer(StallWaitKind::VkFenceWait, 0x11ull);
+                std::raise(SIGUSR1);
+                StallSlot* sl = StallWatchdog::TryGetInitializedThreadSlot();
+                if (!sl || sl->kind.load() != static_cast<uint32_t>(StallWaitKind::VkFenceWait) ||
+                    sl->arg.load() != 0x11ull || sl->depth.load() != 1u) {
+                    g_sig_slot_ok.store(-4, std::memory_order_relaxed);
+                }
+            }
+            sigaction(SIGUSR1, &old_sa, nullptr);
+        });
+        sig_thr.join();
+        CHECK(g_sig_slot_ok.load(std::memory_order_acquire) == 1);
+
+        // Create and join > kMaxStallSlots (128) sequential threads to verify pthread_key_t cleanup reuses slots.
+        for (int i = 0; i < 160; ++i) {
+            bool ok_thr = false;
+            std::thread t([&] {
+                StallWatchdog::SetCurrentThreadName("churn");
+                StallSlot* sl = StallWatchdog::TryGetInitializedThreadSlot();
+                ScopedSignalSafeStallNote note(StallWaitKind::HostIoWait, 0x55ull);
+                ok_thr = (sl != nullptr && sl->kind.load() == static_cast<uint32_t>(StallWaitKind::HostIoWait));
+            });
+            t.join();
+            CHECK(ok_thr);
+        }
+    }
+
+    // (b) >64 allocation-site overflow must not set DirectUsage().faults or break ReadHeadroom()
+    {
+        OnDmStatsRefreshed(capacity, capacity, capacity);
+        constexpr int kOverflowSites = 72;
+        for (int i = 0; i < kOverflowSites; ++i) {
+            HostDirectAlloc(static_cast<int64_t>(i) * static_cast<int64_t>(page),
+                            page, static_cast<uintptr_t>(0x10000u + i * 0x10u));
+        }
+        CHECK(DirectUsage().faults == 0u);
+        CHECK(DirectUsage().live_bytes == static_cast<uint64_t>(kOverflowSites) * page);
+        CHECK(QueryImageHeadroom(free_bytes, &largest_hint));
+        CHECK(free_bytes == capacity - static_cast<uint64_t>(kOverflowSites) * page);
+        for (int i = 0; i < kOverflowSites; ++i) {
+            HostDirectFree(static_cast<int64_t>(i) * static_cast<int64_t>(page), page);
+        }
+        CHECK(DirectUsage().live_bytes == 0u && DirectUsage().faults == 0u);
+    }
+
+    // (c) QueryDmBudget() bidirectional tracked-DM delta during hold window without inflating largest_free_bytes
+    {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(MemPool::Count); ++i) {
+            SetPoolBytes(static_cast<MemPool>(i), 0ull);
+        }
+        SetPoolBytes(MemPool::GuestWarm, 64 * mib);
+        SetPoolBytes(MemPool::TexDedicated, 64 * mib);
+        OnDmStatsRefreshed(capacity, 128 * mib, 32 * mib); // used=128M, free=128M, largest=32M
+        const auto b0 = QueryDmBudget(100);
+        CHECK(b0.valid && b0.usage_bytes == 128 * mib && b0.free_bytes == 128 * mib &&
+              b0.largest_free_bytes == 32 * mib);
+
+        // Negative delta inside frame-100 hold window: free 64 MiB, largest_free_bytes stays <= 32 MiB!
+        SetPoolBytes(MemPool::TexDedicated, 0ull);
+        const auto b1 = QueryDmBudget(100);
+        CHECK(b1.usage_bytes == 64 * mib && b1.free_bytes == 192 * mib && b1.largest_free_bytes == 32 * mib);
+
+        // Clamping at 0 when freed > base_used:
+        SetPoolBytes(MemPool::GuestWarm, 64 * mib);
+        OnDmStatsRefreshed(capacity, 224 * mib, 16 * mib); // base_used=32M, largest=16M
+        CHECK(QueryDmBudget(101).usage_bytes == 32 * mib);
+        SetPoolBytes(MemPool::GuestWarm, 0ull); // -64M delta -> clamps usage to 0
+        const auto b2 = QueryDmBudget(101);
+        CHECK(b2.usage_bytes == 0ull && b2.free_bytes == capacity && b2.largest_free_bytes == 16 * mib);
+
+        // Clamping at pool_total_bytes when positive delta exceeds free_bytes:
+        AddPoolBytes(MemPool::GuestWarm, static_cast<int64_t>(capacity + 32 * mib));
+        const auto b3 = QueryDmBudget(101);
+        CHECK(b3.usage_bytes == capacity && b3.free_bytes == 0ull && b3.largest_free_bytes == 0ull);
+        SetPoolBytes(MemPool::GuestWarm, 0ull);
+    }
+
+    // (d) UploadReserve::Take occupied-run skipping
+    {
+        using Pool = mariachii::platform::UploadReserve;
+        Pool pool;
+        int64_t rbase = -1;
+        CHECK(!sceKernelAllocateDirectMemory(0, capacity, Pool::kBytes, Pool::kAlign, 0, &rbase));
+        CHECK(pool.Init(rbase));
+        int64_t p0 = -1, run = -1, p_after = -1, p_at_0 = -1, p_after2 = -1;
+        CHECK(pool.Retry(1, page, [&] { return pool.Take(1, 0, capacity, page, page, &p0); }));
+        CHECK(p0 == rbase);
+        CHECK(pool.Retry(1, 4 * mib, [&] { return pool.Take(1, 0, capacity, 4 * mib, page, &run); }));
+        CHECK(run == rbase + static_cast<int64_t>(page));
+        CHECK(pool.Return(p0, page) == Pool::Release::Returned);
+
+        // Page 0 is free, pages 1..256 are occupied (len=256). Asking for 2 pages must skip pages 1..256!
+        CHECK(pool.Retry(2, 2 * page, [&] {
+            return pool.Take(2, 0, capacity, 2 * page, page, &p_after);
+        }));
+        CHECK(p_after == rbase + static_cast<int64_t>(257 * page));
+
+        // Page 0 fits a 1-page request.
+        CHECK(pool.Retry(3, page, [&] { return pool.Take(3, 0, capacity, page, page, &p_at_0); }));
+        CHECK(p_at_0 == rbase);
+
+        // Next 2-page request skips page 0 (len=1), pages 1..256 (len=256), and pages 257..258 (len=2).
+        CHECK(pool.Retry(4, 2 * page, [&] {
+            return pool.Take(4, 0, capacity, 2 * page, page, &p_after2);
+        }));
+        CHECK(p_after2 == rbase + static_cast<int64_t>(259 * page));
+
+        CHECK(pool.Return(p_after2, 2 * page) == Pool::Release::Returned);
+        CHECK(pool.Return(p_at_0, page) == Pool::Release::Returned);
+        CHECK(pool.Return(p_after, 2 * page) == Pool::Release::Returned);
+        CHECK(pool.Return(run, 4 * mib) == Pool::Release::Returned);
+        size_t freed = 0;
+        pool.Shutdown([&](int64_t ptr, size_t bytes) {
+            if (sceKernelReleaseDirectMemory(ptr, bytes) == 0) freed += bytes;
+        });
+        CHECK(freed == Pool::kBytes);
+    }
+
+    // (e) CopyLogTail after_seq >= cur guard
+    {
+        using namespace mariachii::platform;
+        Log("dm_account_test: log tail guard probe");
+        const uint64_t seq = CurrentLogSeq();
+        std::string tail = "sentinel";
+        uint64_t out_seq = 0;
+        CHECK(seq > 0);
+        CHECK(CopyLogTail(seq, &tail, &out_seq) == 0 && tail.empty() && out_seq == seq);
+        CHECK(CopyLogTail(UINT64_MAX, &tail, &out_seq) == 0 && tail.empty() && out_seq == seq);
+    }
+
     return 0;
 }

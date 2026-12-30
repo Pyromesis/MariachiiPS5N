@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0, std430) readonly buffer PayloadBuf { uint payload[]; };
 layout(set = 0, binding = 1, std430) writeonly buffer OffsetsBuf { uint offsets[]; };
-layout(set = 0, binding = 2, std430) writeonly buffer ArgsBuf { uint args[]; };
+layout(set = 0, binding = 2, std430) buffer ArgsBuf { uint args[]; };
 layout(set = 0, binding = 3, std430) buffer CounterBuf { uint counter[]; };
 layout(push_constant) uniform PC {
     uint tasks;
@@ -17,48 +18,71 @@ layout(push_constant) uniform PC {
     uint max_groups;
 } pc;
 
-// Scan a full tile in one workgroup. Keep offsets in task order even when
-// several consecutive tasks emit zero groups. No subgroup width assumptions.
-shared uint sums[256];
+// Subgroup-accelerated scan across a 512-task tile (1-2 barriers vs 8).
+shared uint wave_sums[16];
 
-uint groupsAt(uint task) {
-    return task < pc.tasks ? payload[task * pc.payload_words + 1u] : 0u;
+uint groupsAt(uint task, uint limit) {
+    return task < limit ? payload[task * pc.payload_words + 1u] : 0u;
 }
 
 void main() {
     uint lane = gl_LocalInvocationIndex;
+    uint max_tasks = pc.tasks & 0x7FFFFFFFu;
+    uint tasks = ((pc.tasks & 0x80000000u) != 0u) ? min(max_tasks, args[32]) : max_tasks;
     uint total = 0u;
-    for (uint tile = 0u; tile < pc.tasks; tile += 512u) {
+    for (uint tile = 0u; tile < tasks; tile += 512u) {
         uint task = tile + 4u * lane;
-        uint a = groupsAt(task);
-        uint b = groupsAt(task + 1u);
-        uint c = groupsAt(task + 2u);
-        uint d = groupsAt(task + 3u);
+        uint a = groupsAt(task, tasks);
+        uint b = groupsAt(task + 1u, tasks);
+        uint c = groupsAt(task + 2u, tasks);
+        uint d = groupsAt(task + 3u, tasks);
         uint block = a + b + c + d;
-        sums[lane] = block;
+        uint sg_inc = subgroupInclusiveAdd(block);
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+            wave_sums[gl_SubgroupID] = sg_inc;
+        }
         barrier();
 
-        // Ping-pong so no lane overwrites a value another wave is reading.
-        uint src = 0u;
-        for (uint step = 1u; step < 128u; step *= 2u) {
-            if (lane >= step) block += sums[src + lane - step];
-            src ^= 128u;
-            sums[src + lane] = block;
+        uint wave_off = 0u;
+        for (uint w = 0u; w < gl_SubgroupID; ++w) {
+            wave_off += wave_sums[w];
+        }
+        uint tile_sum = 0u;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+            tile_sum += wave_sums[w];
+        }
+        uint prefix = total + wave_off + sg_inc - block;
+        if (task < tasks) offsets[task] = prefix;
+        if (task + 1u < tasks) offsets[task + 1u] = prefix + a;
+        if (task + 2u < tasks) offsets[task + 2u] = prefix + a + b;
+        if (task + 3u < tasks) offsets[task + 3u] = prefix + a + b + c;
+        total += tile_sum;
+        if (tile + 512u < tasks) {
             barrier();
         }
-        uint prefix = total + block - (a + b + c + d);
-        if (task < pc.tasks) offsets[task] = prefix;
-        if (task + 1u < pc.tasks) offsets[task + 1u] = prefix + a;
-        if (task + 2u < pc.tasks) offsets[task + 2u] = prefix + a + b;
-        if (task + 3u < pc.tasks) offsets[task + 3u] = prefix + a + b + c;
-        total += sums[src + 127u];
     }
     if (lane != 0u) return;
 
-    // Reserve space once for this draw. Clamp the dispatch to the available output.
-    uint base = atomicAdd(counter[0], total * pc.block_words);
-    uint available = base < pc.capacity_words ? pc.capacity_words - base : 0u;
-    uint groups = min(min(total, available / pc.block_words), pc.max_groups);
+    // Reserve output words via overflow-safe saturating CAS; skip atomic on empty draws.
+    uint cur = counter[0];
+    uint base = cur;
+    uint groups = 0u;
+    if (total > 0u && pc.block_words > 0u) {
+        uint max_fit = pc.capacity_words / pc.block_words;
+        while (cur < pc.capacity_words) {
+            uint rem_groups = (pc.capacity_words - cur) / pc.block_words;
+            uint want = min(min(total, min(max_fit, rem_groups)), pc.max_groups);
+            if (want == 0u) break;
+            uint prev = atomicCompSwap(counter[0], cur, cur + want * pc.block_words);
+            if (prev == cur) {
+                base = cur;
+                groups = want;
+                break;
+            }
+            cur = prev;
+            base = cur;
+        }
+    }
     args[0] = groups;
     args[1] = 1u;
     args[2] = 1u;
@@ -68,5 +92,5 @@ void main() {
     args[6] = 0u;
     args[7] = 0u;
     args[8] = base;
-    args[9] = pc.tasks;
+    args[9] = tasks;
 }

@@ -42,8 +42,8 @@ public:
     static constexpr uint64_t kCodeRegionEndVa = 0x100000000ull;
     // Dedicated Stack/TLS region placed above Alias and Heap so large multi-NSO .bss segments
     // never collide with stack, main TLS, UserExceptionCtx, or per-thread TLS slots.
-    static constexpr uint64_t kStackRegionVa = 0x1500000000ull;
-    static constexpr uint64_t kStackRegionSize = 0x20000000ull;   // 512 MiB
+    static constexpr uint64_t kStackRegionVa = memory::kStackRegionVa;
+    static constexpr uint64_t kStackRegionSize = memory::kStackRegionSize;
     static constexpr uint64_t kStackVa = kStackRegionVa;
     static constexpr size_t kStackSize = 1024 * 1024;             // 1 MiB stack for retail Switch 2 titles
     static constexpr uint64_t kTlsVa = kStackRegionVa + 0x200000ull;

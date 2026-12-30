@@ -253,13 +253,13 @@ def select(rows, first, last):
 
 def motion_range(rows, log):
     """Bind one complete acknowledged route to the console's monotonic clock."""
-    ack = re.compile(r"pad btn=0x0 ms=(\d+) ls=\((-?\d+),(-?\d+)\) rs=\((-?\d+),(-?\d+)\) "
+    ack = re.compile(r"pad (?:p1 )?btn=0x0 ms=(\d+) ls=\((-?\d+),(-?\d+)\) rs=\((-?\d+),(-?\d+)\) "
                      r"ns=(\d+) route=(\w+) leg=(\d+)")
     start = last = duration = legs = 0
     route = None
     released = False
     for line in log.splitlines():
-        if "pad btn=" not in line:
+        if not re.search(r"\bpad (?:p\d+ )?btn=", line):
             continue
         match = ack.search(line)
         if not match or released:

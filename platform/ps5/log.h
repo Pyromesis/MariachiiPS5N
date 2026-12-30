@@ -19,6 +19,8 @@ double NowSeconds();
 uint64_t CurrentLogSeq();
 size_t CopyLogTail(uint64_t after_seq, std::string* out, uint64_t* out_last_seq = nullptr,
                    size_t max_lines = 256, const char* substr_filter = nullptr);
+// Lock-free, zero-allocation snapshot of the newest log lines for crash handlers.
+size_t CopyLogTailAsyncSafe(char* dst, size_t cap);
 
 // Lock-free cached PS5 Direct Memory stats refreshed by background packer thread
 // so GPU/Present hot paths never incur ~8 ms kernel DM walks.

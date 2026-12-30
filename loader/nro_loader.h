@@ -92,7 +92,9 @@ public:
     static constexpr uint64_t kDefaultEnvVa = 0x3FF80000ull;
     static constexpr uint64_t kDefaultStackVa = 0x7E000000ull;
     static constexpr size_t kDefaultStackSize = 2 * 1024 * 1024;
+    static constexpr uint32_t kMaxBssSize = 0xC0000000u; // 3 GiB cap
 
+    static bool ValidateHeader(const NroHeader& hdr);
     static bool IsNroPath(const char* path);
     static bool ProbeMetadata(const char* path, NroMetadata* out, DisplayImages* images = nullptr);
     static LoadedNro LoadFromMemory(memory::GuestMemory& mem, const uint8_t* data, size_t size,

@@ -23,7 +23,7 @@ struct DisplayImages;
 class ZstdSeekIndex;
 
 // Native, lock-free-raw NUP v1 (NX Package) container reader.
-// Layout matches PS5_Lichii's FileSys::NupContainer:
+// Binary container layout:
 //   Superblock (0x80 bytes, magic "NUP\x01")
 //   TOC (magic "TOC\x01", packages, dirs, files, children, string pool)
 //   Blob region (16-byte aligned extents, codec 0=raw, 1=zstd, 2=lz4b seekable blocks)
@@ -93,14 +93,36 @@ public:
         bool valid_table = false, boot_candidate = false;
         std::vector<std::string> alternate_titles;
         LocalizedTitles localized_titles;
-        std::vector<uint8_t> icon_bytes; // Raw JPEG/PNG bytes from MetaIcon / MetaLocalizedIcons
+        std::vector<uint8_t> icon_bytes; // Raw JPEG/PNG/WEBP bytes from MetaIcon / MetaLocalizedIcons
     };
+
+    enum class MetadataLayout : uint8_t {
+        Standard = 0,
+        Shifted = 1,
+        ShiftedWithStandardControl = 2,
+    };
+
+    static MetadataLayout DetectMetadataLayout(const uint8_t* data, size_t size);
+    static uint16_t MapMetadataTag(uint16_t stored_tag, const uint8_t* payload, size_t payload_size,
+                                   MetadataLayout layout);
 
     NupArchive();
     ~NupArchive();
 
     NupArchive(const NupArchive&) = delete;
     NupArchive& operator=(const NupArchive&) = delete;
+
+#ifdef MARIACHII_HOST_BUILD
+    // Optional desktop storage acceleration. Attach after Open, before starting any readers.
+    struct HostReadCache {
+        virtual bool Lookup(uint64_t offset, uint8_t* dst, size_t size) = 0;
+        virtual void Store(uint64_t offset, const uint8_t* src, size_t size) = 0;
+    protected:
+        ~HostReadCache() = default;
+    };
+    int HostArchiveFd() const { return fd_; }
+    HostReadCache* host_read_cache = nullptr;
+#endif
 
     // Fast header probe (reads ~256 B) for UI library scanning.
     static bool ProbeQuick(const char* path, uint64_t* out_program_id);
@@ -146,6 +168,7 @@ public:
     // .zidx / spill cache for zstd > 24 MiB).
     size_t ReadFileRange(uint32_t file_idx, uint64_t offset, uint8_t* dst, size_t size) const;
     uint64_t SingleflightWaits() const { return singleflight_waits_.load(std::memory_order_relaxed); }
+    uint64_t Lz4BlockCacheHits() const { return lz4b_cache_hits_.load(std::memory_order_relaxed); }
 
     // Resolves a byte range [offset, offset + len) inside a member file to a direct read-only
     // host file descriptor and byte offset when backed by a single contiguous raw extent or
@@ -184,13 +207,24 @@ private:
         std::vector<uint64_t> offsets;
     };
 
+    struct Lz4BlockCacheEntry {
+        uint64_t key = 0;
+        std::shared_ptr<const std::vector<uint8_t>> data;
+    };
+
     static constexpr size_t kRamCacheCap = 96ull * 1024 * 1024;
     static constexpr size_t kPrefixCacheCap = 8ull * 1024 * 1024;
+    static constexpr size_t kLz4BlockCacheCap = 16ull * 1024 * 1024;
+    static constexpr size_t kLz4BlockCacheMaxBlock = 1ull * 1024 * 1024;
     static constexpr uint64_t kSpillThreshold = 24ull * 1024 * 1024;
     // Align pre-warm threshold with kSpillThreshold so no active-gameplay read can
     // trigger an unexpected synchronous .zidx / spill write+rename on /data.
     static constexpr uint64_t kPrewarmThreshold = kSpillThreshold;
     static constexpr uint64_t kSpillShardSize = 512ull * 1024 * 1024;
+    static constexpr uint64_t kMaxInMemoryFileSize = 512ull * 1024 * 1024;
+    static constexpr uint64_t kMaxSpillFileSize = 64ull * 1024 * 1024 * 1024;
+    static constexpr uint64_t kSpillBudgetRatio = 16ull;
+    static constexpr uint64_t kSpillBudgetFloor = 2ull * 1024 * 1024 * 1024;
     static constexpr size_t kDctxPoolCap = 8u;
 
     bool SelectBestProgram();
@@ -201,7 +235,8 @@ private:
     std::shared_ptr<const Lz4BlockTable> LoadLz4BlockTable(uint32_t file_idx, const FileNode& fn) const;
     size_t ReadLz4BlockRange(uint32_t file_idx, const FileNode& fn, uint64_t offset, uint8_t* dst, size_t size) const;
     bool EnsureSpillEntry(uint32_t file_idx, const FileNode& fn, SpillEntry& out_entry,
-                          std::atomic<uint64_t>* shared_done_bytes = nullptr) const;
+                          std::atomic<uint64_t>* shared_done_bytes = nullptr,
+                          uint64_t zidx_budget_bytes = 0) const;
     size_t ReadFromSpill(const SpillEntry& entry, uint64_t offset, uint8_t* dst, size_t size) const;
     size_t PreadExact(int fd, uint64_t offset, uint8_t* dst, size_t size) const;
 
@@ -232,6 +267,12 @@ private:
     mutable size_t prefix_bytes_ = 0;
     mutable std::unordered_map<uint32_t, std::shared_ptr<const Lz4BlockTable>> lz4b_tables_;
 
+    mutable pthread_mutex_t lz4b_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable std::list<Lz4BlockCacheEntry> lz4b_lru_;
+    mutable std::unordered_map<uint64_t, std::list<Lz4BlockCacheEntry>::iterator> lz4b_map_;
+    mutable size_t lz4b_bytes_ = 0;
+    mutable std::atomic<uint64_t> lz4b_cache_hits_{0};
+
     mutable pthread_mutex_t dctx_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     mutable std::vector<void*> dctx_pool_;
 
@@ -239,6 +280,8 @@ private:
     mutable pthread_cond_t spill_cv_ = PTHREAD_COND_INITIALIZER;
     mutable std::unordered_set<uint32_t> spilling_;
     mutable std::unordered_map<uint32_t, SpillEntry> spills_;
+    mutable uint64_t spill_bytes_reserved_ = 0;
+    mutable std::atomic<uint64_t> ram_zidx_bytes_{0};
 };
 
 } // namespace mariachii::loader

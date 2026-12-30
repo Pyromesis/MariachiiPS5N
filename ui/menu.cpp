@@ -176,7 +176,6 @@ void Menu::GoTo(Page page, int row) {
         draft_ = page == Page::Search ? query_ : cfg_.player;
         caps_ = true;
     }
-    if (page == Page::Display || page == Page::FrameGenSetup) RefreshLsfg4Status();
     if (page == Page::Diary) ResolveDiaryPage();
     if (LanguagePicker()) {
         row_ = int(page == Page::Language ? SafeInterface(cfg_.interface_language)
@@ -221,7 +220,6 @@ void Menu::Back() {
         case Page::Songs: GoTo(Page::Audio); break;
         case Page::Overlay: GoTo(Page::Settings, 2); break;
         case Page::Display: GoTo(Page::Settings, 3); break;
-        case Page::FrameGenSetup: GoTo(Page::Display, 3); break;
         case Page::Controls:
             if (controls_from_game_) { controls_from_game_ = false; GoTo(Page::Options, 4); }
             else GoTo(Page::Settings, 4);
@@ -273,7 +271,7 @@ int Menu::RowCount() const {
         case Page::Overlay: return 6;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
-        case Page::Display: return 11;
+        case Page::Display: return MariachiiConfig::OfflineModeAllowed() ? 8 : 7;
         case Page::Controls: return 6;
         case Page::Sort: return 4;
         case Page::Decision: return 2;
@@ -322,31 +320,20 @@ void Menu::ChangeOption(int step) {
                    MariachiiConfig::kMinOverlaySize, MariachiiConfig::kMaxOverlaySize);
     } else if (page_ == Page::Display) {
         if (row_ == 0) toggle(cfg_.vsync_locked_60);
-        if (row_ == 1) {
-            cfg_.frame_gen_mode = static_cast<FrameGenMode>(
-                cycle(static_cast<uint32_t>(cfg_.frame_gen_mode), static_cast<int>(FrameGenMode::Count)));
-            if (cfg_.frame_gen_mode == FrameGenMode::Lsfg4) RefreshLsfg4Status();
-        }
-        if (row_ == 2) {
-            const uint32_t next_idx = cycle(MariachiiConfig::FrameGenTargetIndex(cfg_.frame_gen_target_fps),
-                                            static_cast<int>(MariachiiConfig::kFrameGenTargetCount));
-            cfg_.frame_gen_target_fps = MariachiiConfig::kFrameGenTargetPresets[next_idx];
-        }
-        if (row_ == 3) return;
-        if (row_ == 4) toggle(cfg_.background_art);
-        if (row_ == 5) toggle(cfg_.show_logos);
-        if (row_ == 6) toggle(cfg_.clock24);
-        if (row_ == 7 || row_ == 8) {
+        if (row_ == 1) toggle(cfg_.background_art);
+        if (row_ == 2) toggle(cfg_.show_logos);
+        if (row_ == 3) toggle(cfg_.clock24);
+        if (row_ == 4 || row_ == 5) {
             if (cfg_.offline) { Notify(Words(cfg_.interface_language).privacy); return; }
-            toggle(row_ == 7 ? cfg_.download_events : cfg_.download_artwork);
-            if (row_ == 8 && cfg_.download_artwork) artwork_paused_ = false;
+            toggle(row_ == 4 ? cfg_.download_events : cfg_.download_artwork);
+            if (row_ == 5 && cfg_.download_artwork) artwork_paused_ = false;
         }
-        if (row_ == 9) {
+        if (row_ == 6 && MariachiiConfig::OfflineModeAllowed()) {
             if (Players::SetOffline(cfg_, !cfg_.offline))
                 sound_ = cfg_.offline ? MenuSound::Enable : MenuSound::Disable;
             else Notify("Couldn't save settings");
         }
-        if (row_ == 4 || row_ == 5) {
+        if (row_ == 1 || row_ == 2) {
             artwork_key_.clear();
             scene_ = outgoing_ = {};
         }
@@ -464,35 +451,11 @@ MenuAction Menu::Confirm() {
         Back();
         sound_ = MenuSound::Confirm;
         Notify("Avatar updated");
-    } else if (page_ == Page::Display && row_ == 3) {
-        RefreshLsfg4Status();
-        GoTo(Page::FrameGenSetup);
-    } else if (page_ == Page::FrameGenSetup) {
-        RefreshLsfg4Status();
-        sound_ = lsfg4_info_.IsReady() ? MenuSound::Confirm : MenuSound::Notice;
-        Notify(Lsfg4Label(true));
-    } else if (page_ == Page::Display && row_ == 10) {
+    } else if (page_ == Page::Display && row_ == (MariachiiConfig::OfflineModeAllowed() ? 7 : 6)) {
         GoTo(Page::ClearArtwork);
     } else if (page_ == Page::About || page_ == Page::Licenses) Back();
     else ChangeOption(1);
     return MenuAction::None;
-}
-
-void Menu::RefreshLsfg4Status() {
-    lsfg4_info_ = gpu::InspectLsfg4Directory(cfg_.data_root);
-}
-
-const char* Menu::Lsfg4Label(bool detailed) const {
-    const auto& words = Words(cfg_.interface_language);
-    switch (lsfg4_info_.status) {
-        case gpu::Lsfg4Status::Ready: return detailed ? words.dll_verified : words.dll_ready;
-        case gpu::Lsfg4Status::OlderVersionLsfg3Only: return detailed ? words.dll_update : words.dll_old;
-        case gpu::Lsfg4Status::ReadError: return words.dll_read;
-        case gpu::Lsfg4Status::InvalidPe: return words.dll_invalid;
-        case gpu::Lsfg4Status::IncompleteShaders: return words.dll_incomplete;
-        case gpu::Lsfg4Status::Missing: return words.dll_missing;
-    }
-    return words.dll_missing;
 }
 
 MenuAction Menu::UpdateKeyboard(const MenuInput& in) {
@@ -710,7 +673,7 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
     if (cfg_.NeedsDownloadNotice()) {
         // A button that opened this profile cannot also dismiss an unseen notice.
         if (!notice_drawn_) return MenuAction::None;
-        if (in.Tap(1)) {
+        if (in.Tap(1) && MariachiiConfig::OfflineModeAllowed()) {
             if (!Players::SetOffline(cfg_, true)) {
                 // Keep this session offline even if the preference cannot be saved.
                 cfg_.offline = true;
@@ -749,7 +712,7 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
         return MenuAction::None;
     }
     if (page_ == Page::ClearArtwork) {
-        if (in.Tap(1)) GoTo(Page::Display, 10);
+        if (in.Tap(1)) GoTo(Page::Display, MariachiiConfig::OfflineModeAllowed() ? 7 : 6);
         else if (in.Tap(3)) return MenuAction::ClearArtwork;
         return MenuAction::None;
     }

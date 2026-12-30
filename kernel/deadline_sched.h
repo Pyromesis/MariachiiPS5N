@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <sched.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -50,9 +51,13 @@ inline constexpr uint64_t kWorkerCpuMasks[4] = {
 inline constexpr uint64_t kStageACpuMasks[6] = {
     1ull << 12, 1ull << 11, 1ull << 9, 1ull << 7, 1ull << 3, 1ull << 1,
 };
-inline constexpr uint64_t kBgAcoCpuMasks[2] = {
-    (1ull << 12) | (1ull << 11) | (1ull << 9) | (1ull << 7),
-    (1ull << 3) | (1ull << 1),
+// Dedicated non-renderer, non-display odd/solo lanes for early/background ACO workers.
+// Strictly avoids CPU 5 (display), CPU 11 (render_thread prio 384), and even guest CPUs {0,2,4,6,8,10}.
+inline constexpr uint64_t kBgAcoCpuMasks[4] = {
+    1ull << 12,
+    1ull << 9,
+    1ull << 7,
+    1ull << 3,
 };
 inline constexpr uint64_t kBackgroundCpuMask = (1ull << 12) | (1ull << 1);
 
@@ -60,13 +65,14 @@ static_assert((kEvenGuestCpusMask & kDisplayCpuMask) == 0ull);
 static_assert((kAudioCpuMask & kDisplayCpuMask) == 0ull);
 static_assert((kRendererCpuMask & kDisplayCpuMask) == 0ull);
 static_assert((kBackgroundCpuMask & kDisplayCpuMask) == 0ull);
+static_assert(((kBgAcoCpuMasks[0] | kBgAcoCpuMasks[1] | kBgAcoCpuMasks[2] | kBgAcoCpuMasks[3]) &
+               (kDisplayCpuMask | kRendererCpuMask | kEvenGuestCpusMask)) == 0ull);
 
 // PS5 SCHED_FIFO priority bands (lower number = strictly higher real-time priority).
 // Guest threads MUST stay uniform at kPrioGuestUniform (600); Horizon 0..63 preemption is enforced by CoreSched.
 inline constexpr int kPrioVsyncTicker = 340;
 inline constexpr int kPrioFlipDriver = 350;
 inline constexpr int kPrioPresent = 355;
-inline constexpr int kPrioFrameGen = 356;
 inline constexpr int kPrioFrameCritical = 384;
 inline constexpr int kPrioUrgentPromoted = 385; // Promoted blocking shader/residency above guest 600, below 384
 inline constexpr int kPrioFlipObserver = 390;
@@ -188,6 +194,31 @@ inline uint64_t GuestDispatchMask(uint64_t core_mask, uint32_t ideal, uint64_t l
     return mask;
 }
 
+// PS5 Zen 2 CCX topology for Horizon virtual cores 0..5:
+//   CCX 0 (CPUs 0..7):  virtual cores 0, 1, 2, 3 (mask 0x0F)
+//   CCX 1 (CPUs 8..11): virtual cores 4, 5       (mask 0x30)
+inline constexpr uint32_t CoreCcx(uint32_t core_id) {
+    return ((core_id % 6u) < 4u) ? 0u : 1u;
+}
+
+inline constexpr uint64_t CcxCoreMask(uint32_t ccx_id) {
+    return (ccx_id == 0u) ? 0x0Full : 0x30ull;
+}
+
+// Returns an allowed alternate core in `core_mask & 0x3F` excluding `cur_core % 6`,
+// preferring cores in the same Zen 2 CCX (shared 4 MiB L3) before crossing CCXs.
+inline uint32_t NextCoreCcxAware(uint32_t cur_core, uint64_t core_mask) {
+    const uint32_t c = cur_core % 6u;
+    const uint64_t others = (core_mask & 0x3Full) & ~(1ull << c);
+    if (others == 0ull) return c;
+    const uint64_t same_ccx = others & CcxCoreMask(CoreCcx(c));
+    if (same_ccx != 0ull) {
+        const uint64_t higher = same_ccx & ~((1ull << (c + 1u)) - 1ull);
+        return static_cast<uint32_t>(__builtin_ctzll(higher ? higher : same_ccx));
+    }
+    return static_cast<uint32_t>(__builtin_ctzll(others));
+}
+
 inline void CpuRelax() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
@@ -217,9 +248,17 @@ struct alignas(64) DeadlineBudget {
     static constexpr int64_t kBgPauseHeadroomNs = 4'000'000ll;  // Pause background when < 4.0 ms to deadline
     static constexpr int64_t kBgResumeHeadroomNs = 5'000'000ll; // Resume background when >= 5.0 ms (1 ms hysteresis)
 
+    static uint64_t MonotonicNowNs() {
+        struct timespec t {};
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return static_cast<uint64_t>(t.tv_sec) * 1'000'000'000ull + static_cast<uint64_t>(t.tv_nsec);
+    }
+
     std::atomic<uint64_t> next_deadline_ns{0ull};
     std::atomic<uint64_t> frame_period_ns{kDefaultFramePeriodNs};
     std::atomic<uint32_t> blocking_compile_active{0u};
+    std::atomic<uint64_t> blocking_compile_epoch{0ull};
+    std::atomic<uint64_t> blocking_compile_end_ns{0ull};
     std::atomic<uint32_t> residency_urgent{0u};
     std::atomic<uint32_t> critical_frame_active{0u};
 
@@ -227,8 +266,45 @@ struct alignas(64) DeadlineBudget {
         next_deadline_ns.store(0ull, std::memory_order_release);
         frame_period_ns.store(kDefaultFramePeriodNs, std::memory_order_release);
         blocking_compile_active.store(0u, std::memory_order_release);
+        blocking_compile_epoch.store(0ull, std::memory_order_release);
+        blocking_compile_end_ns.store(0ull, std::memory_order_release);
         residency_urgent.store(0u, std::memory_order_release);
         critical_frame_active.store(0u, std::memory_order_release);
+    }
+
+    void BeginBlockingCompile() {
+        blocking_compile_active.fetch_add(1u, std::memory_order_acq_rel);
+        blocking_compile_epoch.fetch_add(1u, std::memory_order_acq_rel);
+    }
+
+    void EndBlockingCompile(uint64_t now_host_ns = MonotonicNowNs()) {
+        blocking_compile_end_ns.store(now_host_ns, std::memory_order_release);
+        blocking_compile_epoch.fetch_add(1u, std::memory_order_acq_rel);
+        blocking_compile_active.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+
+    // Computes how many nanoseconds to extend a finite GPU syncpoint/fence wait that just reached
+    // its deadline, pausing timeout consumption during host cold-cache SPIR-V/ACO compilation and
+    // restoring the guest's full post-compile execution timeout once compilation finishes.
+    // Returns 0 when no compile occurred since seen_compile_epoch (exact normal timeout).
+    uint64_t ComputeCompileWaitExtensionNs(uint64_t timeout_ns, uint64_t now_host_ns,
+                                           uint64_t& seen_compile_epoch) const {
+        if (timeout_ns == 0ull) return 0ull;
+        const uint32_t active = blocking_compile_active.load(std::memory_order_acquire);
+        const uint64_t cur_epoch = blocking_compile_epoch.load(std::memory_order_acquire);
+        if (active != 0u) {
+            seen_compile_epoch = cur_epoch;
+            return std::min<uint64_t>(timeout_ns, 250'000'000ull);
+        }
+        if (cur_epoch != seen_compile_epoch) {
+            seen_compile_epoch = cur_epoch;
+            const uint64_t end_ns = blocking_compile_end_ns.load(std::memory_order_acquire);
+            const uint64_t elapsed_post = (now_host_ns > end_ns) ? (now_host_ns - end_ns) : 0ull;
+            if (elapsed_post < timeout_ns) {
+                return timeout_ns - elapsed_post;
+            }
+        }
+        return 0ull;
     }
 
     void UpdateDeadline(uint64_t next_vblank_ns, uint64_t period_ns = kDefaultFramePeriodNs) {
@@ -285,10 +361,10 @@ inline DeadlineBudget g_deadline_budget{};
 struct ScopedBlockingCompile {
     DeadlineBudget* budget;
     explicit ScopedBlockingCompile(DeadlineBudget* b = &g_deadline_budget) : budget(b) {
-        if (budget) budget->blocking_compile_active.fetch_add(1u, std::memory_order_acq_rel);
+        if (budget) budget->BeginBlockingCompile();
     }
     ~ScopedBlockingCompile() {
-        if (budget) budget->blocking_compile_active.fetch_sub(1u, std::memory_order_acq_rel);
+        if (budget) budget->EndBlockingCompile();
     }
     ScopedBlockingCompile(const ScopedBlockingCompile&) = delete;
     ScopedBlockingCompile& operator=(const ScopedBlockingCompile&) = delete;

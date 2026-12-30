@@ -258,8 +258,12 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
     }
 
     // CollectActiveDirtyPitchR8 should pick up the small pitch R8 and update it in-place.
+    auto pitch_dirty_cb = [](uint64_t cpu_va, uint64_t sz, void* u) -> bool {
+        return static_cast<const DirtyRingSim*>(u)->IsDirty(cpu_va, sz, false);
+    };
     gpu::TextureCache::ActiveDirtyPitchJob jobs[8]{};
-    const uint32_t nj = tc.CollectActiveDirtyPitchR8(jobs, 8u, fastmem, translate_va, nullptr, true);
+    const uint32_t nj = tc.CollectActiveDirtyPitchR8(jobs, 8u, fastmem, translate_va, nullptr,
+                                                     translate_span, pitch_dirty_cb, &dsim);
     if (nj != 1u || jobs[0].height != kPitchH) {
         std::fprintf(stderr, "cpu-dirty-tex FAIL: CollectActiveDirtyPitchR8 returned %u jobs\n", nj);
         ++errs;
@@ -300,9 +304,18 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
     }
 
     // Frame +4: Bind block-linear R8; VerifyOrInvalidateCpuDirty must invalidate, then UploadFromTic re-uploads.
+    // Also verify clean pitch-R8 texture (2 idle frames since Frame +2 write -> dp_cur_ & dp_prev_ both clean)
+    // is skipped in O(1) by CollectActiveDirtyPitchR8 without hashing.
     dsim.AdvanceFrame();
     ++frame;
     tc.SetFrame(frame);
+    const uint32_t nj_clean = tc.CollectActiveDirtyPitchR8(jobs, 8u, fastmem, translate_va, nullptr,
+                                                           translate_span, pitch_dirty_cb, &dsim);
+    if (nj_clean != 0u) {
+        std::fprintf(stderr, "cpu-dirty-tex FAIL: clean pitch R8 was not skipped by dirty-page gate (nj=%u)\n",
+                     nj_clean);
+        ++errs;
+    }
     tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim);
     const auto* bl_found = tc.Find(kBlVa, kBlW, kBlH, bl_vkey);
     if (!bl_found || !bl_found->cpu_dirty_pending) {
@@ -352,6 +365,187 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
                         std::fprintf(stderr, "cpu-dirty-tex FAIL: false dirty neighbor caused re-upload\n");
                         ++errs;
                     }
+                }
+            }
+        }
+    }
+
+    // Wave 11A + 11D-1 regression: static block-linear BC1 texture demotion after 2 clean dirty hits,
+    // 3x64B fast-probe mutation detection (start/mid/end), staggered 16-frame unprobed-byte catch,
+    // TLB epoch reset, and content-checked InvalidateRanges(keep_dirty_pitch_r8=true) deferral.
+    {
+        constexpr uint64_t kBcVa = 0x480000ull;
+        constexpr uint32_t kBcW = 256u, kBcH = 256u, kBcBh = 4u;
+        constexpr size_t kBcBytes = 32768u; // 64x64 BC1 blocks * 8B = 32 KiB (exact GOB alignment)
+        for (size_t bi = 0; bi < kBcBytes; ++bi) {
+            fastmem[kBcVa + bi] = static_cast<uint8_t>((bi * 37u + 19u) & 0xFFu);
+        }
+        dsim.AdvanceFrame();
+        ++frame;
+        dsim.Mark(kBcVa, kBcBytes);
+        tc.SetFrame(frame);
+        tc.ResetStaging();
+        begin_cb();
+        const auto* t_bc = tc.UploadFromTic(
+            cb, kBcVa, fastmem + kBcVa, kBcW, kBcH, 0x24u, false, true, kBcBh, 0u,
+            0u, nullptr, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, kMemBytes, false);
+        submit_cb();
+        if (!t_bc || !t_bc->is_static_compressed || !t_bc->has_content_hash ||
+            t_bc->fast_probe_hash == 0ull || t_bc->clean_dirty_streak != 0u) {
+            std::fprintf(stderr, "cpu-dirty-tex FAIL: static BC1 did not initialize Wave 11A fast probe metadata\n");
+            ++errs;
+        } else {
+            const uint64_t bc_vkey = t_bc->view_key;
+            const VkImage bc_img0 = t_bc->image;
+            const uint32_t bc_idx = static_cast<uint32_t>(tc.Count() - 1u);
+            // 2 consecutive clean dirty hits -> clean_dirty_streak reaches 2 without eviction.
+            for (int hit = 0; hit < 2; ++hit) {
+                dsim.AdvanceFrame();
+                ++frame;
+                dsim.Mark(kBcVa, 64u);
+                tc.SetFrame(frame);
+                (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+                const bool inv = tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim,
+                                                        fastmem, translate_va);
+                if (inv || t_bc->image != bc_img0 || t_bc->cpu_dirty_pending != 0u) {
+                    std::fprintf(stderr, "cpu-dirty-tex FAIL: clean BC1 hit %d unexpectedly invalidated\n", hit);
+                    ++errs;
+                }
+            }
+            if (t_bc->clean_dirty_streak < 2u) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: clean_dirty_streak=%u expected >= 2\n",
+                             static_cast<unsigned>(t_bc->clean_dirty_streak));
+                ++errs;
+            }
+            // Advance to a non-stagger frame (((frame + bc_idx) & 15u) != 0u) -> demoted fast probe skips full hash.
+            dsim.AdvanceFrame();
+            ++frame;
+            if (((frame + bc_idx) & 15u) == 0u) {
+                dsim.AdvanceFrame();
+                ++frame;
+            }
+            dsim.Mark(kBcVa, 64u);
+            tc.SetFrame(frame);
+            (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+            if (!tc.CheckDemotedDirtyFast(t_bc, frame, fastmem, 1ull) ||
+                t_bc->last_dirty_check_frame != frame) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: CheckDemotedDirtyFast failed on clean demoted BC1\n");
+                ++errs;
+            }
+            // Wave 11D-1: InvalidateRanges(..., keep_dirty_pitch_r8=true) on unchanged static BC1 defers instead of evicting.
+            const std::pair<uint64_t, uint64_t> inv_rng{kBcVa, kBcBytes};
+            const uint32_t ev_cnt = tc.InvalidateRanges(&inv_rng, 1u, /*keep_dirty_pitch_r8=*/true);
+            if (ev_cnt != 0u || t_bc->cpu_dirty_pending == 0u || t_bc->clean_dirty_streak != 0u ||
+                tc.Find(kBcVa, kBcW, kBcH, bc_vkey) != t_bc) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: InvalidateRanges(keep=true) did not defer unchanged BC1 (ev=%u)\n",
+                             ev_cnt);
+                ++errs;
+            } else {
+                const bool kept_bc = tc.VerifyOrInvalidateCpuDirty(t_bc, fastmem, translate_span, translate_va, nullptr);
+                if (!kept_bc || t_bc->image != bc_img0 || t_bc->cpu_dirty_pending != 0u) {
+                    std::fprintf(stderr, "cpu-dirty-tex FAIL: VerifyOrInvalidateCpuDirty evicted unchanged BC1\n");
+                    ++errs;
+                }
+            }
+            // Re-establish clean_dirty_streak == 2, then mutate 1 byte at probed middle offset -> instant catch!
+            for (int hit = 0; hit < 2; ++hit) {
+                dsim.AdvanceFrame();
+                ++frame;
+                dsim.Mark(kBcVa, 64u);
+                tc.SetFrame(frame);
+                (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+                tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim, fastmem, translate_va);
+            }
+            const size_t mid_off = (t_bc->hash_bytes / 2u) & ~63u;
+            fastmem[kBcVa + mid_off + 7u] ^= 0x5Au;
+            dsim.AdvanceFrame();
+            ++frame;
+            if (((frame + bc_idx) & 15u) == 0u) {
+                dsim.AdvanceFrame();
+                ++frame;
+            }
+            dsim.Mark(kBcVa + mid_off, 64u);
+            tc.SetFrame(frame);
+            (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+            const bool caught_mid = tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim,
+                                                           fastmem, translate_va);
+            if (!caught_mid || tc.Find(kBcVa, kBcW, kBcH, bc_vkey) != nullptr) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: fast probe missed 1-byte mutation at mid offset\n");
+                ++errs;
+            }
+            // Re-upload, demote again, mutate an UNPROBED interior byte (offset 256), and confirm
+            // staggered 16-frame full verify catches it within <= 16 frames.
+            tc.ResetStaging();
+            begin_cb();
+            const auto* t_bc2 = tc.UploadFromTic(
+                cb, kBcVa, fastmem + kBcVa, kBcW, kBcH, 0x24u, false, true, kBcBh, 0u,
+                0u, nullptr, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, kMemBytes, false);
+            submit_cb();
+            if (!t_bc2) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: BC1 re-upload failed\n");
+                ++errs;
+            } else {
+                for (int hit = 0; hit < 2; ++hit) {
+                    dsim.AdvanceFrame();
+                    ++frame;
+                    dsim.Mark(kBcVa, 64u);
+                    tc.SetFrame(frame);
+                    (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+                    tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim, fastmem, translate_va);
+                }
+                fastmem[kBcVa + 256u] ^= 0xA5u;
+                bool caught_stagger = false;
+                for (int step = 0; step < 17 && !caught_stagger; ++step) {
+                    dsim.AdvanceFrame();
+                    ++frame;
+                    dsim.Mark(kBcVa, 64u);
+                    tc.SetFrame(frame);
+                    (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+                    if (tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim,
+                                               fastmem, translate_va)) {
+                        caught_stagger = true;
+                    }
+                }
+                if (!caught_stagger || tc.Find(kBcVa, kBcW, kBcH, bc_vkey) != nullptr) {
+                    std::fprintf(stderr, "cpu-dirty-tex FAIL: staggered 16-frame verify missed unprobed interior byte\n");
+                    ++errs;
+                }
+            }
+            // Re-upload, demote, bump TLB epoch (1 -> 2), and confirm streak resets and unprobed byte is caught on frame 0.
+            tc.ResetStaging();
+            begin_cb();
+            const auto* t_bc3 = tc.UploadFromTic(
+                cb, kBcVa, fastmem + kBcVa, kBcW, kBcH, 0x24u, false, true, kBcBh, 0u,
+                0u, nullptr, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, kMemBytes, false);
+            submit_cb();
+            if (!t_bc3) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: BC1 TLB-reset re-upload failed\n");
+                ++errs;
+            } else {
+                for (int hit = 0; hit < 2; ++hit) {
+                    dsim.AdvanceFrame();
+                    ++frame;
+                    dsim.Mark(kBcVa, 64u);
+                    tc.SetFrame(frame);
+                    (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+                    tc.MarkCpuDirtyEntries(1ull, translate_span, nullptr, dirty_cb, &dsim, fastmem, translate_va);
+                }
+                fastmem[kBcVa + 256u] ^= 0x33u;
+                dsim.AdvanceFrame();
+                ++frame;
+                const uint32_t bc3_idx = static_cast<uint32_t>(tc.Count() - 1u);
+                if (((frame + bc3_idx) & 15u) == 0u) {
+                    dsim.AdvanceFrame();
+                    ++frame;
+                }
+                dsim.Mark(kBcVa, 64u);
+                tc.SetFrame(frame);
+                (void)tc.Find(kBcVa, kBcW, kBcH, bc_vkey);
+                const bool caught_tlb = tc.MarkCpuDirtyEntries(2ull, translate_span, nullptr, dirty_cb, &dsim,
+                                                               fastmem, translate_va);
+                if (!caught_tlb || tc.Find(kBcVa, kBcW, kBcH, bc_vkey) != nullptr) {
+                    std::fprintf(stderr, "cpu-dirty-tex FAIL: TLB epoch bump did not reset clean_dirty_streak\n");
+                    ++errs;
                 }
             }
         }
@@ -411,6 +605,251 @@ inline int RunCpuDirtyTexSelfTest(bool sw_llvmpipe) {
             }
         }
     }
+    // Non-contiguous streamed >32 MiB linear texture with track=1 stripe-hash (Wave 12B):
+    // split a 4096x2176 RGBA8 (34 MiB) linear texture across two disjoint physical chunks,
+    // verify parallel CheckDirtyPitchR8Slice + FinishDirtyPitchR8 + RefreshAllDirtyPitchR8 with page-0 hole.
+    {
+        constexpr uint32_t kNcW = 4096u;
+        constexpr uint32_t kNcH = 2176u; // 34 stripes x 64 rows
+        constexpr uint32_t kNcRow = kNcW * 4u;
+        constexpr size_t kNcBytes = static_cast<size_t>(kNcRow) * kNcH; // 34 MiB > 32 MiB kMaxScratchBytes
+        constexpr size_t kChunkBytes = kNcBytes / 2u;                   // 17 MiB per disjoint physical chunk
+        constexpr uint64_t kNcGpuVa = 0x90000000ull;
+        constexpr uint64_t kCpuBase0 = 0x00200000ull;
+        constexpr uint64_t kCpuGap = 0x00100000ull; // 1 MiB physical gap between chunks
+        constexpr uint64_t kCpuBase1 = kCpuBase0 + kChunkBytes + kCpuGap;
+        std::vector<uint8_t> nc_ram(static_cast<size_t>(kCpuBase1 + kChunkBytes), 0u);
+        uint8_t* nc_fm = nc_ram.data();
+        // Fill chunk 0 with 0x11 and chunk 1 with 0x22.
+        std::memset(nc_fm + kCpuBase0, 0x11, kChunkBytes);
+        std::memset(nc_fm + kCpuBase1, 0x22, kChunkBytes);
+
+        struct NcCtx {
+            uint64_t gpu_va;
+            size_t chunk_bytes;
+            uint64_t cpu0;
+            uint64_t cpu1;
+            bool unmap_page0;
+            bool dirty_chunk1;
+        } nc_ctx{kNcGpuVa, kChunkBytes, kCpuBase0, kCpuBase1, false, false};
+
+        auto nc_translate_span = [](uint64_t gva, uint64_t* out_c, void* u) -> uint64_t {
+            const auto* c = static_cast<const NcCtx*>(u);
+            if (gva < c->gpu_va) {
+                if (out_c) *out_c = 0ull;
+                return 0ull;
+            }
+            const uint64_t off = gva - c->gpu_va;
+            if (c->unmap_page0 && off < 0x1000ull) {
+                if (out_c) *out_c = 0ull;
+                return 0ull;
+            }
+            if (off < c->chunk_bytes) {
+                if (out_c) *out_c = c->chunk_bytes - off;
+                return c->cpu0 + off;
+            }
+            if (off < c->chunk_bytes * 2u) {
+                const uint64_t o1 = off - c->chunk_bytes;
+                if (out_c) *out_c = c->chunk_bytes - o1;
+                return c->cpu1 + o1;
+            }
+            if (out_c) *out_c = 0ull;
+            return 0ull;
+        };
+        auto nc_translate_va = [](uint64_t gva, void* u) -> uint64_t {
+            uint64_t c = 0ull;
+            const auto* ctx = static_cast<const NcCtx*>(u);
+            if (gva < ctx->gpu_va) return 0ull;
+            const uint64_t off = gva - ctx->gpu_va;
+            if (ctx->unmap_page0 && off < 0x1000ull) return 0ull;
+            if (off < ctx->chunk_bytes) return ctx->cpu0 + off;
+            if (off < ctx->chunk_bytes * 2u) return ctx->cpu1 + (off - ctx->chunk_bytes);
+            (void)c;
+            return 0ull;
+        };
+        auto nc_translate_span_ts = [](uint64_t gva, uint64_t* out_c, uint32_t /*wid*/, void* u) -> uint64_t {
+            const auto* c = static_cast<const NcCtx*>(u);
+            if (gva < c->gpu_va) {
+                if (out_c) *out_c = 0ull;
+                return 0ull;
+            }
+            const uint64_t off = gva - c->gpu_va;
+            if (c->unmap_page0 && off < 0x1000ull) {
+                if (out_c) *out_c = 0ull;
+                return 0ull;
+            }
+            if (off < c->chunk_bytes) {
+                if (out_c) *out_c = c->chunk_bytes - off;
+                return c->cpu0 + off;
+            }
+            if (off < c->chunk_bytes * 2u) {
+                const uint64_t o1 = off - c->chunk_bytes;
+                if (out_c) *out_c = c->chunk_bytes - o1;
+                return c->cpu1 + o1;
+            }
+            if (out_c) *out_c = 0ull;
+            return 0ull;
+        };
+        auto nc_dirty_cb = [](uint64_t cpu_va, uint64_t bytes, bool /*cur_only*/, void* u) -> bool {
+            const auto* c = static_cast<const NcCtx*>(u);
+            return c->dirty_chunk1 && cpu_va < c->cpu1 + c->chunk_bytes && cpu_va + bytes > c->cpu1;
+        };
+        auto nc_pitch_dirty_cb = [](uint64_t cpu_va, uint64_t bytes, void* u) -> bool {
+            const auto* c = static_cast<const NcCtx*>(u);
+            return c->dirty_chunk1 && cpu_va < c->cpu1 + c->chunk_bytes && cpu_va + bytes > c->cpu1;
+        };
+        auto readback_pixel_rgba = [&](VkImage img, uint32_t px_x, uint32_t px_y, uint8_t out_rgba[4]) {
+            begin_cb();
+            VkImageMemoryBarrier b1{};
+            b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b1.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b1.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b1.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            b1.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b1.image = img;
+            b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  0, 0, nullptr, 0, nullptr, 1, &b1);
+            VkBufferImageCopy bic{};
+            bic.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            bic.imageOffset = {static_cast<int32_t>(px_x), static_cast<int32_t>(px_y), 0};
+            bic.imageExtent = {1u, 1u, 1u};
+            vk.CmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb_buf, 1, &bic);
+            VkImageMemoryBarrier b2 = b1;
+            b2.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                  0, 0, nullptr, 0, nullptr, 1, &b2);
+            submit_cb();
+            std::memcpy(out_rgba, rb_map, 4);
+        };
+
+        frame += 6u;
+        tc.SetFrame(frame);
+        tc.ResetStaging();
+        begin_cb();
+        gpu::TextureMapping nc_map{nc_fm, nc_translate_span, &nc_ctx, nullptr};
+        const auto* t_nc = tc.UploadFromTic(
+            cb, kNcGpuVa, nc_fm + kCpuBase0, kNcW, kNcH, 0x08u /*RGBA8*/, false, false, 1u, kNcRow,
+            0u, nullptr, 1u, 1u, 1u, 2u /*UNORM*/, 0u, 0u, 0u, 0u, kChunkBytes, false, nc_map);
+        submit_cb();
+        if (!t_nc || !t_nc->image || !t_nc->track_cpu_dirty || !t_nc->shadow_is_stripe_hash || !t_nc->pitch_non_contig) {
+            std::fprintf(stderr, "cpu-dirty-tex FAIL: non-contig linear upload did not enable track=1 stripe-hash\n");
+            ++errs;
+        } else {
+            const VkImage nc_img0 = t_nc->image;
+            uint8_t p0[4]{}, p1[4]{};
+            readback_pixel_rgba(nc_img0, 7u, 10u, p0);
+            readback_pixel_rgba(nc_img0, 7u, 1285u, p1);
+            if (p0[0] != 0x11u || p1[0] != 0x22u) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: non-contig initial pixels wrong (%02x, %02x)\n", p0[0], p1[0]);
+                ++errs;
+            }
+            // Frame +1: clean -> CollectActiveDirtyPitchR8 must return 0 jobs for t_nc (t_pitch is >4 frames stale).
+            ++frame;
+            tc.SetFrame(frame);
+            t_nc->last_frame = frame;
+            gpu::TextureCache::ActiveDirtyPitchJob nc_jobs[8]{};
+            const uint32_t nj0 = tc.CollectActiveDirtyPitchR8(
+                nc_jobs, 8u, nc_fm, nc_translate_va, &nc_ctx,
+                nc_translate_span, nc_pitch_dirty_cb, &nc_ctx, nc_translate_span_ts);
+            if (nj0 != 0u) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: clean non-contig texture returned %u jobs\n", nj0);
+                ++errs;
+            }
+            // Frame +2: modify pixel (7, 1285) inside stripe 20 (chunk 1) -> parallel slice check + FinishDirtyPitchR8.
+            ++frame;
+            tc.SetFrame(frame);
+            t_nc->last_frame = frame;
+            const size_t mod_off = static_cast<size_t>(1285u) * kNcRow + 7u * 4u - kChunkBytes;
+            nc_fm[kCpuBase1 + mod_off + 0] = 0xAAu;
+            nc_fm[kCpuBase1 + mod_off + 1] = 0xBBu;
+            nc_fm[kCpuBase1 + mod_off + 2] = 0xCCu;
+            nc_fm[kCpuBase1 + mod_off + 3] = 0xDDu;
+            nc_ctx.dirty_chunk1 = true;
+            tc.MarkCpuDirtyEntries(10ull, nc_translate_span, &nc_ctx, nc_dirty_cb, &nc_ctx);
+            if (!t_nc->cpu_dirty_pending) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: MarkCpuDirtyEntries missed non-contig chunk-1 write\n");
+                ++errs;
+            }
+            const uint32_t nj1 = tc.CollectActiveDirtyPitchR8(
+                nc_jobs, 8u, nc_fm, nc_translate_va, &nc_ctx,
+                nc_translate_span, nc_pitch_dirty_cb, &nc_ctx, nc_translate_span_ts);
+            if (nj1 != 1u || !nc_jobs[0].non_contig || nc_jobs[0].translate_span_ts == nullptr) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: CollectActiveDirtyPitchR8 non-contig job invalid (nj=%u)\n", nj1);
+                ++errs;
+            } else {
+                uint32_t a0 = UINT32_MAX, a1 = 0u, b0 = UINT32_MAX, b1 = 0u;
+                gpu::TextureCache::CheckDirtyPitchR8Slice(nc_jobs[0], 0u, kNcH / 2u, &a0, &a1, 0u);
+                gpu::TextureCache::CheckDirtyPitchR8Slice(nc_jobs[0], kNcH / 2u, kNcH, &b0, &b1, 1u);
+                const uint32_t mn = std::min(a0, b0);
+                const uint32_t mx = std::max(a1, b1);
+                if (a0 != UINT32_MAX || mn != 1280u || mx != 1344u) {
+                    std::fprintf(stderr, "cpu-dirty-tex FAIL: non-contig slice bounds wrong (a0=%u mn=%u mx=%u)\n",
+                                 a0, mn, mx);
+                    ++errs;
+                } else {
+                    tc.ResetStaging();
+                    begin_cb();
+                    auto get_cb = [](void* u) -> VkCommandBuffer { return *static_cast<VkCommandBuffer*>(u); };
+                    const bool ok = tc.FinishDirtyPitchR8(
+                        nc_jobs[0].entry_idx, nc_jobs[0].src, mn, mx, get_cb, &cb, nullptr,
+                        nc_fm, nc_translate_span, &nc_ctx);
+                    submit_cb();
+                    readback_pixel_rgba(nc_img0, 7u, 10u, p0);
+                    readback_pixel_rgba(nc_img0, 7u, 1285u, p1);
+                    if (!ok || t_nc->image != nc_img0 || t_nc->cpu_dirty_pending != 0u ||
+                        p0[0] != 0x11u || p1[0] != 0xAAu || p1[1] != 0xBBu || p1[2] != 0xCCu || p1[3] != 0xDDu) {
+                        std::fprintf(stderr, "cpu-dirty-tex FAIL: non-contig stripe upload pixels wrong\n");
+                        ++errs;
+                    }
+                }
+            }
+            // Frame +3: unmapped page-0 hole + modify stripe 25 (y=1600) -> RefreshAllDirtyPitchR8 still updates!
+            ++frame;
+            tc.SetFrame(frame);
+            t_nc->last_frame = frame;
+            nc_ctx.unmap_page0 = true;
+            const size_t mod2_off = static_cast<size_t>(1605u) * kNcRow + 9u * 4u - kChunkBytes;
+            nc_fm[kCpuBase1 + mod2_off + 0] = 0x55u;
+            nc_fm[kCpuBase1 + mod2_off + 1] = 0x66u;
+            nc_fm[kCpuBase1 + mod2_off + 2] = 0x77u;
+            nc_fm[kCpuBase1 + mod2_off + 3] = 0x88u;
+            tc.ResetStaging();
+            begin_cb();
+            auto get_cb = [](void* u) -> VkCommandBuffer { return *static_cast<VkCommandBuffer*>(u); };
+            const uint32_t ref_up = tc.RefreshAllDirtyPitchR8(
+                get_cb, &cb, nc_fm, nc_translate_va, &nc_ctx, nullptr, nc_translate_span);
+            submit_cb();
+            uint8_t p2[4]{};
+            readback_pixel_rgba(nc_img0, 9u, 1605u, p2);
+            if (ref_up != 1u || p2[0] != 0x55u || p2[1] != 0x66u || p2[2] != 0x77u || p2[3] != 0x88u) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: non-contig RefreshAllDirtyPitchR8 with page-0 hole failed\n");
+                ++errs;
+            }
+            // Frame +6 (+3 frames after last_dirty_check_frame): dirty-ring window (dp_win=2) expired!
+            // Even if is_dirty_range reports false (stale bits aged out of ring), CollectActiveDirtyPitchR8
+            // must NOT skip the entry — it must emit a stripe-hash job so sparse CPU updates are never missed.
+            t_nc->last_dirty_check_frame = frame;
+            frame += 3u;
+            tc.SetFrame(frame);
+            t_nc->last_frame = frame;
+            t_nc->cpu_dirty_pending = 0u;
+            auto always_clean = [](uint64_t, uint64_t, void*) -> bool { return false; };
+            gpu::TextureCache::ActiveDirtyPitchJob exp_jobs[4]{};
+            const uint32_t exp_n = tc.CollectActiveDirtyPitchR8(
+                exp_jobs, 4u, nc_fm, nc_translate_va, &nc_ctx, nc_translate_span,
+                always_clean, nullptr, nullptr);
+            if (exp_n != 1u) {
+                std::fprintf(stderr, "cpu-dirty-tex FAIL: stale dirty-ring window skipped CollectActiveDirtyPitchR8 (n=%u)\n",
+                             exp_n);
+                ++errs;
+            }
+        }
+    }
+
     vk.DeviceWaitIdle(vk.device);
     if (rb_map) vk.UnmapMemory(vk.device, rb_mem);
     if (rb_buf) vk.DestroyBuffer(vk.device, rb_buf, nullptr);

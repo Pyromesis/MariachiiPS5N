@@ -162,6 +162,28 @@ inline void MarkGuestGpuActiveRange(uint64_t cpu_va, size_t bytes) {
     }
 }
 
+using ExternalDmReclaimFn = bool (*)(size_t min_free_bytes, size_t min_largest_bytes, void* ctx);
+struct ExternalDmReclaimReg {
+    std::atomic<ExternalDmReclaimFn> fn{nullptr};
+    std::atomic<void*> ctx{nullptr};
+};
+inline ExternalDmReclaimReg& GlobalExternalDmReclaim() {
+    static ExternalDmReclaimReg reg{};
+    return reg;
+}
+inline void RegisterExternalDmReclaimHook(ExternalDmReclaimFn fn, void* ctx) {
+    GlobalExternalDmReclaim().ctx.store(ctx, std::memory_order_relaxed);
+    GlobalExternalDmReclaim().fn.store(fn, std::memory_order_release);
+}
+inline bool RequestExternalDmReclaim(size_t min_free_bytes, size_t min_largest_bytes) {
+    auto fn = GlobalExternalDmReclaim().fn.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        return fn(min_free_bytes, min_largest_bytes,
+                  GlobalExternalDmReclaim().ctx.load(std::memory_order_relaxed));
+    }
+    return false;
+}
+
 enum class StallWaitKind : uint32_t {
     None = 0,
     DmFallbackWait = 1,

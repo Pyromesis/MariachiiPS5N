@@ -83,7 +83,8 @@ bool DetectMod0Ounce(const uint8_t* data, size_t avail, const NroHeader& hdr,
     std::memcpy(&bss_end_rel, data + mod0_off + 0x0C, 4);
     const int64_t bs = static_cast<int64_t>(mod0_off) + bss_start_rel;
     const int64_t be = static_cast<int64_t>(mod0_off) + bss_end_rel;
-    if (bs >= static_cast<int64_t>(hdr.data.file_offset) && be >= bs && be <= 0x40000000ll) {
+    const int64_t max_be = static_cast<int64_t>(hdr.file_size) + static_cast<int64_t>(NroLoader::kMaxBssSize);
+    if (bs >= static_cast<int64_t>(hdr.data.file_offset) && be >= bs && be <= max_be) {
         if (out_bss_start) *out_bss_start = static_cast<uint32_t>(bs);
         if (out_bss_end) *out_bss_end = static_cast<uint32_t>(be);
     }
@@ -99,6 +100,19 @@ bool DetectMod0Ounce(const uint8_t* data, size_t avail, const NroHeader& hdr,
 }
 
 } // namespace
+
+bool NroLoader::ValidateHeader(const NroHeader& hdr) {
+    if (std::memcmp(hdr.magic, "NRO0", 4) != 0) return false;
+    if (hdr.file_size < sizeof(NroHeader)) return false;
+    if (hdr.bss_size > kMaxBssSize) return false;
+    const uint64_t fsz = static_cast<uint64_t>(hdr.file_size);
+    auto seg_ok = [fsz](const NroSegmentHeader& s) -> bool {
+        const uint64_t off = static_cast<uint64_t>(s.file_offset);
+        const uint64_t sz = static_cast<uint64_t>(s.size);
+        return off <= fsz && sz <= fsz - off;
+    };
+    return seg_ok(hdr.text) && seg_ok(hdr.ro) && seg_ok(hdr.data);
+}
 
 bool NroLoader::IsNroPath(const char* path) {
     if (path == nullptr) return false;
@@ -131,8 +145,7 @@ bool NroLoader::ProbeMetadata(const char* path, NroMetadata* out, DisplayImages*
 
     NroHeader hdr{};
     if (std::fread(&hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
-        std::memcmp(hdr.magic, "NRO0", 4) != 0 ||
-        hdr.file_size < sizeof(NroHeader) ||
+        !ValidateHeader(hdr) ||
         static_cast<uint64_t>(hdr.file_size) > static_cast<uint64_t>(total_sz)) {
         std::fclose(fp);
         return false;
@@ -229,22 +242,31 @@ LoadedNro NroLoader::LoadFromMemory(memory::GuestMemory& mem, const uint8_t* dat
 
     NroHeader hdr{};
     std::memcpy(&hdr, data, sizeof(hdr));
-    if (std::memcmp(hdr.magic, "NRO0", 4) != 0 || hdr.file_size < sizeof(NroHeader)) {
-        platform::Log("nro_loader: bad magic or file_size (expected NRO0)");
+    if (!ValidateHeader(hdr) || static_cast<uint64_t>(hdr.file_size) > static_cast<uint64_t>(size)) {
+        platform::Log("nro_loader: invalid NRO0 header or truncated file");
         return out;
     }
 
-    const size_t copy_bytes = size < hdr.file_size ? size : hdr.file_size;
+    const size_t copy_bytes = hdr.file_size;
     uint32_t mod0_bss_start = hdr.file_size;
     uint32_t mod0_bss_end = hdr.file_size + hdr.bss_size;
     const bool is_ounce = DetectMod0Ounce(data, copy_bytes, hdr, &mod0_bss_start, &mod0_bss_end);
 
-    size_t total_image = static_cast<size_t>(hdr.file_size) + static_cast<size_t>(hdr.bss_size);
-    if (mod0_bss_end > total_image) {
-        total_image = mod0_bss_end;
+    uint64_t total_image_u64 = static_cast<uint64_t>(hdr.file_size) + static_cast<uint64_t>(hdr.bss_size);
+    if (mod0_bss_end > total_image_u64) {
+        total_image_u64 = mod0_bss_end;
     }
+    if (total_image_u64 > SIZE_MAX - (memory::kUnitSize - 1ull)) {
+        return out;
+    }
+    const size_t total_image = static_cast<size_t>(total_image_u64);
     const size_t image_units = (total_image + memory::kUnitSize - 1) / memory::kUnitSize;
     const size_t stack_units = (kDefaultStackSize + memory::kUnitSize - 1) / memory::kUnitSize;
+    if (image_units + stack_units + 2u > memory::kTotalUnits ||
+        first_backing_unit > memory::kTotalUnits - (image_units + stack_units + 2u)) {
+        platform::Log("nro_loader: backing unit overflow");
+        return out;
+    }
 
     size_t unit = first_backing_unit;
     for (size_t i = 0; i < image_units; ++i) {
@@ -291,16 +313,16 @@ LoadedNro NroLoader::LoadFromMemory(memory::GuestMemory& mem, const uint8_t* dat
                              ? env_cfg->argv_str
                              : "sdmc:/app.nro";
     const size_t argv_len = std::strlen(argv_s);
-    const size_t argv_copy = argv_len < 0x3F0u ? argv_len : 0x3F0u;
+    const size_t argv_copy = argv_len < 0xAF0u ? argv_len : 0xAF0u;
     std::memcpy(env_base + 0x400, argv_s, argv_copy);
     env_base[0x400 + argv_copy] = '\0';
-
-    const uint32_t uid[4] = {0x4D415249u, 0x41434849u, 1u, 0u};
-    std::memcpy(env_base + 0x800, uid, sizeof(uid));
 
     // Exit trampoline at kDefaultEnvVa + 0xF00: svc #0x07 (svcExitProcess); ret
     const uint32_t exit_stub[2] = {0xD40000E1u, 0xD65F03C0u};
     std::memcpy(env_base + 0xF00, exit_stub, sizeof(exit_stub));
+
+    const uint32_t uid[4] = {0x4D415249u, 0x41434849u, 1u, 0u};
+    std::memcpy(env_base + 0xF20, uid, sizeof(uid));
 
     HomebrewConfigEntry entries[12]{};
     size_t ne = 0;
@@ -310,10 +332,10 @@ LoadedNro NroLoader::LoadFromMemory(memory::GuestMemory& mem, const uint8_t* dat
         entries[ne++] = {3u, 0u, {env_cfg->heap_override_va, env_cfg->heap_override_size}}; // EntryType_OverrideHeap
     }
     entries[ne++] = {5u, 0u, {0ull, kDefaultEnvVa + 0x400ull}}; // EntryType_Argv
-    entries[ne++] = {7u, 0u, {3ull, 1ull}};                     // EntryType_AppletType (Application + Override)
+    entries[ne++] = {7u, 0u, {0ull, 1ull}};                     // EntryType_AppletType (Application + Override)
     entries[ne++] = {14u, 0u, {0x9E3779B97F4A7C15ull, 0xBF58476D1CE4E5B9ull}}; // EntryType_RandomSeed
-    entries[ne++] = {15u, 0u, {kDefaultEnvVa + 0x800ull, 0ull}};               // EntryType_UserIdStorage
-    entries[ne++] = {16u, 0u, {(20ull << 16), is_ounce ? 0x4f554e434548454eULL : 0ull}}; // EntryType_HosVersion
+    entries[ne++] = {15u, 0u, {kDefaultEnvVa + 0xF20ull, 0ull}};               // EntryType_UserIdStorage
+    entries[ne++] = {16u, 0u, {is_ounce ? ((23ull << 16) | 1ull) : (20ull << 16), is_ounce ? 0x4f554e434548454eULL : 0ull}}; // EntryType_HosVersion
     entries[ne++] = {6u, 0u, {~0ull, ~0ull}};                   // EntryType_SyscallAvailableHint
     entries[ne++] = {17u, 0u, {~0ull, 0ull}};                   // EntryType_SyscallAvailableHint2
     entries[ne++] = {0u, 0u, {0ull, 0ull}};                     // EntryType_EndOfList
@@ -331,16 +353,19 @@ LoadedNro NroLoader::LoadFromMemory(memory::GuestMemory& mem, const uint8_t* dat
         if (std::memcmp(aset.magic, "ASET", 4) == 0) {
             out.meta.has_aset = true;
             const size_t aset_base = hdr.file_size;
-            if (aset.icon.size > 0 && aset.icon.size <= 4 * 1024 * 1024 &&
-                aset_base + aset.icon.offset + aset.icon.size <= size) {
+            const uint64_t available = static_cast<uint64_t>(size) - static_cast<uint64_t>(hdr.file_size);
+            const auto fits = [&](NroAsetSection section) {
+                return section.offset >= sizeof(aset) && section.offset <= available &&
+                       section.size <= available - section.offset;
+            };
+            if (aset.icon.size > 0 && aset.icon.size <= 4 * 1024 * 1024 && fits(aset.icon)) {
                 out.meta.icon_bytes.assign(data + aset_base + aset.icon.offset,
                                            data + aset_base + aset.icon.offset + aset.icon.size);
             }
-            if (aset.nacp.size >= 0x3070 && aset.nacp.size <= 0x10000 &&
-                aset_base + aset.nacp.offset + aset.nacp.size <= size) {
+            if (aset.nacp.size >= 0x3070 && aset.nacp.size <= 0x10000 && fits(aset.nacp)) {
                 ParseNacpSlice(data + aset_base + aset.nacp.offset, static_cast<size_t>(aset.nacp.size), out.meta);
             }
-            if (aset.romfs.size > 0 && aset_base + aset.romfs.offset + aset.romfs.size <= size) {
+            if (aset.romfs.size > 0 && fits(aset.romfs)) {
                 out.romfs_bytes.assign(data + aset_base + aset.romfs.offset,
                                        data + aset_base + aset.romfs.offset + aset.romfs.size);
             }

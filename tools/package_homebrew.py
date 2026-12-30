@@ -16,16 +16,18 @@ from gamedb_seed import ROOT, SEED, check
 
 TITLE = "PPSA99021"
 ARCHIVE = ROOT / "dist/Mariachii-PS5.zip"
+# ReportIncident::Snapshot is linked only into tester executables.
+TESTER_REVISION = re.compile(rb'\{"git_rev":"([0-9a-f]{12,40}|source)","incident_clock":"monotonic"')
 # Explicit list, so a stray file in LICENSES cannot enter a public release.
 LICENSES = (
-    "Apache-2.0", "BSD-3-Clause", "BSL-1.0", "CC-BY-4.0", "CC0-1.0", "FreeBSD",
-    "LGPL-2.1", "LLVM", "LLVM-runtimes", "Library-components", "Lichii-history", "MIT", "MPL-2.0",
+    "Apache-2.0", "BSL-1.0", "CC-BY-4.0", "CC0-1.0", "FreeBSD",
+    "LGPL-2.1", "LLVM", "LLVM-runtimes", "Library-components", "MIT", "MPL-2.0",
     "Media-components", "Mesa", "Mesa-components", "Opus",
     "SDK-platform", "SPIRV-Headers", "Zstandard", "dav1d", "fmt", "stb",
 )
 STATIC_UI = (
     "dual.m3d.zst", "joy.m3d.zst", "pro.m3d.zst", "Controllers.txt",
-    "x-mark.png", "overlay.png", "LICENSE-bootstrap-icons.txt",
+    "x-mark.png", "overlay.png", "quick.png", "LICENSE-bootstrap-icons.txt",
     "glyphs.png", "rewards.png", "portraits.png", "mihawk.png", "flags.png", "LICENSE-flag-icons.txt",
     "portraits-fiesta.png", "portraits-legends.png", "portraits-snacks.png", "portraits-space.png",
     "window-seat.ogg", "star-quilt.ogg", "rainy-arcade.ogg", "tiny-tram.ogg",
@@ -47,7 +49,6 @@ SOURCES = {
     "sce_sys/pic0.dds": "platform/ps5/sce_sys/pic0.dds",
     "sce_sys/pic1.dds": "platform/ps5/sce_sys/pic1.dds",
     "ui/LICENSE-Mariachii.txt": "LICENSE",
-    "framegen/network.fgw": "gpu/framegen/models/network.fgw",
     **{"ui/" + name: "ui/assets/" + name for name in STATIC_UI},
 }
 MEMBERS = tuple(sorted((*RUNTIME, *SOURCES)))
@@ -120,6 +121,12 @@ def stage(root):
     check(SEED.read_bytes())
     if root.is_symlink():
         raise ValueError("Refusing to stage assets through a link")
+    # Folder deployments include stale assets from earlier incremental builds.
+    old_model = root / "framegen/network.fgw"
+    if not old_model.parent.is_symlink() and not old_model.is_symlink() and old_model.is_file():
+        archived = ROOT / "gpu/framegen/models/network.fgw"
+        if old_model.stat().st_size == archived.stat().st_size and old_model.read_bytes() == archived.read_bytes():
+            old_model.unlink()
     for name, source in SOURCES.items():
         file = root / name
         target = file.parent
@@ -128,49 +135,98 @@ def stage(root):
         target.mkdir(exist_ok=True, parents=True)
         data = read(ROOT, source)
         if not file.is_file() or file.read_bytes() != data:
-            with tempfile.NamedTemporaryFile(dir=target, delete=False) as temp:
-                temp.write(data)
-            os.chmod(temp.name, 0o644)
-            os.replace(temp.name, file)
+            temp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=target, delete=False) as temp:
+                    temp_path = Path(temp.name)
+                    temp.write(data)
+                os.chmod(temp_path, 0o644)
+                os.replace(temp_path, file)
+            finally:
+                if temp_path is not None:
+                    temp_path.unlink(missing_ok=True)
 
 
-def verify(path, root):
+def tester_identity(build, app):
+    """Bind the configured revision to both the linked ELF and the staged image."""
+    revisions = set(re.findall(rb'MARIACHII_GIT_REV=\\"([0-9a-f]{12,40}|source)\\"', read(build, "build.ninja")))
+    if len(revisions) != 1:
+        raise ValueError("Missing or ambiguous tester build revision")
+    digests = []
+    for folder, name, stamp in ((build, "bin/mariachii-ps5", ".mariachii_sha"),
+                                (app, "eboot.bin", ".mariachii_eboot_sha")):
+        data = read(folder, name)
+        digest = hashlib.sha256(data).hexdigest()
+        if read(app, stamp).strip() != digest.encode() or set(TESTER_REVISION.findall(data)) != revisions:
+            raise ValueError(f"Tester identity mismatch for {name}")
+        digests.append(digest)
+    return revisions.pop().decode(), *digests
+
+
+def check_variant(data, tester_sha256):
+    if tester_sha256 is None:
+        if b'"incident_clock":"monotonic"' in data or b"VerifyServerHandshake" in data:
+            raise ValueError("Refusing a tester executable in the generic homebrew ZIP")
+    elif not TESTER_REVISION.search(data) or hashlib.sha256(data).hexdigest() != tester_sha256:
+        raise ValueError("Unexpected tester executable digest")
+
+
+def verify(path, root, *, tester_sha256=None):
     with zipfile.ZipFile(path) as z:
         if sorted(z.namelist()) != [TITLE + "/" + key for key in MEMBERS]:
             raise ValueError("Missing, duplicate or unapproved file in homebrew ZIP")
         for key in MEMBERS:
             packed = z.read(TITLE + "/" + key)
+            if key == "eboot.bin":
+                check_variant(packed, tester_sha256)
             if key in SOURCES and read(ROOT, SOURCES[key]) != packed:
                 raise ValueError(f"Stale or altered source asset {key}")
             if read(root, key) != packed:
                 raise ValueError(f"Release content differs for {key}")
 
 
-def package(root, output):
+def package(root, output, *, tester_sha256=None):
     if root.is_symlink():
         raise ValueError("Linked staging directory")
+    if tester_sha256 is not None and (output.name == ARCHIVE.name or root.parent.name != "tester"
+                                      or output.parent != root.parent or output.parent.is_symlink()):
+        raise ValueError("Expected a separate tester archive destination")
     with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:
         pending = Path(temp.name)
     try:
-        with zipfile.ZipFile(pending, "w") as z:
+        with zipfile.ZipFile(pending, "w", compresslevel=6) as z:
             for key in MEMBERS:
                 data = read(root, key)
+                if key == "eboot.bin":
+                    check_variant(data, tester_sha256)
                 info = zipfile.ZipInfo(TITLE + "/" + key)
+                info.date_time = (1980, 1, 1, 0, 0, 0)
+                info.create_system = 3
                 info.external_attr = (0o100755 if key == "eboot.bin" else 0o100644) << 16
                 if not key.endswith((".ogg", ".zst", ".png", ".cc0")):
                     info.compress_type = zipfile.ZIP_DEFLATED
-                z.writestr(info, data)
-        verify(pending, root)
+                    z.writestr(info, data, compresslevel=6)
+                else:
+                    z.writestr(info, data)
+        verify(pending, root, tester_sha256=tester_sha256)
         pending.chmod(0o644)
         pending.replace(output)
     finally:
         pending.unlink(missing_ok=True)
 
 
+def archive_path():
+    dist = Path(os.environ.get("MARIACHII_DIST_DIR") or ARCHIVE.parent)
+    if not dist.is_absolute():
+        raise ValueError("MARIACHII_DIST_DIR must be an absolute path")
+    return dist / ARCHIVE.name
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--check", action="store_true", help="verify the existing archive without writing")
+    modes.add_argument("--stage-tester", action="store_true", help="stage private tester assets without creating a ZIP")
     modes.add_argument("--title-id", action="store_true", help="print the validated install folder name")
     modes.add_argument("--display-version", action="store_true", help="print the performance overlay version")
     args = parser.parse_args()
@@ -181,13 +237,22 @@ def main():
     if args.title_id:
         print(TITLE)
         return
-    root = ARCHIVE.parent / TITLE
+    archive = archive_path()
+    root = archive.parent / TITLE
+    if args.stage_tester:
+        if root.parent.name != "tester" or root.parent.is_symlink() or not TESTER_REVISION.search(read(root, "eboot.bin")):
+            raise ValueError("Expected an isolated tester build")
+        stage(root)
+        print("Staged tester assets")
+        return
     if args.check:
-        verify(ARCHIVE, root)
+        if not archive.is_file():
+            raise ValueError(f"Missing homebrew archive {archive}; run ./tools/build.sh first")
+        verify(archive, root)
     else:
         stage(root)
-        package(root, ARCHIVE)
-    print(f"Verified {ARCHIVE.name} ({len(MEMBERS)} files)  SHA256 {hashlib.sha256(ARCHIVE.read_bytes()).hexdigest()}")
+        package(root, archive)
+    print(f"Verified {archive.name} ({len(MEMBERS)} files)  SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()}")
 
 
 if __name__ == "__main__":

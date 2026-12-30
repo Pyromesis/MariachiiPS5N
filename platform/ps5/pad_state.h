@@ -16,6 +16,12 @@ int scePadGetHandle(int32_t user_id, int32_t port_type, int32_t index);
 int scePadReadState(int32_t handle, void* sample);
 int scePadRead(int32_t handle, void* samples, int32_t capacity);
 int scePadClose(int32_t handle);
+#ifndef MARIACHII_HOST_BUILD
+int scePadSetMotionSensorState(int32_t handle, bool enable);
+int scePadSetTiltCorrectionState(int32_t handle, bool enable);
+int scePadSetVibrationMode(int32_t handle, int32_t mode);
+int scePadSetVibration(int32_t handle, const void* levels);
+#endif
 }
 
 namespace mariachii::platform {
@@ -29,12 +35,25 @@ static constexpr int32_t kPadPortSpecial = 2;
 struct PadSample {
     uint32_t buttons;
     uint8_t left_x, left_y, right_x, right_y, l2, r2;
-    uint8_t pad0[66];
+    uint16_t reserved0;
+    float quaternion[4], acceleration[3], angular_velocity[3];
+    uint8_t touch_count, reserved1[7];
+    struct Contact {
+        uint16_t x, y;
+        uint8_t id, reserved[3];
+    } touches[2];
     int32_t connected;
-    uint8_t reserved[40];
+    uint64_t timestamp_us;
+    uint8_t extension[16], connected_count, reserved[15];
 };
 static_assert(sizeof(PadSample) == 120);
+static_assert(offsetof(PadSample, quaternion) == 0x0C);
+static_assert(offsetof(PadSample, acceleration) == 0x1C);
+static_assert(offsetof(PadSample, angular_velocity) == 0x28);
+static_assert(offsetof(PadSample, touch_count) == 0x34);
+static_assert(offsetof(PadSample, touches) == 0x3C);
 static_assert(offsetof(PadSample, connected) == 0x4C);
+static_assert(offsetof(PadSample, timestamp_us) == 0x50);
 
 inline PadSample NeutralPadSample() {
     PadSample s{};

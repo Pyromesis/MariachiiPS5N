@@ -152,11 +152,13 @@ void Depth() {
     constexpr VkFormat fmt = VK_FORMAT_D16_UNORM;
     constexpr uint64_t va = 0x420000;
     queue.capacity = 297 * MiB;
+    unsigned reaps = 0;
+    auto none = [&] { ++reaps; return size_t{0}; };
     {
         gpu::DepthReservation loan(ctx);
-        CHECK(!loan.Prepare(va, 12288, 12288, 1, fmt, 300 * MiB));
-        CHECK(loan.Prepare(va, 12288, 12288, 1, fmt, 128 * MiB));
-        CHECK(!loan.Prepare(va, 12288, 12288, 1, fmt, 128 * MiB));
+        CHECK(!loan.Prepare(va, 12288, 12288, 1, fmt, 300 * MiB, none));
+        CHECK(loan.Prepare(va, 12288, 12288, 1, fmt, 128 * MiB, none));
+        CHECK(!loan.Prepare(va, 12288, 12288, 1, fmt, 128 * MiB, none));
         CHECK(ctx.dm_live == queue.capacity);
         VkImage image = VK_NULL_HANDLE;
         VkDeviceMemory mem = VK_NULL_HANDLE;
@@ -164,17 +166,55 @@ void Depth() {
         CHECK(!loan.Take(va + 1, 12288, 12288, 1, fmt, image, mem));
         CHECK(!loan.Take(va, 12288, 12288, 1, VK_FORMAT_D32_SFLOAT_S8_UINT, image, mem));
         CHECK(!image && !mem && loan.Pending());
+        CHECK(!reaps);
         gpu::DepthReservation competing(ctx);
-        CHECK(!competing.Prepare(va + 2, 12288, 12288, 1, fmt, 128 * MiB));
+        CHECK(!competing.Prepare(va + 2, 12288, 12288, 1, fmt, 128 * MiB, none));
         CHECK(loan.Take(va, 12288, 12288, 1, fmt, image, mem));
         CHECK(!loan.Pending() && image && mem);
         loan.Reset();
         CHECK(ctx.dm_live == queue.capacity);
         ctx.DestroyImage(ctx.device, image, nullptr);
         ctx.FreeMemory(ctx.device, mem, nullptr);
-        CHECK(competing.Prepare(va + 2, 12288, 12288, 1, fmt, 128 * MiB));
+        CHECK(competing.Prepare(va + 2, 12288, 12288, 1, fmt, 128 * MiB, none));
     }
+    CHECK(reaps == 1 && ctx.dm_live == 0 && ctx.dm_extents.empty());
+}
+
+void DepthAfterUnbind(size_t capacity) {
+    mariachii_host_set_dm_pool_bytes(capacity);
+    const size_t ballast = capacity - 300 * MiB;
+    int64_t base = -1;
+    CHECK(!sceKernelAllocateDirectMemory(0, capacity, ballast, 2 * MiB, 0, &base));
+    Queue queue;
+    gpu::VkContext ctx;
+    queue.Install(ctx);
+    gpu::DeviceBumpBuffer ring;
+    CHECK(ring.Init(&ctx, queue.capacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true));
+    ring.SetCurrentFrame(2);
+    CHECK(ring.EnsureRangeCommitted(0, chunk));
+    ring.SetCurrentFrame(8);
+    ring.TrimIdleChunks(7, 0);
+    CHECK(queue.unbinds == 1 && ctx.dm_live == chunk);
+    const unsigned waits = queue.waits;
+    queue.capacity = 297 * MiB;
+    unsigned reaps = 0;
+    auto release = [&] { ++reaps; return ring.ReapCompletedChunks(); };
+    {
+        gpu::DepthReservation loan(ctx);
+        constexpr uint64_t va = 0x720000;
+        constexpr auto fmt = VK_FORMAT_D16_UNORM;
+        CHECK(!loan.Prepare(va, 12288, 12288, 1, fmt, 128 * MiB, release));
+        CHECK(!loan.Pending() && reaps == 1 && ctx.dm_live == chunk);
+        queue.complete = true;
+        CHECK(loan.Prepare(va, 12288, 12288, 1, fmt, 128 * MiB, release));
+        CHECK(loan.Matches(va, 12288, 12288, 1, fmt) && ctx.dm_live == queue.capacity);
+        CHECK(reaps == 2 && queue.waits == waits && !ring.CommittedBytes());
+    }
+    ring.Shutdown();
     CHECK(ctx.dm_live == 0 && ctx.dm_extents.empty());
+    CHECK(!sceKernelReleaseDirectMemory(base, ballast));
+    ps5_memory_stats ms{};
+    CHECK(ps5_memory_query(&ms) && ms.free_bytes == capacity && ms.largest_bytes == capacity);
 }
 
 void Exercise(size_t capacity, size_t hole) {
@@ -263,6 +303,7 @@ int main() {
     CommandStart();
     Depth();
     for (size_t cap : {11072 * MiB, 13120 * MiB}) {
+        DepthAfterUnbind(cap);
         Exercise(cap, MiB);
         Exercise(cap, MiB / 4);
         Exercise(cap, MiB / 16);

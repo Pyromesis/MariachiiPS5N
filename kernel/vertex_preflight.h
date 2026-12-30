@@ -10,7 +10,11 @@
 
 #include <atomic>
 
+#ifdef MARIACHII_HOST_BUILD
+#include "gpu/parallel_recorder.h"
+#else
 namespace mariachii::gpu { class ParallelRecorder; }
+#endif
 
 namespace mariachii::kernel {
 
@@ -24,6 +28,7 @@ struct VertexPreflight {
         VkFormat dfmt;
         uint64_t fmt_sig;
         uint8_t rt_cnt;
+        uint8_t msaa_samples;
         bool is_depth_only;
         bool is_swap;
     };
@@ -71,6 +76,7 @@ struct VertexPreflight {
         bool translations_valid = false;
         uint64_t sequence = 0, mapping = 0;
         uint32_t draw_count = 0;
+        bool allow_gw_vb_skip = false;
         struct alignas(64) Counts {
             uint32_t pipelines, geometry;
             uint64_t scanned, reused;
@@ -78,8 +84,14 @@ struct VertexPreflight {
         alignas(64) std::atomic<uint32_t> next_index{0};
         alignas(64) std::atomic<uint32_t> next_draw{0};
     };
+#ifdef MARIACHII_HOST_BUILD
+    // Late passes need the same attachment formats in preflight and recording.
+    PassFmtCache formats[gpu::ParallelRecorder::kMaxPassesPerFrame]{};
+    bool matching[gpu::ParallelRecorder::kMaxPassesPerFrame]{};
+#else
     PassFmtCache formats[512]{};
     bool matching[512]{};
+#endif
     size_t pass_count = 0;
     PipeL1Entry pipelines[2048][2]{};
     uint8_t replace_way[2048]{};
@@ -106,6 +118,7 @@ struct VertexPreflight {
     static PassFmtCache DescribePass(const gpu::PassBatch& pass, const gpu::ParallelRecorder& recorder, uint64_t swap);
     static bool SamePipelineFormats(const PassFmtCache& a, const PassFmtCache& b) {
         if (a.fmt_sig != b.fmt_sig || a.rt_cnt != b.rt_cnt || a.dfmt != b.dfmt ||
+            a.msaa_samples != b.msaa_samples ||
             a.is_swap != b.is_swap || a.is_depth_only != b.is_depth_only) return false;
         for (uint32_t i = 0; i < a.rt_cnt; ++i) {
             if (a.att[i] != b.att[i]) return false;

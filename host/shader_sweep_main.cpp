@@ -11,12 +11,12 @@
 
 #include "gpu/gmmu_table.h"
 #include "gpu/mframe.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
+#include "shader/vulkan_float_controls.h"
 
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#include "shader_recompiler/frontend/ampere/program_capture.h"
-#pragma GCC diagnostic pop
+#include "shader/compiler_registry.h"
+#include "host/compute_readback.h"
+#include "host/native_test_program.h"
 
 #include <spirv-tools/libspirv.hpp>
 #include <sys/mman.h>
@@ -56,13 +56,12 @@ constexpr uint64_t kSlot2Base = 0x00900000ull; // FS             (4 MiB)
 constexpr uint64_t kSlot3Base = 0x00D00000ull; // mesh_prim_hdr  (80 bytes)
 constexpr uint64_t kMaxSlotBytes = 0x00300000ull; // 3 MiB code + >=1 MiB zero tail
 constexpr uint64_t kMinGuestCpuVa = 0x100000ull;
-constexpr uint32_t kAmpereGfxHdrBytes = 128u;
 constexpr uint32_t kMaxwellGfxHdrBytes = 80u;
 constexpr uint32_t kMaxwellMaxExtractBytes = 65536u;
 
-// Disk cache constants matching shader/lichii_sass_bridge.cpp (sw2_spirv_v6.{bin,idx}).
+// Disk cache constants matching shader/spirv_cache.cpp (sw2_spirv_v6.{bin,idx}).
 constexpr uint32_t kSpirvDiskMagic = 0x53505632u; // "SPV2"
-constexpr uint32_t kSpirvDiskVersion = 5u;
+constexpr uint32_t kSpirvDiskVersion = 6u;
 constexpr uint8_t kBoundedGraphicsFootprint = 8u;
 constexpr uint64_t kMaxCacheRecordBytes = 64ull * 1024ull * 1024ull;
 constexpr uint32_t kZstdMagic = 0xFD2FB528u;
@@ -802,32 +801,17 @@ std::vector<uint8_t> ExtractShaderBytes(const uint8_t* fastmem,
         return std::vector<uint8_t>(fastmem + cpu_va, fastmem + cpu_va + sz);
     }
 
-    const uint32_t hdr = is_compute ? 0u : kAmpereGfxHdrBytes;
-    if (cpu_va + hdr + sizeof(Shader::Ampere::Instruction) > kHarvestArenaSize) return {};
-    if (!RangePagesPresent(present_pages, cpu_va, hdr)) return {};
-
-    Shader::Ampere::ProgramCaptureState state{};
-    const uint32_t max_insns = Shader::Ampere::ProgramCaptureState::MaximumInstructions;
-    bool completed = false;
-    uint32_t count = 0u;
-    for (uint32_t idx = 0u; idx < max_insns; ++idx) {
-        const uint64_t insn_va = cpu_va + hdr + static_cast<uint64_t>(idx) * 16ull;
-        if (insn_va + 16ull > kHarvestArenaSize) break;
-        if (!RangePagesPresent(present_pages, insn_va, 16u)) break;
-        Shader::Ampere::Instruction insn{};
-        std::memcpy(&insn, fastmem + insn_va, sizeof(insn));
-        count = idx + 1u;
-        const auto res = state.Observe(insn, idx);
-        if (res == Shader::Ampere::ProgramCaptureState::Result::Complete) {
-            completed = true;
-            break;
-        }
-        if (res == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
-            break;
-        }
-    }
-    if (!completed || count == 0u) return {};
-    const size_t total = static_cast<size_t>(hdr) + static_cast<size_t>(count) * 16u;
+    struct SparseRead {
+        const std::unordered_set<uint64_t>& pages;
+        uint64_t start;
+    } access{present_pages, cpu_va};
+    const shader::ProgramView code{fastmem + cpu_va, kHarvestArenaSize - cpu_va, 0,
+        shader::ProgramIsa::Sm86, is_compute ? shader::ProgramStage::Compute : shader::ProgramStage::Vertex};
+    const auto total = shader::MeasureProgram(code, [](size_t off, size_t n, void* ptr) {
+        const auto& a = *static_cast<SparseRead*>(ptr);
+        return RangePagesPresent(a.pages, a.start + off, n);
+    }, &access);
+    if (total == 0) return {};
     return std::vector<uint8_t>(fastmem + cpu_va, fastmem + cpu_va + total);
 }
 
@@ -908,10 +892,21 @@ std::string StoreBlobAndMeta(const fs::path& blobs_dir,
 }
 
 int HarvestMframe(const fs::path& mframe_path, const fs::path& corpus_dir, const std::string& origin_arg) {
-    gpu::MframeData mf;
-    if (!gpu::LoadMframeFromFile(mframe_path.c_str(), &mf)) {
-        std::fprintf(stderr, "shader-sweep: failed to load .mframe: %s\n", mframe_path.c_str());
-        return 1;
+    std::vector<gpu::MframeData> frames;
+    if (gpu::IsMseqFile(mframe_path.c_str())) {
+        gpu::MseqData mseq;
+        if (!gpu::LoadMseqFromFile(mframe_path.c_str(), &mseq) || mseq.frames.empty()) {
+            std::fprintf(stderr, "shader-sweep: failed to load .mseq: %s\n", mframe_path.c_str());
+            return 1;
+        }
+        frames = std::move(mseq.frames);
+    } else {
+        gpu::MframeData mf;
+        if (!gpu::LoadMframeFromFile(mframe_path.c_str(), &mf)) {
+            std::fprintf(stderr, "shader-sweep: failed to load .mframe: %s\n", mframe_path.c_str());
+            return 1;
+        }
+        frames.push_back(std::move(mf));
     }
     const std::string origin = origin_arg.empty() ? mframe_path.filename().string() : origin_arg;
     const fs::path blobs_dir = corpus_dir / "blobs";
@@ -930,7 +925,10 @@ int HarvestMframe(const fs::path& mframe_path, const fs::path& corpus_dir, const
     }
     auto* fastmem = static_cast<uint8_t*>(fm_raw);
     std::unordered_set<uint64_t> present_pages;
-    present_pages.reserve(mf.pages.size() * 2u + 16u);
+    HarvestStats stats{};
+
+    for (const auto& mf : frames) {
+    present_pages.reserve(present_pages.size() + mf.pages.size() * 2u + 16u);
     for (const auto& pg : mf.pages) {
         if (pg.cpu_va >= kMinGuestCpuVa && pg.cpu_va + 4096ull < kHarvestArenaSize) {
             std::memcpy(fastmem + pg.cpu_va, pg.data, 4096u);
@@ -942,7 +940,6 @@ int HarvestMframe(const fs::path& mframe_path, const fs::path& corpus_dir, const
     for (const auto& m : mf.gmmu_maps) gmmu.AddMap(m, false);
     gmmu.BumpTlbEpoch();
 
-    HarvestStats stats{};
     std::unordered_map<uint64_t, std::string> seen_stage_hash; // mixed(va, stage, maxwell) -> hash
     auto stage_key = [](uint64_t gpu_va, uint32_t stage_id, bool is_maxwell) -> uint64_t {
         return (gpu_va * 0x9e3779b97f4a7c15ull) ^ (static_cast<uint64_t>(stage_id) << 56) ^
@@ -1105,6 +1102,7 @@ int HarvestMframe(const fs::path& mframe_path, const fs::path& corpus_dir, const
         m.gpu_va_hint = c.code_va;
         StoreBlobAndMeta(blobs_dir, bytes, std::move(m), &stats);
     }
+    } // for (const auto& mf : frames)
 
     munmap(fm_raw, kHarvestArenaSize);
     if (!WriteCorpusIndex(corpus_dir)) {
@@ -1154,6 +1152,8 @@ struct VkVerifier {
     std::mutex mtx;
     std::string active_errors;
     bool capturing = false;
+    uint32_t family = 0;
+    bool statistics = false;
     bool is_radv = false;
     uint32_t subgroup_size = 32u;
     std::string device_name;
@@ -1230,6 +1230,13 @@ struct VkVerifier {
         phys = pds[0];
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(phys, &props);
+        VkPhysicalDeviceVulkan12Properties fp{};
+        fp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+        VkPhysicalDeviceProperties2 caps{};
+        caps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        caps.pNext = &fp;
+        vkGetPhysicalDeviceProperties2(phys, &caps);
+        shader::SetHostFloatControls(shader::FloatControlsFor(fp));
         if (props.apiVersion < VK_API_VERSION_1_3) {
             std::fprintf(stderr, "shader-sweep: selected device does not support Vulkan 1.3 (%s)\n",
                          props.deviceName);
@@ -1263,9 +1270,15 @@ struct VkVerifier {
         const bool has_xfb = has_ext(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
         const bool has_max_reconv = has_ext(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
         const bool has_explicit_smem = has_ext(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+#ifdef VK_KHR_fragment_shader_barycentric
+        const bool has_frag_bary = has_ext(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+#endif
         if (has_xfb) req_dev_exts.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
         if (has_max_reconv) req_dev_exts.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
         if (has_explicit_smem) req_dev_exts.push_back(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME);
+#ifdef VK_KHR_fragment_shader_barycentric
+        if (has_frag_bary) req_dev_exts.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+#endif
 
         // Query & enable all supported features matching Mariachii's SPIR-V requirements.
         VkPhysicalDeviceTransformFeedbackFeaturesEXT f_xfb{};
@@ -1274,6 +1287,10 @@ struct VkVerifier {
         f_mr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
         VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR f_wme{};
         f_wme.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR;
+#ifdef VK_KHR_fragment_shader_barycentric
+        VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR f_fb{};
+        f_fb.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+#endif
         VkPhysicalDeviceVulkan13Features f13{};
         f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         VkPhysicalDeviceVulkan12Features f12{};
@@ -1294,7 +1311,12 @@ struct VkVerifier {
         if (has_xfb) chain(&f_xfb, &f_xfb.pNext);
         if (has_max_reconv) chain(&f_mr, &f_mr.pNext);
         if (has_explicit_smem) chain(&f_wme, &f_wme.pNext);
+#ifdef VK_KHR_fragment_shader_barycentric
+        if (has_frag_bary) chain(&f_fb, &f_fb.pNext);
+#endif
         vkGetPhysicalDeviceFeatures2(phys, &f2);
+        family = qf;
+        statistics = f2.features.pipelineStatisticsQuery;
 
         const float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -1372,11 +1394,42 @@ struct VkVerifier {
             dslci.pBindings = dsl_bindings.empty() ? nullptr : dsl_bindings.data();
             VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
             if (vkCreateDescriptorSetLayout(device, &dslci, nullptr, &dsl) == VK_SUCCESS) {
+                bool uses_set2 = false;
+                if (!modules.empty() && modules[0] != nullptr && modules[0]->size() >= 6u) {
+                    const auto& spv = *modules[0];
+                    for (size_t si = 5u; si < spv.size();) {
+                        const uint32_t wc = spv[si] >> 16, op = spv[si] & 0xFFFFu;
+                        if (wc == 0u || si + wc > spv.size() || op == 54u) break;
+                        if (op == 71u && wc >= 4u && spv[si + 2u] == 34u && spv[si + 3u] == 2u) {
+                            uses_set2 = true;
+                            break;
+                        }
+                        si += wc;
+                    }
+                }
+                VkDescriptorSetLayout dsl_empty = VK_NULL_HANDLE;
+                VkDescriptorSetLayout dsl_heap = VK_NULL_HANDLE;
+                VkDescriptorSetLayout sets[3]{dsl, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                uint32_t set_cnt = 1u;
+                if (uses_set2) {
+                    VkDescriptorSetLayoutCreateInfo eci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 0, nullptr};
+                    vkCreateDescriptorSetLayout(device, &eci, nullptr, &dsl_empty);
+                    VkDescriptorSetLayoutBinding hb[5]{};
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        hb[k] = {k, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 65536u, VK_SHADER_STAGE_ALL, nullptr};
+                    }
+                    hb[4] = {4u, VK_DESCRIPTOR_TYPE_SAMPLER, 4096u, VK_SHADER_STAGE_ALL, nullptr};
+                    VkDescriptorSetLayoutCreateInfo hci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 5u, hb};
+                    vkCreateDescriptorSetLayout(device, &hci, nullptr, &dsl_heap);
+                    sets[1] = dsl_empty;
+                    sets[2] = dsl_heap;
+                    set_cnt = 3u;
+                }
                 VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 48u};
                 VkPipelineLayoutCreateInfo plci{};
                 plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-                plci.setLayoutCount = 1u;
-                plci.pSetLayouts = &dsl;
+                plci.setLayoutCount = set_cnt;
+                plci.pSetLayouts = sets;
                 plci.pushConstantRangeCount = 1u;
                 plci.pPushConstantRanges = &pcr;
                 VkPipelineLayout pl = VK_NULL_HANDLE;
@@ -1401,6 +1454,8 @@ struct VkVerifier {
                     ok = false;
                     if (err_out) *err_out += "vkCreatePipelineLayout failed; ";
                 }
+                if (dsl_heap != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, dsl_heap, nullptr);
+                if (dsl_empty != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, dsl_empty, nullptr);
                 vkDestroyDescriptorSetLayout(device, dsl, nullptr);
             } else {
                 ok = false;
@@ -1680,6 +1735,7 @@ int RunCorpusSweep(const fs::path& corpus_dir,
     }
 
     VkVerifier vk;
+    std::printf("shader-sweep: compiler=%s\n", shader::CompilerBackendName());
     if (vk_compile) {
         if (!vk.Init()) return 1;
         const bool eff_radv = radv_profile || vk.is_radv;
@@ -1690,6 +1746,20 @@ int RunCorpusSweep(const fs::path& corpus_dir,
                     radv_profile ? " forced-radv-profile" : "");
     } else {
         shader::SetHostShaderProfile(64u, true);
+        shader::HostFloatControls ps5_fc{};
+        ps5_fc.fp16_shared_with_fp64 = true;
+        ps5_fc.fp16_independent_of_fp32 = true;
+        ps5_fc.fp16_denorm_preserve = true;
+        ps5_fc.fp32_denorm_preserve = true;
+        ps5_fc.fp64_denorm_preserve = true;
+        ps5_fc.fp16_denorm_flush = true;
+        ps5_fc.fp32_denorm_flush = true;
+        ps5_fc.fp16_rounding_rte = true;
+        ps5_fc.fp64_rounding_rte = true;
+        ps5_fc.fp16_signed_zero_nan_preserve = true;
+        ps5_fc.fp32_signed_zero_nan_preserve = true;
+        ps5_fc.fp64_signed_zero_nan_preserve = true;
+        shader::SetHostFloatControls(ps5_fc);
     }
 
     const uint32_t worker_count = std::max(1u, std::min<uint32_t>(
@@ -1764,8 +1834,11 @@ int RunCorpusSweep(const fs::path& corpus_dir,
                     env.is_maxwell_sass = m.is_maxwell_sass;
                     env.tex_cb_slot = static_cast<uint8_t>(m.tex_cb_slot);
                     env.has_tex_cb_slot = m.has_tex_cb_slot;
-                    auto out = shader::CompileSwitch2ComputeToSpirv(
-                        arena, cs_cpu, EffectiveGpuVa(m, kSlot0Base), &env);
+                    const shader::ProgramView program{
+                        arena + cs_cpu, static_cast<size_t>(m.code_size), EffectiveGpuVa(m, kSlot0Base),
+                        m.is_maxwell_sass ? shader::ProgramIsa::Maxwell : shader::ProgramIsa::Sm86,
+                        shader::ProgramStage::Compute};
+                    auto out = shader::CompileCompute({program, env.abi, &env});
                     if (!out.ok) {
                         r.error = out.error;
                     } else {
@@ -1924,7 +1997,12 @@ int RunCorpusSweep(const fs::path& corpus_dir,
 
                 if (vk_compile && r.spirv_val_ok) {
                     std::string vk_err;
+                    const bool trace = std::getenv("MARIACHII_SWEEP_TRACE") != nullptr;
+                    if (trace) std::fprintf(stderr,"vk enter %zu %s %.12s words=%zu\n",size_t(idx),
+                                            m.stage.c_str(),m.hash.c_str(),spv_to_check.front()->size());
                     r.vk_ok = vk.CheckModules(spv_to_check, cs_bindings, &vk_err);
+                    if (trace) std::fprintf(stderr,"vk leave %zu %.12s ok=%u\n",size_t(idx),
+                                            m.hash.c_str(),unsigned(r.vk_ok));
                     if (!r.vk_ok && r.error.empty()) r.error = vk_err;
                 } else if (vk_compile && !r.spirv_val_ok) {
                     r.vk_ok = false;
@@ -2248,6 +2326,193 @@ int ValidateSpirvCache(const fs::path& bin_path, const fs::path& idx_path,
 // -----------------------------------------------------------------------------
 // Fast built-in self-test for CTest (< 0.5 s)
 // -----------------------------------------------------------------------------
+// Execute only independently constructed control programs. The
+// query measures actual shader invocations, including the workgroup dimensions.
+// A captured shader needs its own input fixture before it can be executed.
+struct DispatchWitness {
+    VkDevice device;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkQueryPool queries = VK_NULL_HANDLE;
+    VkShaderModule modules[2]{};
+    VkPipeline pipes[2]{};
+    VkFence fence = VK_NULL_HANDLE;
+
+    VkPhysicalDevice physical;
+    host::ComputeReadback fixture;
+    DispatchWitness(VkDevice dev, VkPhysicalDevice phys) : device(dev), physical(phys), fixture(dev) {}
+    ~DispatchWitness() {
+        if (fence) vkDestroyFence(device, fence, nullptr);
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+        if (queries) vkDestroyQueryPool(device, queries, nullptr);
+        for (auto p : pipes) if (p) vkDestroyPipeline(device, p, nullptr);
+        for (auto m : modules) if (m) vkDestroyShaderModule(device, m, nullptr);
+        if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
+    }
+    DispatchWitness(const DispatchWitness&) = delete;
+    DispatchWitness& operator=(const DispatchWitness&) = delete;
+
+    bool Run(uint32_t family, const shader::CompileInput& input, const shader::Switch2SpirvOutput& a,
+             const shader::Switch2SpirvOutput& b) {
+        if (!input.env || a.bindings != b.bindings) return false;
+        const bool storage = !a.bindings.empty();
+        if (storage && !fixture.Init(physical,a)) return false;
+        VkPipelineLayoutCreateInfo pl{};
+        pl.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        if (storage) {
+            pl.setLayoutCount = 1;
+            pl.pSetLayouts = &fixture.layout;
+        }
+        if (vkCreatePipelineLayout(device, &pl, nullptr, &layout) != VK_SUCCESS) return false;
+        VkCommandPoolCreateInfo pc{};
+        pc.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pc.queueFamilyIndex = family;
+        if (vkCreateCommandPool(device, &pc, nullptr, &pool) != VK_SUCCESS) return false;
+        VkQueryPoolCreateInfo q{};
+        q.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        q.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+        q.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+        q.queryCount = 2;
+        if (vkCreateQueryPool(device, &q, nullptr, &queries) != VK_SUCCESS) return false;
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.commandBufferCount = 1;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        VkCommandBuffer cmd{};
+        if (vkAllocateCommandBuffers(device, &ai, &cmd) != VK_SUCCESS) return false;
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (vkBeginCommandBuffer(cmd, &bi) != VK_SUCCESS) return false;
+        vkCmdResetQueryPool(cmd, queries, 0, 2);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const auto& spv = (i ? b : a).spirv;
+            VkShaderModuleCreateInfo sm{};
+            sm.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+            sm.pCode = spv.data();
+            sm.codeSize = spv.size() * sizeof(uint32_t);
+            if (vkCreateShaderModule(device, &sm, nullptr, &modules[i]) != VK_SUCCESS) return false;
+            VkComputePipelineCreateInfo cp{};
+            cp.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cp.layout = layout;
+            cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cp.stage.module = modules[i];
+            cp.stage.pName = "main";
+            cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            if (vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cp, nullptr, &pipes[i]) != VK_SUCCESS)
+                return false;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipes[i]);
+            if (storage)
+                vkCmdBindDescriptorSets(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,layout,0,1,&fixture.sets[i],0,nullptr);
+            vkCmdBeginQuery(cmd, queries, i, 0);
+            vkCmdDispatch(cmd, 3, 2, 1);
+            vkCmdEndQuery(cmd, queries, i);
+        }
+        if (storage) fixture.ReadbackBarrier(cmd);
+        if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+        VkFenceCreateInfo fc{};
+        fc.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (vkCreateFence(device, &fc, nullptr, &fence) != VK_SUCCESS) return false;
+        VkQueue queue{};
+        vkGetDeviceQueue(device, family, 0, &queue);
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        if (vkQueueSubmit(queue, 1, &si, fence) != VK_SUCCESS) return false;
+        if (vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return false;
+        uint64_t result[2]{};
+        if (vkGetQueryPoolResults(device, queries, 0, 2, sizeof(result), result, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return false;
+        const auto* wg = input.env->workgroup_size;
+        const auto expected = 6ull * wg[0] * wg[1] * wg[2];
+        const bool repeated = &a == &b;
+        std::printf("compare: dispatch invocations %s=%llu native=%llu expected=%llu\n",
+                    repeated ? "native-first" : "reference",
+                    static_cast<unsigned long long>(result[0]), static_cast<unsigned long long>(result[1]), expected);
+        return result[0] == expected && result[1] == expected &&
+               (!storage || fixture.Check(static_cast<uint32_t>(expected),input.program.bytes,repeated));
+    }
+};
+
+int RunCompilerVerification(bool characterize = false) {
+    VkVerifier vk;
+    if (!vk.Init()) return 1;
+    shader::SetHostShaderProfile(vk.subgroup_size,vk.is_radv);
+    if (!vk.statistics) {
+        std::fprintf(stderr, "compute comparison requires pipelineStatisticsQuery\n");
+        return 1;
+    }
+    const uint32_t code[]{0x7918u, 0, 0, 0, 0x794du, 0, 7u << 23, 0};
+    shader::ShaderEnvContext env{};
+    env.workgroup_size[0] = 8;
+    env.workgroup_size[1] = 4;
+    env.shared_mem_size = 0;
+    shader::CompileInput input{{reinterpret_cast<const uint8_t*>(code), sizeof(code), 0x100000u}, {}, &env};
+    shader::ComputeVerifier verifier{};
+    verifier.user = &vk;
+    verifier.validate = [](const uint32_t* words, size_t count, void*) {
+        std::string err;
+        if (ValidateSpirv({words, words + count}, &err)) return true;
+        std::fprintf(stderr, "compare: %s\n", err.c_str());
+        return false;
+    };
+    verifier.execute_pair = [](const auto& in, const auto& a, const auto& b, void* context) {
+        auto& v = *static_cast<VkVerifier*>(context);
+        v.active_errors.clear();
+        v.capturing = true;
+        const auto ok = DispatchWitness(v.device,v.phys).Run(v.family, in, a, b);
+        v.capturing = false;
+        if (!v.active_errors.empty()) std::fprintf(stderr, "compare: %s\n", v.active_errors.c_str());
+        return ok && v.active_errors.empty();
+    };
+    const auto result = shader::CompileComputeWith(input, shader::ActiveCompilerBackend(), verifier);
+    if (shader::ActiveCompilerBackend() != shader::CompilerBackend::Native || !result.ok) {
+        std::fprintf(stderr, "compare: %s (%s)\n", result.error, shader::CompilerBackendName());
+        return 1;
+    }
+    env.workgroup_size[0] = 32;
+    env.workgroup_size[1] = 1;
+    input.program.bytes = reinterpret_cast<const uint8_t*>(host::kComputeStore);
+    input.program.size = sizeof(host::kComputeStore);
+    const auto write = shader::CompileComputeWith(input,shader::ActiveCompilerBackend(),verifier);
+    if (!write.ok) {
+        std::fprintf(stderr,"storage comparison: %s\n",write.error);
+        return 1;
+    }
+    auto compare = [&](const char* name, const auto& program) {
+        std::printf("compare: %s\n",name);
+        input.program.bytes = reinterpret_cast<const uint8_t*>(program.data());
+        input.program.size = program.size()*4;
+        const auto check = shader::CompileComputeWith(input,shader::ActiveCompilerBackend(),verifier);
+        if (!check.ok) std::fprintf(stderr,"compare: %s: %s\n",name,check.error);
+        return check.ok;
+    };
+    const bool branches = compare("loop exits",host::kLoopEscape);
+    env.shared_mem_size = 128;
+    const bool transpose = compare("tile transpose",host::kTranspose);
+    const bool multiply = compare("constant-column product",host::kMultiplyOnes);
+    // Non-constant columns separate per-add rounding from a final half
+    // conversion. Keep strict cross-backend comparison available separately.
+    if (characterize) return compare("product rounding",host::kMultiply) ? 0 : 1;
+    const auto analytic = [&](const char* name, const auto& program) {
+        input.program.bytes = reinterpret_cast<const uint8_t*>(program.data());
+        input.program.size = program.size()*4;
+        const auto native = shader::CompileComputeWith(input,shader::CompilerBackend::Native);
+        if (!native.ok || !verifier.validate(native.spirv.data(),native.spirv.size(),&vk)) {
+            std::fprintf(stderr,"native: %s: %s\n",name,native.error);
+            return false;
+        }
+        std::printf("native: %s against scalar reference, two executions\n",name);
+        return verifier.execute_pair(input,native,native,&vk);
+    };
+    const bool precise = analytic("product rounding",host::kMultiply);
+    const bool indexed = analytic("indexed branch",host::kIndexedBranch);
+    const bool uniform = analytic("uniform indexed branch",host::kIndexedUniform);
+    return branches && transpose && multiply && precise && indexed && uniform ? 0 : 1;
+}
+
 int RunSelfTest() {
     // 1. FIPS 180-4 SHA-256 test vector
     const std::string abc = Sha256::Hex("abc", 3u);
@@ -2396,6 +2661,8 @@ void PrintUsage() {
     std::printf(
         "Usage:\n"
         "  mariachii-shader-sweep --self-test\n"
+        "  mariachii-shader-sweep --compare-compute\n"
+        "  mariachii-shader-sweep --compare-matrix-rounding\n"
         "  mariachii-shader-sweep --harvest-mframe <path.mframe> --corpus <dir> [--origin <tag>]\n"
         "  mariachii-shader-sweep --corpus <dir> [--jobs N] [--vk-compile] [--radv-profile] [--stage all|vs|gs|fs|cs|mesh]\n"
         "                         [--baseline <prev.json>] [--json-out <out.json>] [--strict]\n"
@@ -2405,6 +2672,9 @@ void PrintUsage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--compare-compute") == 0) return RunCompilerVerification();
+    if (argc == 2 && std::strcmp(argv[1], "--compare-matrix-rounding") == 0)
+        return RunCompilerVerification(true);
     bool self_test = false;
     bool vk_compile = false;
     bool radv_profile = false;

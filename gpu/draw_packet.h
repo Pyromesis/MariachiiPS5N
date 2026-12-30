@@ -56,7 +56,7 @@ struct PassBatch {
     uint8_t zeta_mip = 0;
     uint8_t zeta_fmt = 0; // Maxwell3D DepthFormat (reg 0x3FA; 0x13 = Z16_UNORM, 0x19 = Z32_FLOAT_X24S8)
     uint8_t rt_tile_info = 0; // bits 0..2: RT0 log2(bh_gobs) (0..4), bit 3: valid, bit 4: maxwell_gob
-    uint8_t rt_pad0_ = 0;
+    uint8_t msaa_samples = 1; // Maxwell3D anti_alias_samples_mode sample count (1, 2, 4, 8; 0 treated as 1)
     float clear_color[4]{0.0f, 0.0f, 0.0f, 1.0f};
     float rt_clear_colors[8][4]{};
     float clear_depth = 1.0f;
@@ -251,51 +251,57 @@ struct DrawVbSnapshot {
     uint32_t ib_len = 0u;               // byte length captured for IB
 };
 
-// Compact per-draw bound Switch 2 resources (480B; trivially default-constructible).
+// Compact per-draw bound Switch 2 resources (512B, 64B cache-line aligned; trivially default-constructible).
 // Stage 1 writes only active fields (zero per-draw memset!), and shares immutable
 // DrawRenderState (~98.4% hit) and DrawCbufBlock (~43% hit) via pointer-stable arenas.
-struct DrawResources {
+// CL 0..1 (bytes 0..127) pack 100% of Stage-2 direct-draw reads + host_vb_off[0..5]
+// so RecordPassDraws hits only 2 prefetched cache lines instead of 4+ scattered lines.
+struct alignas(64) DrawResources {
     DrawResources() noexcept {}
+    // --- Cache Line 0 (64 bytes): Stage-2 hot direct-draw header ---
     DrawCbufBlock* cbufs;            // compact bound constant buffers (may be nullptr if none)
     const DrawRenderState* state;    // immutable render/pipeline/dynamic state (nullptr -> default)
+    uint64_t host_ib_off;
+    uint64_t indirect_gpu_va;        // guest GPU VA of DrawElementsIndirect/DrawArraysIndirect args (0 = direct)
+    DrawTessInfo* tess;              // optional tessellation state & TCS/TES cbufs (nullptr for non-tess draws)
+    uint64_t gs_gpu_va;              // Switch 2 Geometry Shader (stage 4) GPU VA (0 = disabled)
+    uint32_t quad_tri_count;         // 0 = normal; >0 = Quads/QuadStrip expanded triangle index count (UINT32_MAX = skip)
+    int32_t base_vertex;
+    int32_t vb_vertex_bias;          // host-only non-instanced VB prefix trim subtracted from base_vertex
+    uint16_t vb_valid_mask;          // bit s = stream s active (vb_gpu_va[s] != 0 && vb_stride[s] > 0)
+    uint16_t vb_in_ssbo_mask;        // bit s = host_vb_off[s] is in ssbo_pool_
+    // --- Cache Line 1..3 (bytes 64..207): Stage-2 flags + host_vb_off[0..15] (streams 0..5 fit in CL 1) ---
+    uint32_t ib_format;              // 0=u8, 1=u16, 2=u32; kIbWidenedFromU8 = host copy is u16, guest data is u8
+    uint32_t ib_first;
+    bool indexed;
+    bool ib_in_ssbo;                 // true = host_ib_off is in ssbo_pool_
+    bool is_mesh_draw;
+    bool mesh_has_task;
+    bool is_maxwell_sass;            // true = Switch 1 Maxwell SM53 native 64-bit SASS
+    uint8_t tex_cb_slot;             // Maxwell3D bindless_texture_const_buffer_slot (0x982)
+    uint8_t f2i_nan_indefinite;
+    bool has_vb_limits;              // true = vb_limit_bytes[0..15] populated
+    uint64_t host_vb_off[kMaxVbStreams];
+    // --- Cold / Resolve-only / Indirect-only tail (bytes 208..511) ---
     const DrawMeshInfo* mesh;        // optional mesh/task info (nullptr for non-mesh draws)
     const DrawXfbInfo* xfb;          // optional transform feedback state (nullptr for non-XFB draws)
-    DrawTessInfo* tess;              // optional tessellation state & TCS/TES cbufs (nullptr for non-tess draws)
     DrawVbSnapshot* vb_snap;         // optional pre-snapshotted VB/IB slices (nullptr if not overlapped)
     uint64_t tic_pool_va;
     uint64_t tsc_pool_va;
     uint64_t ib_gpu_va;
-    uint64_t host_ib_off;
-    uint64_t gs_gpu_va;              // Switch 2 Geometry Shader (stage 4) GPU VA (0 = disabled)
-    uint64_t indirect_gpu_va;        // guest GPU VA of DrawElementsIndirect/DrawArraysIndirect args (0 = direct)
     uint64_t host_indirect_off;      // byte offset in ssbo_pool_ (if indirect_in_ssbo) or vtx_ring_
     uint64_t indirect_count_gpu_va;  // guest GPU VA of uint32_t drawCount for *IndirectCount (0 = single draw)
     uint64_t host_indirect_count_off;// byte offset in ssbo_pool_ (if indirect_count_in_ssbo) or vtx_ring_
     uint32_t indirect_max_draws;     // maxDrawCount for *IndirectCount (1 for single indirect)
     uint32_t indirect_stride;        // byte stride between indirect structs (0 = default 20 indexed / 16 non-indexed)
-    uint32_t ib_format;              // 0=u8, 1=u16, 2=u32; kIbWidenedFromU8 = host copy is u16, guest data is u8
-    uint32_t ib_first;
-    int32_t base_vertex;
-    int32_t vb_vertex_bias;          // host-only non-instanced VB prefix trim subtracted from base_vertex
     uint32_t ib_limit_bytes;         // Maxwell3D index_buffer limit size (for indirect draws)
     uint32_t hle_cb_bank;            // driver cbuf bank holding HLE BaseVertex/BaseInstance
     uint32_t hle_bv_off;             // cbuf byte offset -> BuiltIn::BaseVertex (UINT32_MAX = none)
     uint32_t hle_bi_off;             // cbuf byte offset -> BuiltIn::BaseInstance (UINT32_MAX = none)
-    uint32_t quad_tri_count;         // 0 = normal; >0 = Quads/QuadStrip expanded triangle index count (UINT32_MAX = skip)
-    uint16_t vb_valid_mask;          // bit s = stream s active (vb_gpu_va[s] != 0 && vb_stride[s] > 0)
-    uint16_t vb_in_ssbo_mask;        // bit s = host_vb_off[s] is in ssbo_pool_
-    uint8_t tex_cb_slot;             // Maxwell3D bindless_texture_const_buffer_slot (0x982)
-    uint8_t f2i_nan_indefinite;
-    bool indexed;
-    bool is_mesh_draw;
-    bool mesh_has_task;
     bool indirect_in_ssbo;           // true = host_indirect_off is in ssbo_pool_
-    bool ib_in_ssbo;                 // true = host_ib_off is in ssbo_pool_
-    bool has_vb_limits;              // true = vb_limit_bytes[0..15] populated
-    bool is_maxwell_sass;            // true = Switch 1 Maxwell SM53 native 64-bit SASS
     uint8_t indirect_count_in_ssbo;  // non-zero = host_indirect_count_off is in ssbo_pool_
+    uint32_t indexed_mv;             // 0 = unknown; >0 = precomputed max_idx + base_vertex + 1 (fits in existing pad)
     uint64_t vb_gpu_va[kMaxVbStreams];    // guest GPU VA of vertex streams 0..15
-    uint64_t host_vb_off[kMaxVbStreams];
     uint32_t vb_limit_bytes[kMaxVbStreams]; // Maxwell3D vertex_stream_limits[s] size (only written for indirect draws)
 
     static const DrawRenderState& DefaultState() {
@@ -362,7 +368,9 @@ struct DrawResources {
                    ? tess->cb_guest_va[st - 3u][sl] : 0ull;
     }
 };
-static_assert(sizeof(DrawResources) == 504);
+static_assert(sizeof(DrawResources) == 512);
+static_assert(offsetof(DrawResources, ib_format) == 64);
+static_assert(offsetof(DrawResources, host_vb_off) == 80);
 
 // Pointer-stable paged per-frame arena backing DrawResources::cbufs, ::state, ::mesh, and ::xfb.
 // Chunks are retained across frames (zero steady-state heap allocations) and swapped atomically with FrameArena.
@@ -643,6 +651,32 @@ constexpr uint32_t kCsBarrierBefore  = 1u << 1;
 
 // KeplerCompute QMD dispatch packet interleaved with graphics PassBatches.
 struct ComputeDispatchPacket {
+    struct Stage1UninitializedTag {};
+    ComputeDispatchPacket() noexcept = default;
+    // Stage 1 only populates dispatch header/cbuf/pool fields; Stage 2 initializes bound_*[0..nb_init-1].
+    explicit ComputeDispatchPacket(Stage1UninitializedTag) noexcept
+        : code_va(0),
+          grid{1, 1, 1},
+          block{64, 1, 1},
+          shared_mem(0xC000),
+          local_mem(0),
+          cbuf_mask(0),
+          barrier_flags(0),
+          cbuf_gpu_va{},
+          cbuf_size{},
+          guest_cbuf_va{},
+          tic_pool_va(0),
+          tsc_pool_va(0),
+          before_pass_index(0),
+          pipeline_id(0),
+          indirect_gpu_va(0),
+          hmma_blit_src_rt(-1),
+          hmma_blit_dst_rt(-1),
+          hmma_chain_skip(false),
+          qmd_major(2u),
+          is_maxwell_sass(false),
+          tex_cb_slot(2u) {}
+
     uint64_t code_va = 0;
     uint32_t grid[3]{1, 1, 1};
     uint32_t block[3]{64, 1, 1};

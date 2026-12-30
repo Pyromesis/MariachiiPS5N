@@ -1,0 +1,72 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+// Strided VkDrawIndirectCommand (stride = 32 bytes = 8 uints)
+layout(std430, set = 0, binding = 0) writeonly buffer StridedIndBuf {
+    uint words[24];
+} ind_strided;
+
+// VkDrawIndexedIndirectCommand (5 uints)
+layout(std430, set = 0, binding = 1) writeonly buffer IdxIndBuf {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+} ind_idx;
+
+// Poison indirect commands (count = 0)
+layout(std430, set = 0, binding = 2) writeonly buffer PoisonIndBuf {
+    uint words[16];
+} ind_poison;
+
+// Partial indirect commands (count = 2 < maxDrawCount = 4)
+layout(std430, set = 0, binding = 3) writeonly buffer PartialIndBuf {
+    uint words[16];
+} ind_partial;
+
+// Count buffer: words[0] = 0, words[64] (offset 256) = 2
+layout(std430, set = 0, binding = 4) writeonly buffer CountBuf {
+    uint words[128];
+} counts;
+
+void main() {
+    // 1. Strided DrawIndirect: 3 draws at stride 32 B, firstInstance = {1, 2, 3}
+    for (uint i = 0u; i < 3u; ++i) {
+        uint base = i * 8u;
+        ind_strided.words[base + 0u] = 6u;       // vertexCount
+        ind_strided.words[base + 1u] = 1u;       // instanceCount
+        ind_strided.words[base + 2u] = 0u;       // firstVertex
+        ind_strided.words[base + 3u] = i + 1u;   // firstInstance
+        ind_strided.words[base + 4u] = 0xCAFE0000u | i;
+        ind_strided.words[base + 5u] = 0u;
+        ind_strided.words[base + 6u] = 0u;
+        ind_strided.words[base + 7u] = 0u;
+    }
+
+    // 2. DrawIndexedIndirect: firstIndex = 3, vertexOffset = 4
+    ind_idx.indexCount = 6u;
+    ind_idx.instanceCount = 1u;
+    ind_idx.firstIndex = 3u;
+    ind_idx.vertexOffset = 4;
+    ind_idx.firstInstance = 0u;
+
+    // 3. DrawIndirectCount poison (count=0) and partial (count=2)
+    for (uint i = 0u; i < 4u; ++i) {
+        uint base = i * 4u;
+        ind_poison.words[base + 0u] = 6u;
+        ind_poison.words[base + 1u] = 1u;
+        ind_poison.words[base + 2u] = 0u;
+        ind_poison.words[base + 3u] = i;
+
+        ind_partial.words[base + 0u] = 6u;
+        ind_partial.words[base + 1u] = 1u;
+        ind_partial.words[base + 2u] = 0u;
+        ind_partial.words[base + 3u] = i;
+    }
+
+    counts.words[0] = 0u;  // byte offset 0
+    counts.words[64] = 2u; // byte offset 256 (aligned for drawIndirectCount)
+}

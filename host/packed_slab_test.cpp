@@ -96,6 +96,26 @@ void Fragmented() {
     CHECK(slab.Empty() && !slab.Fragmented() && !slab.PayloadBytes());
 }
 
+void SlabOwners() {
+    constexpr size_t g = PackedSlab::kGroupUnits;
+    std::vector<uint8_t> arena(PackedSlab::kBytes, 0xff);
+    PackedSlab slab;
+    CHECK(!slab.MayContain(0));
+    slab.Init(arena.data());
+    uint8_t value = 0x5a;
+    auto* first = slab.Store(&value, 1, g - 1);
+    auto* second = slab.Store(&value, 1, 256 * g);
+    auto* end = slab.Store(&value, 1, 1536 * g - 1);
+    CHECK(first && second && end);
+    CHECK(slab.MayContain(0) && slab.MayContain(g - 1) && !slab.MayContain(g));
+    CHECK(slab.MayContain(1536 * g - 1));
+    CHECK(slab.Release(first, 1) && slab.MayContain(256 * g));
+    CHECK(slab.Release(second, 1) && slab.Release(end, 1));
+    slab.Init(arena.data());
+    CHECK(!slab.MayContain(0) && !slab.MayContain(1536 * g - 1));
+    CHECK(slab.Store(&value, 1) && slab.MayContain(g) && slab.MayContain(1536 * g - 1));
+}
+
 void Churn() {
     std::vector<uint8_t> arena(PackedSlab::kBytes);
     PackedSlab slab;
@@ -103,15 +123,16 @@ void Churn() {
     std::mt19937 rng(17003);
     Buffer scratch{}, source{};
     for (auto& byte : source) byte = static_cast<uint8_t>(rng());
-    auto* largest = slab.Store(source.data(), source.size());
+    auto* largest = slab.Store(source.data(), source.size(), 0);
     CHECK(largest && slab.Read(largest, source.size(), nullptr, 0) == largest);
     CHECK(slab.Release(largest, source.size()));
-    struct Allocation { uint8_t* ptr; uint32_t size; uint8_t tag; };
+    struct Allocation { uint8_t* ptr; uint32_t size; uint8_t tag; size_t unit; };
     std::vector<Allocation> live;
     uint32_t payload = 0;
     auto retire = [&] {
         const size_t i = rng() % live.size();
-        const auto [ptr, size, tag] = live[i];
+        const auto [ptr, size, tag, unit] = live[i];
+        CHECK(slab.MayContain(unit));
         source[0] = tag;
         auto* got = slab.Read(ptr, size, scratch.data(), scratch.size());
         CHECK(got && std::equal(got, got + size, source.data()));
@@ -124,9 +145,10 @@ void Churn() {
         const auto n = static_cast<uint32_t>(1 + rng() % source.size());
         while (slab.FreeBytes() < n) retire();
         source[0] = static_cast<uint8_t>(i);
-        auto* ptr = slab.Store(source.data(), n);
+        const size_t unit = (i * 16337u) % (1536u * PackedSlab::kGroupUnits);
+        auto* ptr = slab.Store(source.data(), n, unit);
         CHECK(ptr);
-        live.push_back({ptr, n, source[0]});
+        live.push_back({ptr, n, source[0], unit});
         payload += n;
         CHECK(slab.PayloadBytes() == payload);
         const uint32_t used = PackedSlab::kBytes - PackedSlab::kMetadata - slab.FreeBytes();
@@ -138,6 +160,7 @@ void Churn() {
 } // namespace
 
 int main() {
+    SlabOwners();
     Fragmented();
     Churn();
 }

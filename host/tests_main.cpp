@@ -6,23 +6,27 @@
 //   1. GmmuTable lock-free 2 MiB bucket index vs linear scan (overlap, remap, big-map, multi-thread)
 //   2. MME64 Interpreter vs native x86-64 Mme64Jit parity
 //   3. Tegra block-linear swizzle / deswizzle round-trips (1/2/4/8/16 BPP + subrect)
-//   4. SpirvBuilder & Lichii SASS -> SPIR-V 1.5 validation via in-process SPIRV-Tools (spirv-val)
+//   4. SpirvBuilder & native SM86 SASS -> SPIR-V 1.5 validation via in-process SPIRV-Tools (spirv-val)
 //   5. Optional `.mframe` shader sweep: compiles & validates every unique VS/FS/CS in a captured frame!
 
 #include "cpu/a64_jit.h"
 #include "cpu/cpu_state.h"
 #include "cpu/jit_memory.h"
 #include "gpu/arena_allocator.h"
+#include "gpu/compile_order.h"
 #include "gpu/attachment.hpp"
 #include "gpu/debug_server.h"
+#include "framegen_vk_test.h"
 #include "gpu/framegen/adaptive_scheduler.h"
 #include "gpu/framegen/dxbc_to_spirv.h"
 #include "gpu/framegen/lsfg4_loader.h"
 #include "gpu/gmmu_table.h"
+#include "gpu/pipeline_index.h"
 #include "gpu/geometry_plan.h"
 #include "gpu/image_history.h"
 #include "gpu/indirect_governor_spv.h"
 #include "gpu/ssbo_block_hash_spv.h"
+#include "gpu/guest_span_read.h"
 #include "gpu/mframe.h"
 #include "gpu/capture_reads.h"
 #include "gpu/binding_source.h"
@@ -34,6 +38,7 @@
 #include "gpu/image_registry.h"
 #include "gpu/pending_views.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/parallel_recorder_resolve_internal.h"
 #include "video/nx2_vdec.h"
 #include "gpu/sync_classifier.h"
 #include "gpu/tegra_regs.h"
@@ -49,21 +54,17 @@
 #include "platform/memory_account.h"
 #include "platform/shader_reserve.h"
 #include "shader/geometry_link.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_registry.h"
+#include "host/native_test_program.h"
+#include "shader/descriptor_plan.h"
+#include "shader/heap_access.h"
+#include "gpu/bindless_demand.h"
 #include "shader/pending_records.h"
 #include "shader/spirv_prewarm.h"
 #include "shader/spirv_builder.h"
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
-#include "shader_recompiler/environment.h"
-#include "shader_recompiler/frontend/ampere/lower_to_maxwell.h"
-#include "shader_recompiler/frontend/ir/modifiers.h"
-#include "shader_recompiler/frontend/ir/program.h"
-#include "shader_recompiler/host_translate_info.h"
-#include "shader_recompiler/ir_opt/passes.h"
-#include "shader_recompiler/object_pool.h"
-#include <sirit/sirit.h>
-#pragma GCC diagnostic pop
+#include "shader/spirv_cache.h"
+#include "shader/native/graphics.h"
+#include "shader/native/module.h"
 #include "ui/config.h"
 #include "video/nx2_vdec.h"
 #include "platform/ps5/log.h"
@@ -77,6 +78,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <random>
 #include <memory>
 #include <string>
@@ -310,6 +312,26 @@ void TestGmmuTable() {
     CHECK(ovr == 0x33338000ull, "Expected inner remap 0x33338000, got 0x%llx",
           static_cast<unsigned long long>(ovr));
 
+    // Regression: a newer explicit >=16 MiB 1:1 mapping (gpu_va == cpu_va, mem_offset == 0)
+    // added after an older explicit mapping or unmap tombstone (cpu_va == 0) MUST supersede it
+    // when replaying captured gmmu_maps in chronological order.
+    {
+        gpu::GmmuTable order_tbl;
+        constexpr uint64_t kPoolVa = 0x12e4000000ull;
+        constexpr uint64_t kPoolSz = 0x04000000ull; // 64 MiB
+        constexpr uint64_t kProbeVa = kPoolVa + 0x012d7600ull;
+        order_tbl.AddMap({kPoolVa + 0x01000000ull, 0x0900000000ull, 0x01000000ull, 10u, 0ull}, false);
+        order_tbl.AddMap({kPoolVa + 0x01000000ull, 0ull, 0x01000000ull, 10u, 0ull}, false); // unmap tombstone
+        order_tbl.AddMap({kPoolVa, kPoolVa, kPoolSz, 20u, 0ull}, false); // newer explicit 1:1 >= 16 MiB pool
+        order_tbl.BumpTlbEpoch();
+        uint64_t span = 0ull;
+        const uint64_t got = order_tbl.TranslateSpan(kProbeVa, &span);
+        CHECK(got == kProbeVa, "Newer 1:1 >=16MiB map must supersede tombstone: expected 0x%llx got 0x%llx",
+              static_cast<unsigned long long>(kProbeVa), static_cast<unsigned long long>(got));
+        CHECK(span == (kPoolVa + kPoolSz) - kProbeVa, "Unexpected span 0x%llx",
+              static_cast<unsigned long long>(span));
+    }
+
     // Concurrent multi-worker stress test (4 reader threads + 1 writer)
     std::atomic<uint32_t> conc_err{0};
     std::vector<std::thread> readers;
@@ -484,6 +506,72 @@ void TestMframeRoundTrip() {
           out.pages.size() == 1 && (out.hdr.flags & gpu::kMframePageLimit), "mframe truncation not reported");
     CHECK(!gpu::LoadMframeFromBuffer(blob.data(), blob.size() - 1, &out), "truncated stream accepted");
 
+    // An unreadable snapshot differs from a readable zero page. Exercise
+    // standalone emission, sequence hashing and a failure after hashing.
+    for (const bool delta : {false, true}) {
+        for (unsigned fail = 0; fail <= (delta ? 2u : 1u); ++fail) {
+            auto sample = in;
+            struct Reader { unsigned visit, fail; const uint8_t* page; };
+            Reader reader{0, fail, fastmem.data() + kVbCpu};
+            sample.translate_user = &reader;
+            sample.read_guest = [](const uint8_t* p, size_t n, uint8_t* dst, void* ctx) -> const uint8_t* {
+                auto& r = *static_cast<Reader*>(ctx);
+                if (p != r.page) return p;
+                std::memset(dst, 0, n);
+                return ++r.visit == r.fail ? nullptr : dst;
+            };
+            const std::vector<uint64_t> extra{kVbCpu + 65536u};
+            sample.extra_pages = &extra;
+            std::unordered_map<uint64_t, uint64_t> hashes;
+            if (delta) {
+                sample.is_delta_frame = true;
+                hashes[kVbCpu] = 1;
+                sample.delta_page_hashes = &hashes;
+            }
+            std::vector<uint8_t> wire;
+            gpu::MframeData result;
+            CHECK(gpu::CaptureMframeToBuffer(sample, &wire) &&
+                  gpu::LoadMframeFromBuffer(wire.data(), wire.size(), &result),
+                  "snapshot failure metadata lost (delta=%d visit=%u)", delta, fail);
+            CHECK(result.hdr.flags == (fail ? gpu::kMframeSnapshotReadFailed : 0u) &&
+                  result.hdr.page_count == result.pages.size() && result.pages.size() == (fail ? 4u : 7u),
+                  "incorrect snapshot coverage (delta=%d visit=%u)", delta, fail);
+            CHECK(!result.pages.empty() && result.pages.back().cpu_va == extra[0] &&
+                  !std::memcmp(result.pages.back().data, fastmem.data() + extra[0], 4096),
+                  "failure hid an adjacent snapshot group");
+            if (delta) {
+                CHECK(hashes.size() == result.pages.size() && hashes.count(kVbCpu) == (fail ? 0u : 1u),
+                      "failed snapshot was cached as zeros");
+                // A successful retry must emit exactly the previously missing pages.
+                reader.fail = 0;
+                CHECK(gpu::CaptureMframeToBuffer(sample, &wire) &&
+                      gpu::LoadMframeFromBuffer(wire.data(), wire.size(), &result) &&
+                      !result.hdr.flags && result.pages.size() == (fail ? 3u : 0u),
+                      "snapshot retry omitted or duplicated pages");
+            }
+        }
+    }
+
+    // Extended captures stream the header before the final guest read.
+    // A late failure must survive the stream decoder without inventing guest bytes.
+    for (bool fail : {false, true}) {
+        auto sample = in;
+        sample.buffers.clear();
+        sample.translate_user = &fail;
+        sample.read_guest = [](const uint8_t* p, size_t, uint8_t*, void* ctx) -> const uint8_t* {
+            return *static_cast<const bool*>(ctx) ? nullptr : p;
+        };
+        gpu::MframeStream stream;
+        CHECK(stream.Begin(sample) && stream.SaveCore(sample) && stream.Finish(), "streamed snapshot capture failed");
+        std::vector<uint8_t> wire;
+        for (const auto& chunk : stream.TakeChunks())
+            wire.insert(wire.end(), chunk.begin(), chunk.end());
+        gpu::MframeData result;
+        CHECK(gpu::LoadMframeFromBuffer(wire.data(), wire.size(), &result) && result.hdr.version == 4 &&
+              result.hdr.flags == (fail ? gpu::kMframeSnapshotReadFailed : 0u) &&
+              result.pages.size() == (fail ? 0u : 3u), "missing coverage in extended capture");
+    }
+
     // Cross two chunk boundaries with incompressible recorded vertex data.
     std::vector<uint8_t> vertices((2u << 20) + 256u);
     uint32_t seed = 12345;
@@ -600,6 +688,50 @@ void TestMframeRoundTrip() {
               "tic/tsc mframe round-trip mismatch");
         CHECK(out.tic_tsc_snaps.Empty(), "legacy mframe unexpectedly had tic/tsc snaps");
     }
+
+    // MSAA sample-count preservation + legacy padding sanitization + open_source_driver round-trip.
+    {
+        std::vector<gpu::PassBatch> mpasses = passes;
+        mpasses[0].msaa_samples = 4u;
+        gpu::MframeCaptureInput min = in;
+        min.send_chunk = nullptr;
+        min.chunk_user = nullptr;
+        min.vertex_slices.clear();
+        min.passes = &mpasses;
+        min.open_source_driver = true;
+        std::vector<uint8_t> mblob;
+        gpu::MframeData mout;
+        CHECK(gpu::CaptureMframeToBuffer(min, &mblob) && !mblob.empty(), "msaa/osdrv mframe capture failed");
+        CHECK(gpu::LoadMframeFromBuffer(mblob.data(), mblob.size(), &mout), "msaa/osdrv mframe load failed");
+        CHECK(mout.open_source_driver, "mframe open_source_driver=true lost on round-trip");
+        CHECK(!out.open_source_driver, "mframe open_source_driver=false unexpectedly set");
+        CHECK(mout.passes.size() == passes.size() && mout.passes[0].msaa_samples == 4u,
+              "mframe PassBatch::msaa_samples=4 lost on round-trip (got %u)",
+              mout.passes.empty() ? 0u : static_cast<unsigned>(mout.passes[0].msaa_samples));
+
+        // Simulate a legacy capture lacking kHasMsaaSamples (bit 25) whose PassBatch padding byte was 4.
+        const unsigned long long raw_sz = ZSTD_getFrameContentSize(mblob.data(), mblob.size());
+        CHECK(raw_sz != ZSTD_CONTENTSIZE_ERROR && raw_sz != ZSTD_CONTENTSIZE_UNKNOWN &&
+                  raw_sz >= sizeof(gpu::MframeHeader),
+              "msaa legacy test zstd size invalid");
+        std::vector<uint8_t> raw(static_cast<size_t>(raw_sz));
+        CHECK(!ZSTD_isError(ZSTD_decompress(raw.data(), raw.size(), mblob.data(), mblob.size())),
+              "msaa legacy test zstd decompress failed");
+        gpu::MframeHeader lhdr{};
+        std::memcpy(&lhdr, raw.data(), sizeof(lhdr));
+        CHECK((lhdr.flags & (1u << 25)) != 0u, "kHasMsaaSamples flag not set in fresh capture");
+        lhdr.flags &= ~(1u << 25);
+        std::memcpy(raw.data(), &lhdr, sizeof(lhdr));
+        std::vector<uint8_t> lblob(ZSTD_compressBound(raw.size()));
+        const size_t lcsz = ZSTD_compress(lblob.data(), lblob.size(), raw.data(), raw.size(), 1);
+        CHECK(!ZSTD_isError(lcsz), "msaa legacy test zstd compress failed");
+        lblob.resize(lcsz);
+        gpu::MframeData lout;
+        CHECK(gpu::LoadMframeFromBuffer(lblob.data(), lblob.size(), &lout), "legacy msaa mframe load failed");
+        CHECK(lout.passes.size() == passes.size() && lout.passes[0].msaa_samples == 1u,
+              "legacy capture PassBatch padding byte not sanitized to msaa_samples=1 (got %u)",
+              lout.passes.empty() ? 0u : static_cast<unsigned>(lout.passes[0].msaa_samples));
+    }
 }
 
 void TestGeometryPackPreservesPatchVariables() {
@@ -658,9 +790,9 @@ void TestGeometryPackPreservesPatchVariables() {
     spv.push_back(0u);
     spv.push_back(4u);
 
-    Shader::VaryingState in_state{}, out_state{};
-    for (uint32_t g : {2u, 5u, 10u}) in_state.Set(Shader::IR::Attribute::Generic0X + g * 4u, true);
-    for (uint32_t g : {1u, 3u, 9u}) out_state.Set(Shader::IR::Attribute::Generic0X + g * 4u, true);
+    shader::geometry::VaryingState in_state{}, out_state{};
+    for (uint32_t g : {2u, 5u, 10u}) in_state.Set(shader::geometry::Attribute::Generic0X + g * 4u, true);
+    for (uint32_t g : {1u, 3u, 9u}) out_state.Set(shader::geometry::Attribute::Generic0X + g * 4u, true);
 
     shader::geometry::Pack(spv, &in_state, &out_state);
 
@@ -996,7 +1128,371 @@ void TestSpirvBuilderValidation() {
             munmap(fm_raw, kMiniArena);
         }
     }
-    std::printf("  PASS (%zu SPIR-V words + SM86 LDG [UR4+0x70] regression validated cleanly)\n", words.size());
+
+    // Regression test: Fragment shaders loading 64-bit NVN2 root-table GPU pointers from
+    // c[0x18][0x08] / c[0x18][0x18] (aliased to bank 17) and dereferencing them via LDG.E.*
+    // must NEVER be misclassified as RenderAreaLayout blit shaders.
+    {
+        constexpr size_t kMiniArena = 0x20000000ull;
+        void* fm_raw = mmap(nullptr, kMiniArena, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        CHECK(fm_raw != MAP_FAILED, "mmap 512 MiB root-table test arena failed");
+        if (fm_raw != MAP_FAILED) {
+            auto* fm = static_cast<uint8_t*>(fm_raw);
+            constexpr uint64_t kVsVa = 0x10000000ull;
+            constexpr uint64_t kFsVa = 0x10001000ull;
+            uint32_t vs_hdr[32]{};
+            vs_hdr[0] = (1u << 10) | 1u; // stage=1 (VertexB), SPH type=1
+            const uint32_t vs_exit[1][4] = {
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000ea000u}, // EXIT
+            };
+            std::memcpy(fm + kVsVa, vs_hdr, sizeof(vs_hdr));
+            std::memcpy(fm + kVsVa + 128, vs_exit, sizeof(vs_exit));
+            uint32_t fs_hdr[32]{};
+            fs_hdr[0] = (5u << 10) | 1u; // stage=5 (Fragment), SPH type=1
+            fs_hdr[18] = 0xFu;           // RT0 RGBA color output enabled so R0 load stays live
+            // Variant A: ULDC.64 UR4, c[0x18][0x08] + LDG.E.64 R0, [UR4 + RZ + 0x40] + EXIT
+            const uint32_t fs_a[3][4] = {
+                {0x00047ab9u, 0x06000200u, 0x00000a00u, 0x040fc400u},
+                {0xff007981u, 0x00004004u, 0x0c1eab00u, 0x000ea800u},
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000ea000u},
+            };
+            // Variant B: ULDC.64 UR4, c[0x18][0x18] + LDG.E.U32 R0, [UR4 + RZ + 0x10] + EXIT
+            const uint32_t fs_b[3][4] = {
+                {0x00047ab9u, 0x06000600u, 0x00000a00u, 0x000fe400u},
+                {0xff007981u, 0x00001004u, 0x0c1ea900u, 0x000ea400u},
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000ea000u},
+            };
+            uint64_t root_cb[8] = {
+                0x10100000ull, 0x10110000ull, 0x10120000ull, 0x10130000ull,
+                0x10140000ull, 0x10150000ull, 0x10160000ull, 0x10170000ull,
+            };
+            auto trans = [](uint64_t gva, void*) -> uint64_t {
+                return (gva >= 0x10000000ull && gva < 0x18000000ull) ? gva : 0ull;
+            };
+            const uint32_t (*variants[2])[4] = {fs_a, fs_b};
+            for (int v = 0; v < 2; ++v) {
+                std::memset(fm + kFsVa, 0, 256);
+                std::memcpy(fm + kFsVa, fs_hdr, sizeof(fs_hdr));
+                std::memcpy(fm + kFsVa + 128, variants[v], 3 * 16);
+                shader::ShaderEnvContext env{};
+                env.fastmem_base = fm;
+                env.translate_va = trans;
+                env.is_proprietary_driver = true;
+                env.cbuf_ptrs[1][17] = reinterpret_cast<const uint8_t*>(root_cb);
+                env.cbuf_sizes[1][17] = sizeof(root_cb);
+                const auto out = shader::CompileSwitch2GraphicsPairToSpirv(fm, kVsVa, kVsVa, kFsVa, kFsVa, &env);
+                CHECK(out.ok, "FS root-table c[0x18] LDG variant %d failed: %s", v, out.error);
+                if (out.ok) {
+                    CHECK(!out.uses_render_area, "FS root-table c[0x18] variant %d misclassified as blit", v);
+                    bool has_cb17_ssbo = false;
+                    for (const auto& b : out.bindings) {
+                        if (b.type == 1u && b.cbuf_index == 17u) has_cb17_ssbo = true;
+                    }
+                    CHECK(has_cb17_ssbo, "FS root-table c[0x18] variant %d missing cbuf 17 SSBO binding", v);
+                    std::string spv_err;
+                    CHECK(ValidateSpirv(out.fs_spirv, &spv_err),
+                          "FS root-table c[0x18] variant %d invalid SPIR-V: %s", v, spv_err.c_str());
+                }
+            }
+            munmap(fm_raw, kMiniArena);
+        }
+    }
+    // Regression test: Fragment shaders reading c[0x18][0x0] via IMAD.MOV + integer bitmask
+    // (LOP3.LUT) must NOT be misclassified as RenderAreaLayout blit shaders, while float
+    // RenderAreaLayout blits and Fragment IADD3 dither-bias reads at 0x10/0x14/0x18 remain classified.
+    {
+        constexpr size_t kMiniArena = 0x20000000ull;
+        void* fm_raw = mmap(nullptr, kMiniArena, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        CHECK(fm_raw != MAP_FAILED, "mmap 512 MiB blit-classifier test arena failed");
+        if (fm_raw != MAP_FAILED) {
+            auto* fm = static_cast<uint8_t*>(fm_raw);
+            constexpr uint64_t kVsVa = 0x10000000ull;
+            constexpr uint64_t kFsVa = 0x10001000ull;
+            auto put_bits = [](uint32_t w[4], unsigned pos, unsigned len, uint32_t val) {
+                const uint32_t mask = (len == 32u) ? 0xFFFFFFFFu : ((1u << len) - 1u);
+                val &= mask;
+                const unsigned idx = pos / 32u, sh = pos % 32u;
+                w[idx] |= (val << sh);
+                if (sh + len > 32u) w[idx + 1u] |= (val >> (32u - sh));
+            };
+            auto mk_insn = [&](uint32_t opc, uint32_t guard, uint32_t dst, uint32_t a) {
+                struct Insn { uint32_t w[4]{}; } r{};
+                put_bits(r.w, 0, 12, opc);
+                put_bits(r.w, 12, 4, guard);
+                put_bits(r.w, 16, 8, dst);
+                put_bits(r.w, 24, 8, a);
+                return r;
+            };
+            uint32_t vs_hdr[32]{};
+            vs_hdr[0] = (1u << 10) | 1u;
+            const uint32_t vs_exit[4] = {0x0000794du, 0x00000000u, 0x03800000u, 0x000ea000u};
+            std::memcpy(fm + kVsVa, vs_hdr, sizeof(vs_hdr));
+            std::memcpy(fm + kVsVa + 128, vs_exit, sizeof(vs_exit));
+
+            uint32_t fs_hdr[32]{};
+            fs_hdr[0] = (5u << 10) | 1u;
+            fs_hdr[18] = 0xFu; // RT0 RGBA out
+            uint32_t root_cb[16] = {6u, 0u, 0u, 0u, 0x3a088889u, 0x3a888889u, 0u, 0u};
+            auto trans = [](uint64_t gva, void*) -> uint64_t {
+                return (gva >= 0x10000000ull && gva < 0x18000000ull) ? gva : 0ull;
+            };
+
+            // Case 0: IMAD.MOV R8, RZ, RZ, c[0x18][0x0] + LOP3.LUT R0, R8, 6, RZ, 0xc0 + EXIT (MUST NOT be blit!)
+            auto i_imad_mov = mk_insn(0x624u, 7u, 8u, 255u);
+            put_bits(i_imad_mov.w, 38, 16, 0x0u);
+            put_bits(i_imad_mov.w, 54, 5, 24u);
+            put_bits(i_imad_mov.w, 64, 8, 255u);
+            auto i_lop3 = mk_insn(0x812u, 7u, 0u, 8u);
+            i_lop3.w[1] = 6u;
+            put_bits(i_lop3.w, 64, 8, 255u);
+            put_bits(i_lop3.w, 72, 8, 0xc0u);
+            put_bits(i_lop3.w, 81, 3, 7u);
+            put_bits(i_lop3.w, 87, 4, 7u);
+            const uint32_t exit_w[4] = {0x0000794du, 0x00000000u, 0x03800000u, 0x000ea000u};
+            {
+                std::memset(fm + kFsVa, 0, 256);
+                std::memcpy(fm + kFsVa, fs_hdr, sizeof(fs_hdr));
+                std::memcpy(fm + kFsVa + 128, i_imad_mov.w, 16);
+                std::memcpy(fm + kFsVa + 144, i_lop3.w, 16);
+                std::memcpy(fm + kFsVa + 160, exit_w, 16);
+                shader::ShaderEnvContext env{};
+                env.fastmem_base = fm;
+                env.translate_va = trans;
+                env.is_proprietary_driver = true;
+                env.cbuf_ptrs[1][17] = reinterpret_cast<const uint8_t*>(root_cb);
+                env.cbuf_sizes[1][17] = sizeof(root_cb);
+                const auto out = shader::CompileSwitch2GraphicsPairToSpirv(fm, kVsVa, kVsVa, kFsVa, kFsVa, &env);
+                CHECK(out.ok, "FS root-table IMAD.MOV+LOP3 failed: %s", out.error);
+                if (out.ok) {
+                    CHECK(!out.uses_render_area, "FS root-table IMAD.MOV+LOP3 misclassified as RenderAreaLayout blit");
+                    bool has_cb17_ubo = false;
+                    for (const auto& b : out.bindings) {
+                        if (b.type == 0u && b.cbuf_index == 17u) has_cb17_ubo = true;
+                    }
+                    CHECK(has_cb17_ubo, "FS root-table IMAD.MOV+LOP3 missing cbuf 17 UBO binding");
+                    std::string spv_err;
+                    CHECK(ValidateSpirv(out.fs_spirv, &spv_err),
+                          "FS root-table IMAD.MOV+LOP3 invalid SPIR-V: %s", spv_err.c_str());
+                }
+            }
+
+            // Case 1: Float blit FMUL R0, R0, c[0x18][0x0] + EXIT (MUST remain RenderAreaLayout blit!)
+            auto i_fmul = mk_insn(0xa20u, 7u, 0u, 0u);
+            put_bits(i_fmul.w, 38, 16, 0x0u);
+            put_bits(i_fmul.w, 54, 5, 24u);
+            {
+                std::memset(fm + kFsVa, 0, 256);
+                std::memcpy(fm + kFsVa, fs_hdr, sizeof(fs_hdr));
+                std::memcpy(fm + kFsVa + 128, i_fmul.w, 16);
+                std::memcpy(fm + kFsVa + 144, exit_w, 16);
+                shader::ShaderEnvContext env{};
+                env.fastmem_base = fm;
+                env.translate_va = trans;
+                env.is_proprietary_driver = true;
+                env.cbuf_ptrs[1][17] = reinterpret_cast<const uint8_t*>(root_cb);
+                env.cbuf_sizes[1][17] = sizeof(root_cb);
+                const auto out = shader::CompileSwitch2GraphicsPairToSpirv(fm, kVsVa, kVsVa, kFsVa, kFsVa, &env);
+                CHECK(out.ok, "FS float blit FMUL failed: %s", out.error);
+                if (out.ok) {
+                    CHECK(out.uses_render_area, "FS float blit FMUL lost uses_render_area");
+                    std::string spv_err;
+                    CHECK(ValidateSpirv(out.fs_spirv, &spv_err),
+                          "FS float blit FMUL invalid SPIR-V: %s", spv_err.c_str());
+                }
+            }
+
+            // Case 2: Fragment IADD3 dither-bias read at c[0x18][0x10] alongside float blit FMUL (MUST remain blit!)
+            auto i_iadd3 = mk_insn(0x610u, 7u, 1u, 0u);
+            put_bits(i_iadd3.w, 38, 16, 0x10u);
+            put_bits(i_iadd3.w, 54, 5, 24u);
+            put_bits(i_iadd3.w, 64, 8, 255u);
+            put_bits(i_iadd3.w, 77, 4, 7u);
+            put_bits(i_iadd3.w, 81, 3, 7u);
+            put_bits(i_iadd3.w, 84, 3, 7u);
+            put_bits(i_iadd3.w, 87, 4, 7u);
+            {
+                std::memset(fm + kFsVa, 0, 256);
+                std::memcpy(fm + kFsVa, fs_hdr, sizeof(fs_hdr));
+                std::memcpy(fm + kFsVa + 128, i_fmul.w, 16);
+                std::memcpy(fm + kFsVa + 144, i_iadd3.w, 16);
+                std::memcpy(fm + kFsVa + 160, exit_w, 16);
+                shader::ShaderEnvContext env{};
+                env.fastmem_base = fm;
+                env.translate_va = trans;
+                env.is_proprietary_driver = true;
+                env.cbuf_ptrs[1][17] = reinterpret_cast<const uint8_t*>(root_cb);
+                env.cbuf_sizes[1][17] = sizeof(root_cb);
+                const auto out = shader::CompileSwitch2GraphicsPairToSpirv(fm, kVsVa, kVsVa, kFsVa, kFsVa, &env);
+                CHECK(out.ok, "FS dither IADD3 failed: %s", out.error);
+                if (out.ok) {
+                    CHECK(out.uses_render_area, "FS dither IADD3 at c[0x18][0x10] lost uses_render_area");
+                    std::string spv_err;
+                    CHECK(ValidateSpirv(out.fs_spirv, &spv_err),
+                          "FS dither IADD3 invalid SPIR-V: %s", spv_err.c_str());
+                }
+            }
+
+            // Regression test: IR-detected compute BatchTransferSpec (positive & perturbed-negative).
+            {
+                constexpr uint64_t kCsVa = 0x10002000ull;
+                std::vector<uint32_t> code;
+                auto emit = [&](const auto& insn) {
+                    for (int k = 0; k < 4; ++k) code.push_back(insn.w[k]);
+                };
+                auto emit_s2r = [&](uint32_t dst, uint32_t sr) {
+                    auto x = mk_insn(0x919u, 7u, dst, 0u);
+                    put_bits(x.w, 72, 8, sr);
+                    emit(x);
+                };
+                auto emit_imul_imm = [&](uint32_t dst, uint32_t a, uint32_t imm) {
+                    auto x = mk_insn(0x824u, 7u, dst, a);
+                    x.w[1] = imm;
+                    put_bits(x.w, 64, 8, 255u);
+                    put_bits(x.w, 81, 3, 7u);
+                    put_bits(x.w, 87, 4, 7u);
+                    emit(x);
+                };
+                auto emit_imad_wide_imm = [&](uint32_t dst, uint32_t a, uint32_t imm, uint32_t c_lo) {
+                    auto x = mk_insn(0x825u, 7u, dst, a);
+                    x.w[1] = imm;
+                    put_bits(x.w, 64, 8, c_lo);
+                    put_bits(x.w, 81, 3, 7u);
+                    put_bits(x.w, 87, 4, 7u);
+                    emit(x);
+                };
+                auto emit_ldc = [&](uint32_t dst, uint32_t a, uint32_t bank, uint32_t off, uint32_t kind) {
+                    auto x = mk_insn(0xb82u, 7u, dst, a);
+                    put_bits(x.w, 38, 16, off);
+                    put_bits(x.w, 54, 5, bank);
+                    put_bits(x.w, 73, 3, kind);
+                    emit(x);
+                };
+                auto emit_lop3_imm = [&](uint32_t dst, uint32_t a, uint32_t imm, uint32_t lut, uint32_t p_dst) {
+                    auto x = mk_insn(0x812u, 7u, dst, a);
+                    x.w[1] = imm;
+                    put_bits(x.w, 64, 8, 255u);
+                    put_bits(x.w, 72, 8, lut);
+                    put_bits(x.w, 80, 1, 1u); // AND with PT (7) -> exact Test(result)
+                    put_bits(x.w, 81, 3, p_dst);
+                    put_bits(x.w, 87, 4, 7u);
+                    emit(x);
+                };
+                auto emit_isetp_lt = [&](uint32_t p_dst, uint32_t a, uint32_t b) {
+                    auto x = mk_insn(0x20cu, 7u, 0u, a);
+                    put_bits(x.w, 32, 8, b);
+                    put_bits(x.w, 68, 4, 7u);
+                    put_bits(x.w, 74, 2, 0u); // AND
+                    put_bits(x.w, 76, 3, 1u); // LT
+                    put_bits(x.w, 81, 3, p_dst);
+                    put_bits(x.w, 84, 3, 7u);
+                    put_bits(x.w, 87, 4, 7u);
+                    emit(x);
+                };
+                auto emit_sel = [&](uint32_t dst, uint32_t a, uint32_t b, uint32_t pred) {
+                    auto x = mk_insn(0x207u, 7u, dst, a);
+                    put_bits(x.w, 32, 8, b);
+                    put_bits(x.w, 87, 4, pred);
+                    emit(x);
+                };
+                auto emit_ldg = [&](uint32_t guard, uint32_t dst, uint32_t a, uint32_t kind) {
+                    auto x = mk_insn(0x381u, guard, dst, a);
+                    put_bits(x.w, 64, 4, 7u);
+                    put_bits(x.w, 73, 3, kind);
+                    emit(x);
+                };
+                auto emit_stg = [&](uint32_t guard, uint32_t a, uint32_t b, uint32_t kind, uint32_t off) {
+                    auto x = mk_insn(0x386u, guard, 0u, a);
+                    put_bits(x.w, 32, 8, b);
+                    put_bits(x.w, 40, 24, off);
+                    put_bits(x.w, 73, 3, kind);
+                    emit(x);
+                };
+                auto emit_iadd_imm = [&](uint32_t dst, uint32_t a, uint32_t imm) {
+                    auto x = mk_insn(0x810u, 7u, dst, a);
+                    x.w[1] = imm;
+                    put_bits(x.w, 64, 8, 255u);
+                    put_bits(x.w, 77, 4, 7u);
+                    put_bits(x.w, 81, 3, 7u);
+                    put_bits(x.w, 84, 3, 7u);
+                    put_bits(x.w, 87, 4, 7u);
+                    emit(x);
+                };
+
+                auto build_bt_cs = [&](bool perturb_store) {
+                    code.clear();
+                    emit_s2r(0u, 0x25u);               // R0 = wg.x
+                    emit_s2r(1u, 0x21u);               // R1 = lid.x
+                    emit_imul_imm(2u, 0u, 32u);        // R2 = wg.x * 32
+                    emit_ldc(4u, 2u, 3u, 0u, 5u);      // R4:R5 = dst64 @ c[3][R2+0]
+                    emit_ldc(6u, 2u, 3u, 8u, 5u);      // R6:R7 = src64 @ c[3][R2+8]
+                    emit_ldc(8u, 2u, 3u, 16u, 4u);     // R8 = count @ c[3][R2+16]
+                    emit_ldc(9u, 2u, 3u, 20u, 4u);     // R9 = op @ c[3][R2+20]
+                    emit_lop3_imm(255u, 9u, 1u, 0xc0u, 0u);  // P0 = (op & 1) != 0 (vec16)
+                    emit_lop3_imm(255u, 9u, 2u, 0xc0u, 1u);  // P1 = (op & 2) != 0 (fill)
+                    emit_lop3_imm(255u, 9u, 0x30u, 0xc0u, 2u); // P2 = (op & 0x30) != 0 (tail)
+                    emit_isetp_lt(3u, 1u, 8u);         // P3 = lid.x < count
+                    // 16B path (P0): dst + lid*16, src + lid*16
+                    emit_imad_wide_imm(10u, 1u, 16u, 4u);
+                    emit_imad_wide_imm(12u, 1u, 16u, 6u);
+                    emit_ldg(7u, 16u, 12u, 4u);        // R16 = load(src + lid*16)
+                    if (perturb_store) emit_iadd_imm(16u, 16u, 1u);
+                    emit_sel(16u, 6u, 16u, 1u);        // R16 = P1 ? src_lo : R16
+                    emit_stg(3u, 10u, 16u, 4u, 12u);   // store @ dst+lid*16+12 (vec16 width marker)
+                    // 4B path: dst + lid*4, src + lid*4
+                    emit_imad_wide_imm(14u, 1u, 4u, 4u);
+                    emit_imad_wide_imm(18u, 1u, 4u, 6u);
+                    emit_ldg(7u, 20u, 18u, 4u);
+                    emit_sel(20u, 6u, 20u, 1u);
+                    emit_stg(2u, 14u, 20u, 4u, 0u);    // guarded by P2 so op&0x30 stays live
+                    const uint32_t cs_exit[4] = {0x0000794du, 0x00000000u, 0x03800000u, 0x000ea000u};
+                    for (int k = 0; k < 4; ++k) code.push_back(cs_exit[k]);
+                };
+
+                for (int neg = 0; neg < 2; ++neg) {
+                    build_bt_cs(neg == 1);
+                    std::memset(fm + kCsVa, 0, 1024);
+                    std::memcpy(fm + kCsVa, code.data(), code.size() * 4u);
+                    shader::ShaderEnvContext env{};
+                    env.fastmem_base = fm;
+                    env.translate_va = trans;
+                    env.workgroup_size[0] = 128u;
+                    env.workgroup_size[1] = 1u;
+                    env.workgroup_size[2] = 1u;
+                    env.is_proprietary_driver = true;
+                    const auto out = shader::CompileSwitch2ComputeToSpirv(fm, kCsVa, kCsVa, &env);
+                    CHECK(out.ok, "BatchTransfer synthetic CS (neg=%d) failed: %s", neg, out.error);
+                    if (out.ok) {
+                        std::string spv_err;
+                        CHECK(ValidateSpirv(out.spirv, &spv_err),
+                              "BatchTransfer synthetic CS (neg=%d) invalid SPIR-V: %s", neg, spv_err.c_str());
+                        if (neg == 0) {
+                            CHECK(out.batch_transfer.valid, "BatchTransfer synthetic CS was not detected");
+                            CHECK(out.batch_transfer.base_cbuf == 3u && out.batch_transfer.overflow_cbuf == 0xFFu &&
+                                  out.batch_transfer.stride_bytes == 32u &&
+                                  out.batch_transfer.dst_offset == 0u && out.batch_transfer.src_offset == 8u &&
+                                  out.batch_transfer.count_offset == 16u && out.batch_transfer.op_offset == 20u &&
+                                  out.batch_transfer.vec_bit == 0u && out.batch_transfer.fill_bit == 1u &&
+                                  out.batch_transfer.tail_mask == 0x30u && out.batch_transfer.tail_shift == 4u,
+                                  "BatchTransfer synthetic CS field mismatch: base=%u ovf=%u stride=%u dst=%u src=%u cnt=%u op=%u vec=%u fill=%u tail=0x%x sh=%u",
+                                  out.batch_transfer.base_cbuf, out.batch_transfer.overflow_cbuf,
+                                  out.batch_transfer.stride_bytes,
+                                  out.batch_transfer.dst_offset, out.batch_transfer.src_offset,
+                                  out.batch_transfer.count_offset, out.batch_transfer.op_offset,
+                                  out.batch_transfer.vec_bit, out.batch_transfer.fill_bit,
+                                  out.batch_transfer.tail_mask, out.batch_transfer.tail_shift);
+                        } else {
+                            CHECK(!out.batch_transfer.valid,
+                                  "Perturbed BatchTransfer synthetic CS was falsely detected as pure copy/fill");
+                        }
+                    }
+                }
+            }
+            munmap(fm_raw, kMiniArena);
+        }
+    }
+    std::printf("  PASS (%zu SPIR-V words + SM86 LDG [UR4+0x70] & root-table c[0x18] & BatchTransfer regressions validated cleanly)\n", words.size());
 }
 
 void TestMframeShaderSweep(const char* mframe_path) {
@@ -1815,221 +2311,1182 @@ void TestNupArchiveAndRomFs() {
 }
 
 void TestPhase2ShaderRecompilerPorts() {
-    std::printf("[TEST] Phase 2 SM86 shader_recompiler ports (AL2P, TEX 5-op, SGXT, FSEL, FRND.F16, I2F, SHF.W.HI, F2I, const-prop)...\n");
-    using Shader::Ampere::Instruction;
-    using Shader::Ampere::LowerToMaxwell;
+    std::printf("[TEST] Phase 2 SM86 native compiler (FSEL, SGXT, FRND.F16, I2F, SHF, F2I, CALL/RET, barriers, bindless cbuf, atomics)...\n");
+    struct Instruction { uint32_t words[4]; };
 
     constexpr Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
     constexpr Instruction kNop{{0x00007918u, 0u, 0u, 0u}};
 
-    // #3340: AL2P R16, R7, 0xbc + ALD.PHYS + AST.PHYS
-    {
-        constexpr Instruction kAl2p{{0x07107920u, 0x0000bc00u, 0u, 0x000e3000u}};
-        const auto lowered = LowerToMaxwell(std::array{kAl2p, kExit});
-        CHECK(static_cast<bool>(lowered), "AL2P lower failed: %.*s", static_cast<int>(lowered.error.size()), lowered.error.data());
-        if (lowered) {
-            CHECK(lowered.instructions.size() == 2u &&
-                      lowered.instructions[0] == (0xefa0000000070000ull | 16ull | (7ull << 8) | (0xbcull << 20)),
-                  "AL2P lowered word mismatch: 0x%016llx",
-                  static_cast<unsigned long long>(lowered.instructions[0]));
-        }
-        // ALD.PHYS R4, a[R16 + 0], RZ (4 components; AL2P already added offset into R16)
-        constexpr Instruction kAldPhys{{0x7321u | (4u << 16) | (16u << 24), 0xffu,
-                                        (3u << 10) | (1u << 13), 0u}};
-        const auto ald_ok = LowerToMaxwell(std::array{kAl2p, kAldPhys, kExit});
-        CHECK(static_cast<bool>(ald_ok), "ALD.PHYS lower failed: %.*s", static_cast<int>(ald_ok.error.size()), ald_ok.error.data());
-    }
-
-    // #3342: closing self-branch after predicated exit, uniform FSEL (0xc08), RED.E U32/U64,
-    // 5-operand TEX.LL.DC.ARRAY_2D + uniform-bank guard, and register SGXT (0x21a)
-    {
-        constexpr Instruction kPredExit{{0x094du, 0u, 0x03800000u, 0u}};
-        constexpr Instruction kLoopBack{{0x7947u, 0xffffffd0u, 0x0383ffffu, 0u}};
-        constexpr Instruction kSelfBranch{{0x7947u, 0xfffffff0u, 0x0383ffffu, 0u}};
-        const auto loop_ok = LowerToMaxwell(std::array{kNop, kPredExit, kLoopBack, kSelfBranch, kNop});
-        CHECK(static_cast<bool>(loop_ok) && loop_ok.source_size == 4u * sizeof(Instruction),
-              "closing self-branch capture failed: %.*s (sz=%u)", static_cast<int>(loop_ok.error.size()), loop_ok.error.data(), loop_ok.source_size);
-
-        constexpr Instruction kFselUr{{0x20207c08u, 0x00000005u, 0x08800000u, 0x000fca00u}};
-        const auto fsel_ok = LowerToMaxwell(std::array{kFselUr, kExit});
-        CHECK(static_cast<bool>(fsel_ok), "FSEL uniform 0xc08 failed: %.*s", static_cast<int>(fsel_ok.error.size()), fsel_ok.error.data());
-
-        constexpr Instruction kRedU32Rz{{0x0cff798eu, 0x000000ffu, 0x0190e100u, 0x000fea00u}};
-        constexpr Instruction kRedU64Rz{{0x0cff798eu, 0x000000ffu, 0x0010e500u, 0x000fea00u}};
-        CHECK(static_cast<bool>(LowerToMaxwell(std::array{kRedU32Rz, kExit})), "RED.E.U32 RZ failed");
-        CHECK(!static_cast<bool>(LowerToMaxwell(std::array{kRedU64Rz, kExit})), "RED.E.U64 RZ must reject");
-
-        auto make_tex5 = [](uint32_t rb) {
-            return Instruction{{0x04007b60u, 0xa0000000u | rb, 0x010e41ffu, 0x000fea00u}};
+    auto compile_cs = [](const Instruction* insns, size_t count, const char* label,
+                         uint32_t wg_x = 32u, uint32_t wg_y = 1u, uint32_t wg_z = 1u,
+                         uint32_t smem = 0x1000u) -> shader::Switch2SpirvOutput {
+        shader::ShaderEnvContext env{};
+        env.workgroup_size[0] = wg_x;
+        env.workgroup_size[1] = wg_y;
+        env.workgroup_size[2] = wg_z;
+        env.shared_mem_size = smem;
+        const shader::ProgramView view{
+            reinterpret_cast<const uint8_t*>(insns),
+            count * sizeof(Instruction),
+            0x10000000ull,
+            shader::ProgramIsa::Sm86,
+            shader::ProgramStage::Compute,
         };
-        CHECK(static_cast<bool>(LowerToMaxwell(std::array{kFselUr, make_tex5(214u), kExit})),
-              "5-operand TEX.LL.DC.ARRAY_2D (Rb=214) failed");
-        CHECK(!static_cast<bool>(LowerToMaxwell(std::array{kFselUr, make_tex5(215u), kExit})),
-              "5-operand TEX.LL.DC.ARRAY_2D (Rb=215 colliding with UR0) must reject");
+        auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "%s: native compile failed: %s", label, out.error);
+        if (out.ok) {
+            std::string serr;
+            CHECK(ValidateSpirv(out.spirv, &serr), "%s: SPIR-V invalid: %s", label, serr.c_str());
+        }
+        return out;
+    };
 
-        constexpr Instruction kSgxt{{0x1510721au, 16u, 0u, 0u}};
-        CHECK(static_cast<bool>(LowerToMaxwell(std::array{kSgxt, kExit})), "SGXT 0x21a failed");
-    }
-
-    // #3362: FRND.F16 floor/ceil
+    // SGXT (0x21a), FRND.F16 RM/RP (0x307), I2F (0x306) H0/H1/U16.RZ/U32.RZ,
+    // SHF (0x819/0x419/0x219), USHF (0x899), BMSK (0x21b), F2I (0x305), F2F (0x304),
+    // FMUL (0x220), F2FP (0x23e), FSEL (0xc08/0x208), BRA.U (0x547)
     {
+        constexpr Instruction kFsel{{0x20207208u, 0x00000005u, 0x07800000u, 0x000fca00u}};
+        constexpr Instruction kSgxt{{0x1510721au, 16u, 0u, 0u}};
         constexpr Instruction kFloorF16{{0x000e7307u, 0x00000006u, 0x00104800u, 0x001e3000u}};
         constexpr Instruction kCeilF16{{0x000e7307u, 0x00000006u, 0x00108800u, 0x001e3000u}};
-        CHECK(static_cast<bool>(LowerToMaxwell(std::array{kFloorF16, kCeilF16, kExit})),
-              "FRND.F16 RM/RP lowering failed");
-    }
-
-    // #3376: I2F.F16.U16 (.H0 and .H1)
-    {
         constexpr Instruction kI2fH0{{0x00287306u, 0x00000028u, 0x00100800u, 0x000fe200u}};
         constexpr Instruction kI2fH1{{0x00287306u, 0x10000028u, 0x00100800u, 0x000fe200u}};
-        const auto l0 = LowerToMaxwell(std::array{kI2fH0, kExit});
-        const auto l1 = LowerToMaxwell(std::array{kI2fH1, kExit});
-        CHECK(static_cast<bool>(l0) && l0.instructions[0] == 0x5cb8000002870528ull, "I2F.F16.U16 .H0 mismatch");
-        CHECK(static_cast<bool>(l1) && l1.instructions[0] == 0x5cb8040002870528ull, "I2F.F16.U16 .H1 mismatch");
-    }
-
-    // #3484: SHF.R.U32.W.HI wrap & clamp + end-to-end SPIR-V validation (also hits #2991 & #3468)
-    {
+        constexpr Instruction kI2fF32U16Rz{{0x00307306u, 0x00000028u, 0x0010d000u, 0x000e2200u}};
+        constexpr Instruction kI2fF32U32Rz{{0x00307306u, 0x00000028u, 0x0020d000u, 0x000e2200u}};
         constexpr Instruction kShfWrap{{0xff0c7819u, 33u, 0x00011e0cu, 0x008fc800u}};
         constexpr Instruction kShfClamp{{0xff0c7819u, 32u, 0x0001160cu, 0x008fc800u}};
-        const auto lw = LowerToMaxwell(std::array{kShfWrap, kExit});
-        const auto lc = LowerToMaxwell(std::array{kShfClamp, kExit});
-        CHECK(static_cast<bool>(lw) && lw.instructions[0] == 0x3828000000170c0cull, "SHF.R.U32.W.HI wrap mismatch");
-        CHECK(static_cast<bool>(lc) && lc.instructions[0] == 0x3828000002070c0cull, "SHF.R.U32.W.HI clamp mismatch");
+        constexpr Instruction kShfR419{{0xff067419u, 0x0000000au, 0x00011e05u, 0x000fc200u}};
+        constexpr Instruction kShfLS32{{0x00007819u, 0x00000002u, 0x00000cffu, 0x000fc800u}};
+        constexpr Instruction kShfLU64{{0x060d7819u, 0x00000005u, 0x00000affu, 0x000fc400u}};
+        constexpr Instruction kShfLU64Hi{{0x060d7819u, 0x00000025u, 0x00000affu, 0x000fc400u}};
+        constexpr Instruction kUshfLS32W{{0x00017899u, 0x00000004u, 0x08000c3fu, 0x001fc200u}};
+        constexpr Instruction kF2iF32NonNtz{{0x00037305u, 0x00000003u, 0x0021d100u, 0x001e0200u}};
+        constexpr Instruction kF2iF16NonNtz{{0x00027305u, 0x00000001u, 0x0010d100u, 0x001e0200u}};
+        constexpr Instruction kShfLU64Hi35{{0x02077819u, 0x00000023u, 0x00010affu, 0x000fc200u}};
+        constexpr Instruction kShfLS32Reg{{0x02037219u, 0x00000003u, 0x00000cffu, 0x003fc600u}};
+        constexpr Instruction kBmskWrap{{0x0609721bu, 0x00000007u, 0x00000800u, 0x000fc200u}};
+        constexpr Instruction kF2fF32F16H1{{0x00027304u, 0x10000001u, 0x00101000u, 0x001e0200u}};
+        constexpr Instruction kFmulDnz{{0x04037220u, 0x00000003u, 0x004010ffu, 0x003fca00u}};
+        constexpr Instruction kF2fpRz{{0x0303723eu, 0x00000002u, 0x000180ffu, 0x003fc400u}};
+        constexpr Instruction kBraUZero{{0x08007547u, 0x00000001u, 0x0b800000u, 0x003fc200u}};
 
-        // Compile an SM86 compute shader exercising SHF.R.S32 by >=32 (#2991) + FRND.F16 + I2F + EXIT -> spirv-val!
-        constexpr size_t kArenaSz = 0x20000000ull;
-        void* fm_raw = mmap(nullptr, kArenaSz, PROT_READ | PROT_WRITE,
-                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        CHECK(fm_raw != MAP_FAILED, "mmap SM86 test arena failed");
-        if (fm_raw != MAP_FAILED) {
-            auto* fm = static_cast<uint8_t*>(fm_raw);
-            constexpr uint64_t kCsVa = 0x10000000ull;
-            // MOV R12, 0x80000001; SHF.R.U32.C.HI R12, RZ, 32, R12 (#3484+#2991 const prop >=32);
-            // I2F.F16.U16 R6, R12; FRND.F16.RM R14, R6; EXIT
-            const Instruction prog[] = {
-                {{0x000c7802u, 0x80000001u, 0x00000f00u, 0x000fe200u}},
-                {{0xff0c7819u, 32u, 0x0001160cu, 0x008fc800u}},
-                {{0x00067306u, 0x0000000cu, 0x00100800u, 0x000fe200u}},
-                {{0x000e7307u, 0x00000006u, 0x00104800u, 0x001e3000u}},
-                kExit,
-            };
-            std::memcpy(fm + kCsVa, prog, sizeof(prog));
-            shader::ShaderEnvContext env{};
-            env.fastmem_base = fm;
-            env.translate_va = [](uint64_t gva, void*) -> uint64_t {
-                return (gva >= 0x10000000ull && gva < 0x18000000ull) ? gva : 0ull;
-            };
-            env.workgroup_size[0] = 32u;
-            env.workgroup_size[1] = 1u;
-            env.workgroup_size[2] = 1u;
-            const auto out = shader::CompileSwitch2ComputeToSpirv(fm, kCsVa, kCsVa, &env);
-            CHECK(out.ok, "SM86 Phase 2 SPIR-V compile failed: %s", out.error);
-            if (out.ok) {
-                std::string serr;
-                CHECK(ValidateSpirv(out.spirv, &serr), "SM86 Phase 2 SPIR-V invalid: %s", serr.c_str());
-            }
-            // Verify SM86 WARPSYNC (0x948/0x348), BSYNC (0x941), and BREAK (0x942) barrier lowering:
-            // - WARPSYNC emits BAR.SYNC 0 in single-warp compute mode without explicit BAR.SYNC, no-op otherwise.
-            // - BSYNC emits BAR.SYNC 0 in single-warp compute mode when shared memory is accessed and no explicit
-            //   BAR.SYNC is present; no-op in non-compute, multi-warp, or explicit-BAR.SYNC shaders.
-            // - BREAK remains a no-op even in single-warp compute mode with shared memory.
-            {
-                constexpr Instruction kWarpsyncImm{{0x00007948u, 0xffffffffu, 0x03800000u, 0x000fe200u}};
-                constexpr Instruction kWarpsyncReg{{0x00007348u, 0x00000000u, 0x00000000u, 0x000fe200u}};
-                constexpr Instruction kBsyncB0{{0x00007941u, 0x00000000u, 0x03800000u, 0x000fea00u}};
-                constexpr Instruction kBreakB0{{0x00007942u, 0x00000000u, 0x03800000u, 0x000fe200u}};
-                constexpr Instruction kBarSyncAmpere{{0x00007b1du, 0x00000000u, 0x00000000u, 0x000fe200u}};
-                constexpr Instruction kStsRz{{0xff007388u, 0x000000ffu, 0x00000800u, 0x000fe200u}};
-                constexpr Instruction kLdsR3{{0xff037984u, 0x00000000u, 0x00000800u, 0x000e2200u}};
-                constexpr uint64_t kBarSync0 = 0xf0a8000000000000ull | (1ull << 43) | (1ull << 44) | (7ull << 39);
-                constexpr uint64_t kMembarCta = 0xef98000000000000ull;
-                const auto count_bars = [&](const Shader::Ampere::LoweredProgram& p) {
-                    size_t n = 0;
-                    for (uint64_t ins : p.instructions) {
-                        if ((ins & ~(0xfull << 16)) == kBarSync0) ++n;
-                    }
-                    return n;
-                };
-                const auto count_membars = [&](const Shader::Ampere::LoweredProgram& p) {
-                    size_t n = 0;
-                    for (uint64_t ins : p.instructions) {
-                        if ((ins & ~(0xfull << 16)) == kMembarCta) ++n;
-                    }
-                    return n;
-                };
-                Shader::Ampere::LoweringOptions gfx_opts{};
-                Shader::Ampere::LoweringOptions cs_mw_opts{};
-                cs_mw_opts.compute = true;
-                Shader::Ampere::LoweringOptions cs_sw_opts{};
-                cs_sw_opts.compute = true;
-                cs_sw_opts.single_warp = true;
+        const Instruction alu_prog[] = {
+            kFsel, kSgxt, kFloorF16, kCeilF16,
+            kI2fH0, kI2fH1, kI2fF32U16Rz, kI2fF32U32Rz,
+            kShfWrap, kShfClamp, kShfR419, kShfLS32, kShfLU64, kShfLU64Hi,
+            kUshfLS32W, kF2iF32NonNtz, kF2iF16NonNtz, kShfLU64Hi35, kShfLS32Reg,
+            kBmskWrap, kF2fF32F16H1, kFmulDnz, kF2fpRz, kBraUZero, kExit,
+        };
+        compile_cs(alu_prog, std::size(alu_prog), "SM86 Phase 2 ALU/convert/shift/BRA.U");
+    }
 
-                const auto w_gfx = LowerToMaxwell(std::array{kWarpsyncImm, kWarpsyncReg, kExit}, gfx_opts);
-                const auto w_mw = LowerToMaxwell(std::array{kWarpsyncImm, kWarpsyncReg, kExit}, cs_mw_opts);
-                const auto w_cs = LowerToMaxwell(std::array{kWarpsyncImm, kWarpsyncReg, kExit}, cs_sw_opts);
-                CHECK(static_cast<bool>(w_gfx) && count_bars(w_gfx) == 0u && count_membars(w_gfx) == 0u,
-                      "WARPSYNC must be no-op outside compute");
-                CHECK(static_cast<bool>(w_mw) && count_bars(w_mw) == 0u && count_membars(w_mw) == 0u,
-                      "WARPSYNC must not emit barriers in multi-warp compute");
-                CHECK(static_cast<bool>(w_cs) && count_bars(w_cs) == 0u && count_membars(w_cs) == 2u,
-                      "WARPSYNC must emit MEMBAR.CTA (never BAR.SYNC 0) in single-warp compute");
-
-                const auto b_nosmem = LowerToMaxwell(std::array{kBsyncB0, kExit}, cs_sw_opts);
-                const auto b_smem_gfx = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kLdsR3, kExit}, gfx_opts);
-                const auto b_smem_mw = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kLdsR3, kExit}, cs_mw_opts);
-                const auto b_smem_bar = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kBarSyncAmpere, kLdsR3, kExit}, cs_sw_opts);
-                const auto b_smem_cs = LowerToMaxwell(std::array{kStsRz, kBsyncB0, kBreakB0, kLdsR3, kExit}, cs_sw_opts);
-                CHECK(static_cast<bool>(b_nosmem) && count_bars(b_nosmem) == 0u && count_membars(b_nosmem) == 0u,
-                      "BSYNC without smem must remain no-op");
-                CHECK(static_cast<bool>(b_smem_gfx) && count_bars(b_smem_gfx) == 0u && count_membars(b_smem_gfx) == 0u,
-                      "BSYNC outside compute must remain no-op");
-                CHECK(static_cast<bool>(b_smem_mw) && count_bars(b_smem_mw) == 0u && count_membars(b_smem_mw) == 0u,
-                      "BSYNC in multi-warp compute must remain no-op");
-                CHECK(static_cast<bool>(b_smem_bar) && count_bars(b_smem_bar) == 1u && count_membars(b_smem_bar) == 0u,
-                      "BSYNC must not emit extra barrier when explicit BAR.SYNC exists");
-                CHECK(static_cast<bool>(b_smem_cs) && count_bars(b_smem_cs) == 0u && count_membars(b_smem_cs) == 1u,
-                      "BSYNC with smem in single-warp compute must emit 1 MEMBAR.CTA (never BAR.SYNC 0)");
-
-                // Compile a single-warp compute shader using STS -> BSYNC -> LDS -> WARPSYNC -> EXIT and verify
-                // spirv-val accepts it, OpMemoryBarrier (opcode 225) is present, and OpControlBarrier (224) is absent.
-                const Instruction bar_prog[] = {
-                    kStsRz,
-                    kBsyncB0,
-                    kLdsR3,
-                    kWarpsyncImm,
-                    kExit,
-                };
-                constexpr uint64_t kBarCsVa = 0x10010000ull;
-                std::memcpy(fm + kBarCsVa, bar_prog, sizeof(bar_prog));
-                env.workgroup_size[0] = 8u;
-                env.workgroup_size[1] = 4u;
-                env.workgroup_size[2] = 1u;
-                const auto bar_out = shader::CompileSwitch2ComputeToSpirv(fm, kBarCsVa, kBarCsVa, &env);
-                CHECK(bar_out.ok, "SM86 WARPSYNC/BSYNC compute SPIR-V compile failed: %s", bar_out.error);
-                if (bar_out.ok) {
-                    std::string serr;
-                    CHECK(ValidateSpirv(bar_out.spirv, &serr), "SM86 WARPSYNC/BSYNC SPIR-V invalid: %s", serr.c_str());
-                    size_t ctrl_barriers = 0;
-                    size_t mem_barriers = 0;
-                    for (size_t i = 5; i < bar_out.spirv.size();) {
-                        const uint32_t wc = bar_out.spirv[i] >> 16;
-                        const uint32_t op = bar_out.spirv[i] & 0xFFFFu;
-                        if (wc == 0u || i + wc > bar_out.spirv.size()) break;
-                        if (op == 224u /* OpControlBarrier */) ++ctrl_barriers;
-                        if (op == 225u /* OpMemoryBarrier */) ++mem_barriers;
-                        i += wc;
-                    }
-                    CHECK(ctrl_barriers == 0u && mem_barriers >= 2u,
-                          "Expected 0 OpControlBarrier and >= 2 OpMemoryBarrier for BSYNC+WARPSYNC, got ctrl=%zu mem=%zu",
-                          ctrl_barriers, mem_barriers);
+    // Directed-rounding FMUL.FTZ.RP / FMUL.FTZ.RM: verify Directed() decorates BOTH
+    // OpFConvert (F64->F32 and F32->F64) with NoContraction so NIR cannot collapse
+    // f2f64(f2f32(exact)) -> exact and delete the directed-rounding adjustment.
+    {
+        auto verify_fconvert_precise = [](const std::vector<uint32_t>& spv, const char* label) {
+            std::unordered_set<uint32_t> no_contraction_ids;
+            uint32_t fconvert_total = 0u;
+            uint32_t fconvert_precise = 0u;
+            size_t i = 5u;
+            while (i < spv.size()) {
+                const uint32_t wc = spv[i] >> 16;
+                const uint32_t op = spv[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > spv.size()) break;
+                if (op == 71u && wc >= 3u && spv[i + 2u] == 42u) {
+                    no_contraction_ids.insert(spv[i + 1u]);
+                } else if (op == 115u && wc >= 4u) { // OpFConvert
+                    ++fconvert_total;
+                    if (no_contraction_ids.count(spv[i + 2u])) ++fconvert_precise;
                 }
+                i += wc;
             }
-            munmap(fm_raw, kArenaSz);
+            CHECK(fconvert_total >= 4u && fconvert_precise == fconvert_total,
+                  "%s: expected all %u Directed() OpFConvert ops decorated NoContraction (got %u)",
+                  label, fconvert_total, fconvert_precise);
+        };
+        // Load R0, R1 from SSBO so FMUL.FTZ.RP / FMUL.FTZ.RM stay live, then store results back.
+        constexpr Instruction kLdcBase{{0x000a7b82u | (255u << 24), 0u, (5u << 9), 0u}};
+        constexpr Instruction kLdg01{{0x0a007981u, 0u, (5u << 9), 0u}};
+        // FMUL.FTZ.RP R2, R0, R1 (scale=4, ftz=1, round=2) & FMUL.FTZ.RM R3, R0, R1 (round=1)
+        constexpr Instruction kFmulFtzRp{{0x00027220u, 0x00000001u, 0x004180ffu, 0x003fca00u}};
+        constexpr Instruction kFmulFtzRm{{0x00037220u, 0x00000001u, 0x004140ffu, 0x003fca00u}};
+        constexpr Instruction kStg23{{0x0a007986u, 2u | (8u << 8), (5u << 9), 0u}};
+        const Instruction dir_prog[] = {kLdcBase, kLdg01, kFmulFtzRp, kFmulFtzRm, kStg23, kExit};
+        const auto saved_fc = shader::native_cache::GetHostFloatControls();
+        for (bool ftz32 : {false, true}) {
+            shader::HostFloatControls fc = saved_fc;
+            fc.fp32_denorm_flush = ftz32;
+            shader::SetHostFloatControls(fc);
+            const auto out = compile_cs(dir_prog, std::size(dir_prog),
+                                        ftz32 ? "SM86 Directed FMUL.FTZ.RP/RM (hw_ftz)"
+                                              : "SM86 Directed FMUL.FTZ.RP/RM (no_ftz)");
+            if (out.ok) verify_fconvert_precise(out.spirv, ftz32 ? "SM86 Directed hw_ftz" : "SM86 Directed");
+        }
+        shader::SetHostFloatControls(saved_fc);
+    }
+
+    // Callee CALL.REL.NOINC + RET.REL.NODEC
+    {
+        // [0] MOV R6, 0x20 (return PC = index 2 = 0x20)
+        // [1] CALL.REL.NOINC +0x10 (target index 3 = 0x30)
+        // [2] EXIT
+        // [3] IMAD.MOV.U32 R40, RZ, RZ, -1
+        // [4] RET.REL.NODEC R6, -0x50 (4*16 + 16 - 0x50 + 0x20 == 0x20 == caller_pc + 16)
+        constexpr Instruction kMovLink{{0x00067802u, 0x00000020u, 0x00000f00u, 0x000fe200u}};
+        constexpr Instruction kCallRel{{0x00007944u, 0x00000010u, 0x03c00000u, 0x000fe200u}};
+        constexpr Instruction kWriteR40{{0xff28b424u, 0xffffffffu, 0x078e00ffu, 0x000fe400u}};
+        constexpr Instruction kRetR6{{0x06007950u, 0xffffffb0u, 0x03c3ffffu, 0x000fea00u}};
+        const Instruction call_prog[] = {kMovLink, kCallRel, kExit, kWriteR40, kRetR6};
+        compile_cs(call_prog, std::size(call_prog), "SM86 CALL/RET");
+    }
+
+    // SHF.R.U32.C.HI + I2F.F16.U16 + FRND.F16.RM + WARPSYNC/BSYNC/BREAK barrier semantics
+    {
+        constexpr Instruction kMovConst{{0x000c7802u, 0x80000001u, 0x00000f00u, 0x000fe200u}};
+        constexpr Instruction kShfConst{{0xff0c7819u, 32u, 0x0001160cu, 0x008fc800u}};
+        constexpr Instruction kI2fConst{{0x00067306u, 0x0000000cu, 0x00100800u, 0x000fe200u}};
+        constexpr Instruction kFrndConst{{0x000e7307u, 0x00000006u, 0x00104800u, 0x001e3000u}};
+        const Instruction const_prog[] = {kMovConst, kShfConst, kI2fConst, kFrndConst, kExit};
+        compile_cs(const_prog, std::size(const_prog), "SM86 SHF+I2F+FRND");
+
+        constexpr Instruction kWarpsyncImm{{0x00007948u, 0xffffffffu, 0x03800000u, 0x000fe200u}};
+        constexpr Instruction kBsyncB0{{0x00007941u, 0x00000000u, 0x03800000u, 0x000fea00u}};
+        constexpr Instruction kStsRz{{0xff007388u, 0x000000ffu, 0x00000800u, 0x000fe200u}};
+        constexpr Instruction kLdsR3{{0xff037984u, 0x00000000u, 0x00000800u, 0x000e2200u}};
+        const Instruction bar_prog[] = {kStsRz, kBsyncB0, kLdsR3, kWarpsyncImm, kExit};
+
+        // Single-warp compute (8x4x1): BSYNC+smem & WARPSYNC emit OpMemoryBarrier (225) and 0 OpControlBarrier (224).
+        const auto sw_out = compile_cs(bar_prog, std::size(bar_prog), "SM86 single-warp BSYNC+WARPSYNC", 8u, 4u, 1u);
+        if (sw_out.ok) {
+            size_t ctrl_barriers = 0u, mem_barriers = 0u;
+            for (size_t i = 5u; i < sw_out.spirv.size();) {
+                const uint32_t wc = sw_out.spirv[i] >> 16;
+                const uint32_t op = sw_out.spirv[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > sw_out.spirv.size()) break;
+                if (op == 224u) ++ctrl_barriers;
+                if (op == 225u) ++mem_barriers;
+                i += wc;
+            }
+            CHECK(ctrl_barriers == 0u && mem_barriers >= 2u,
+                  "Single-warp BSYNC+WARPSYNC expected 0 ctrl and >=2 mem barriers, got ctrl=%zu mem=%zu",
+                  ctrl_barriers, mem_barriers);
+        }
+
+        // Multi-warp compute (64x1x1): WARPSYNC emits Subgroup OpControlBarrier (224).
+        const auto mw_out = compile_cs(bar_prog, std::size(bar_prog), "SM86 multi-warp WARPSYNC", 64u, 1u, 1u);
+        if (mw_out.ok) {
+            size_t ctrl_barriers = 0u;
+            for (size_t i = 5u; i < mw_out.spirv.size();) {
+                const uint32_t wc = mw_out.spirv[i] >> 16;
+                const uint32_t op = mw_out.spirv[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > mw_out.spirv.size()) break;
+                if (op == 224u) ++ctrl_barriers;
+                i += wc;
+            }
+            CHECK(ctrl_barriers >= 1u, "Multi-warp WARPSYNC expected >=1 OpControlBarrier, got %zu", ctrl_barriers);
+        }
+
+        // Single-warp BSYNC (0x941) must stop scanning at function_limit and never walk into
+        // an unmapped guard page when ProgramView::size spans beyond the terminal EXIT.
+        {
+            const size_t page_sz = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+            void* guarded = ::mmap(nullptr, page_sz * 2u, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(guarded != MAP_FAILED, "mmap failed for single-warp BSYNC guard-page test");
+            if (guarded != MAP_FAILED) {
+                CHECK(::mprotect(static_cast<uint8_t*>(guarded) + page_sz, page_sz, PROT_NONE) == 0,
+                      "mprotect PROT_NONE failed for guard page");
+                const size_t prog_bytes = sizeof(bar_prog);
+                uint8_t* tail = static_cast<uint8_t*>(guarded) + page_sz - prog_bytes;
+                std::memcpy(tail, bar_prog, prog_bytes);
+                shader::ShaderEnvContext env{};
+                env.workgroup_size[0] = 32u;
+                env.workgroup_size[1] = 1u;
+                env.workgroup_size[2] = 1u;
+                env.shared_mem_size = 0x1000u;
+                shader::ProgramView view{tail, 0x100000u, 0x1438fffb0ull,
+                                         shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+                const auto gp_out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+                CHECK(gp_out.ok && !gp_out.spirv.empty(),
+                      "Single-warp BSYNC right before guard page failed: %s", gp_out.error);
+                if (gp_out.ok) {
+                    std::string val_err;
+                    CHECK(ValidateSpirv(gp_out.spirv, &val_err),
+                          "Single-warp BSYNC guard-page spirv-val failed: %s", val_err.c_str());
+                }
+                ::munmap(guarded, page_sz * 2u);
+            }
         }
     }
-    std::printf("  PASS (Phase 2 SM86 lowering + SPIR-V validation OK)\n");
+
+    // SM86 PointerRank: IADD3 adding a scalar cbuf offset (4B- or 8B-aligned) to an IADD3.X-paired
+    // 64-bit SSBO base pointer must preserve the real SSBO base and never fabricate a bogus SSBO.
+    {
+        auto make_iadd3_cb = [](uint32_t rd, uint32_t ra, uint32_t bank, uint32_t off,
+                                bool extended, uint32_t p_out, uint32_t p_in) -> Instruction {
+            const uint32_t w0 = 0x7a10u | (rd << 16) | (ra << 24);
+            const uint32_t w1 = ((off & 0xffffu) << 6) | ((bank & 0x1fu) << 22);
+            const uint32_t w2 = 0xffu | (extended ? (1u << 10) : 0u) | (15u << 13) |
+                                ((p_out & 7u) << 17) | (7u << 20) | ((p_in & 15u) << 23);
+            return Instruction{{w0, w1, w2, 0u}};
+        };
+        constexpr Instruction kLdg64{{0x7981u | (6u << 16) | (4u << 24), 0u, (1u << 8) | (5u << 9), 0u}};
+        constexpr Instruction kLdcOut{{0x000a7b82u | (255u << 24), (0x720u << 6), (5u << 9), 0u}};
+        constexpr Instruction kStg64{{0x7986u | (10u << 24), 6u, (1u << 8) | (5u << 9), 0u}};
+
+        for (uint32_t scalar_off : {0x70cu, 0x708u}) {
+            const Instruction ptr_prog[] = {
+                make_iadd3_cb(0u, 255u, 0u, scalar_off, false, 7u, 15u), // R0 = scalar_off (c[0][0x70c/0x708])
+                make_iadd3_cb(4u, 0u, 0u, 0x700u, false, 0u, 15u),       // R4 = R0 + c[0][0x700], P0 = carry
+                make_iadd3_cb(5u, 255u, 0u, 0x704u, true, 7u, 0u),       // R5 = 0 + c[0][0x704] + P0
+                kLdg64,
+                kLdcOut,
+                kStg64,
+                kExit,
+            };
+            const auto out = compile_cs(ptr_prog, std::size(ptr_prog), "SM86 IADD3 64-bit ptr vs cbuf scalar");
+            if (out.ok) {
+                CHECK(out.ssbo_count == 2u,
+                      "Expected 2 SSBOs (0x700 & 0x720) for scalar_off=0x%x, got %u",
+                      scalar_off, out.ssbo_count);
+                bool has_src = false, has_dst = false, has_bogus = false;
+                for (const auto& b : out.bindings) {
+                    if (b.type != 1) continue;
+                    if (b.cbuf_index == 0u && b.cbuf_offset == 0x700u) has_src = true;
+                    if (b.cbuf_index == 0u && b.cbuf_offset == 0x720u) has_dst = true;
+                    if (b.cbuf_index == 0u && b.cbuf_offset == scalar_off) has_bogus = true;
+                }
+                CHECK(has_src && has_dst && !has_bogus,
+                      "Bad SSBO binding for scalar_off=0x%x (src=%d dst=%d bogus=%d)",
+                      scalar_off, int(has_src), int(has_dst), int(has_bogus));
+            }
+        }
+    }
+
+    // SM86 bindless-cbuf ALU operands (cx[URn][off]) + shared-memory atomics (ATOMS/ATOMS.CAS)
+    {
+        constexpr Instruction kUldc64Ur4{{
+            0x7ab9u | (4u << 16) | (63u << 24),
+            (0x540u << 6) | (17u << 22),
+            (5u << 9),
+            0u,
+        }};
+        constexpr Instruction kImadBindless{{
+            0x7624u | (0u << 16) | (255u << 24),
+            4u | (0x10u << 6),
+            0x078e00ffu | (1u << 27),
+            0u,
+        }};
+        constexpr Instruction kFaddBindless{{
+            0x7621u | (1u << 16) | (0u << 24),
+            4u | (0x20u << 6),
+            (1u << 27),
+            0u,
+        }};
+        constexpr Instruction kFfmaBindless{{
+            0x7623u | (2u << 16) | (1u << 24),
+            4u | (0x30u << 6),
+            0u | (1u << 27),
+            0u,
+        }};
+        // Keep R2 live via STG.E.32 [R10], R2 (SSBO at c[0][0x40])
+        constexpr Instruction kLdcOut{{0x000a7b82u | (255u << 24), (0x40u << 6), (5u << 9), 0u}};
+        constexpr Instruction kStgOut{{0x00007986u | (10u << 24), 2u, (4u << 9), 0u}};
+        const Instruction bl_prog[] = {kUldc64Ur4, kImadBindless, kFaddBindless, kFfmaBindless,
+                                       kLdcOut, kStgOut, kExit};
+        const auto bl_out = compile_cs(bl_prog, std::size(bl_prog), "SM86 bindless-cbuf ALU");
+        if (bl_out.ok) {
+            bool saw_bindless_ssbo = false;
+            for (const auto& b : bl_out.bindings) {
+                if (shader::IsBindlessCbufBinding(b) && b.cbuf_index == 17u && b.cbuf_offset == 0x540u) {
+                    saw_bindless_ssbo = true;
+                }
+            }
+            CHECK(saw_bindless_ssbo, "Expected bindless cbuf SSBO binding from cx[UR4][off]");
+        }
+
+        constexpr Instruction kAtomsCasU32{{0x0204738du, 0x00000003u, 0x00000005u, 0x000e0200u}};
+        constexpr Instruction kAtomsCasU64{{0x0204738du, 0x00000006u, 0x00000408u, 0x000e0200u}};
+        constexpr Instruction kAtomsUgprAdd{{0x0204798cu, 0x00000003u, 0x08000000u, 0x000e0200u}};
+        constexpr Instruction kAtomsUgprAddU64{{0x0204798cu, 0x00000006u, 0x08000400u, 0x000e0200u}};
+        const Instruction atoms_prog[] = {
+            kNop, kAtomsCasU32, kAtomsCasU64, kAtomsUgprAdd, kAtomsUgprAddU64, kExit,
+        };
+        compile_cs(atoms_prog, std::size(atoms_prog), "SM86 ATOMS / ATOMS.CAS");
+    }
+
+    // Negative check: unresolved global reduction (RED.E.U64 RZ without SSBO descriptor) rejects cleanly
+    {
+        constexpr Instruction kRedU64Rz{{0x0cff798eu, 0x000000ffu, 0x0010e500u, 0x000fea00u}};
+        const Instruction bad_prog[] = {kRedU64Rz, kExit};
+        shader::ShaderEnvContext env{};
+        env.workgroup_size[0] = 32u;
+        const shader::ProgramView view{
+            reinterpret_cast<const uint8_t*>(bad_prog), sizeof(bad_prog),
+            0x10000000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+        };
+        const auto rej = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(!rej.ok, "Unresolved RED.E.U64 RZ must reject cleanly");
+    }
+
+    // Test 18B: HandleProgram boolean constants from uniform carry chain (UIADD3 + UIADD3.X -> LDG -> SUST.P)
+    {
+        const Instruction hp_bool_prog[] = {
+            {{0x00047ab9u, 0x00003800u, 0x00000a00u, 0x000fe200u}}, // ULDC.64 UR4, c[0][0xe0]
+            {{0x04047890u, 0x00000080u, 0x0ff1e03fu, 0x000fc800u}}, // UIADD3 UR4, UP0, UR4, 0x80, URZ
+            {{0x3f057290u, 0x00000005u, 0x087fe43fu, 0x000fe400u}}, // UIADD3.X UR5, URZ, UR5, URZ, UP0, !UPT
+            {{0x00007c02u, 0x00000004u, 0x08000f00u, 0x000fc800u}}, // MOV R0, UR4
+            {{0x00017c02u, 0x00000005u, 0x08000f00u, 0x000fca00u}}, // MOV R1, UR5
+            {{0x003a7381u, 0xffffb000u, 0x001ea900u, 0x00052200u}}, // LDG.E.STRONG.SM R58, [R0+-0x50]
+            {{0x2500799cu, 0x2000000cu, 0x00100f3au, 0x010fe200u}}, // SUST.P.1D_BUFFER [R37], R12, R58
+            kExit,
+        };
+        const auto out = compile_cs(hp_bool_prog, std::size(hp_bool_prog), "SM86 HandleProgram bool constants");
+        CHECK(out.ok, "Test 18B failed: %s", out.error);
+        CHECK(out.handle_programs.size() == 1u,
+              "Test 18B expected 1 handle program, got %zu", out.handle_programs.size());
+        constexpr uint64_t kBaseVa = 0x0000000100001000ull;
+        constexpr uint32_t kWantHandle = 0x00001234u;
+        const uint32_t got = shader::descriptor::EvaluatePlan(
+            out.handle_programs[0],
+            [](uint32_t bank, uint32_t off) -> uint32_t {
+                if (bank == 0u && off == 0xe0u) return static_cast<uint32_t>(kBaseVa);
+                if (bank == 0u && off == 0xe4u) return static_cast<uint32_t>(kBaseVa >> 32);
+                return 0u;
+            },
+            [](uint64_t va) -> uint32_t {
+                return (va == kBaseVa + 0x80u - 0x50u) ? kWantHandle : 0u;
+            });
+        CHECK(got == kWantHandle, "Test 18B EvaluatePlan got 0x%x want 0x%x", got, kWantHandle);
+    }
+
+    // Test 18C: Unrolled 70-bin sequential early-exit chain (stop > target wrapped by OpLoopMerge)
+    {
+        constexpr size_t kBins = 70u;
+        constexpr size_t kBinInsns = 4u;
+        const size_t end_idx = kBins * kBinInsns;
+        std::vector<Instruction> bins;
+        bins.reserve(end_idx + 1u);
+        for (size_t b = 0; b < kBins; ++b) {
+            const int32_t rel_next1 = static_cast<int32_t>((kBinInsns - 1u) * 16u);
+            const int32_t rel_next2 = static_cast<int32_t>((kBinInsns - 2u) * 16u);
+            const int32_t rel_end = static_cast<int32_t>((end_idx - (b * kBinInsns + 2u) - 1u) * 16u);
+            bins.push_back({{0x00008947u, static_cast<uint32_t>(rel_next1), 0x03800000u, 0x000fea00u}}); // @!P0 BRA next_bin
+            bins.push_back({{0x00009947u, static_cast<uint32_t>(rel_next2), 0x03800000u, 0x000fea00u}}); // @!P1 BRA next_bin
+            bins.push_back({{0x00008947u, static_cast<uint32_t>(rel_end), 0x03800000u, 0x000fea00u}});   // @!P0 BRA common_end
+            bins.push_back(kNop);
+        }
+        bins.push_back(kExit);
+        const auto out = compile_cs(bins.data(), bins.size(), "SM86 70-bin unrolled early-exit chain");
+        CHECK(out.ok, "Test 18C failed: %s", out.error);
+    }
+
+    // Wave 21: SM86 LDTRAM.AB / LDTRAM.C + IPA.PASS.OFFSET + BaryCoordKHR (a[0x3b8]/a[0x3bc])
+    {
+        std::vector<uint8_t> fs_bytes(128u + 6u * 16u, 0u);
+        uint32_t sph[32]{};
+        sph[18] = 0xFu; // RT0 RGBA output
+        std::memcpy(fs_bytes.data(), sph, sizeof(sph));
+        const uint32_t code[6][4] = {
+            {0x3f0c73adu, 0x00000000u, 0x0800002cu, 0x000ee200u}, // LDTRAM.AB R12, a[0xb0]
+            {0x3f0273adu, 0x00000000u, 0x0800012cu, 0x000ee200u}, // LDTRAM.C R2, a[0xb0]
+            {0x00207326u, 0x0000000eu, 0x000e201fu, 0x000e6200u}, // IPA.PASS.OFFSET R32, a[0x7c], R14
+            {0x001a7326u, 0x0000000eu, 0x000e20eeu, 0x000e6200u}, // IPA.PASS.OFFSET R26, a[0x3b8], R14
+            {0x00187326u, 0x0000000eu, 0x000e20efu, 0x00026200u}, // IPA.PASS.OFFSET R24, a[0x3bc], R14
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        std::memcpy(fs_bytes.data() + 128u, code, sizeof(code));
+        shader::CompileInput in{};
+        in.program.bytes = fs_bytes.data();
+        in.program.size = fs_bytes.size();
+        in.program.gpu_va = 0x20000000ull;
+        in.program.isa = shader::ProgramIsa::Sm86;
+        in.program.stage = shader::ProgramStage::Fragment;
+        shader::native::StageLink link{};
+        const auto out = shader::native::CompileStage(in, link);
+        CHECK(out.ok, "Wave 21 LDTRAM compile failed: %s", out.error);
+        std::string spv_err;
+        CHECK(ValidateSpirv(out.spirv, &spv_err), "Wave 21 LDTRAM SPIR-V invalid: %s", spv_err.c_str());
+        bool has_cap = false, has_per_vtx = false, has_bary = false, has_ext = false;
+        size_t pos = 5u;
+        while (pos < out.spirv.size()) {
+            const uint32_t hdr = out.spirv[pos];
+            const uint32_t wc = hdr >> 16;
+            const uint32_t op = hdr & 0xFFFFu;
+            if (wc == 0u || pos + wc > out.spirv.size()) break;
+            if (op == 17u && wc >= 2u && out.spirv[pos + 1u] == 5284u) has_cap = true; // FragmentBarycentricKHR
+            if (op == 71u && wc >= 3u && out.spirv[pos + 2u] == 5285u) has_per_vtx = true; // PerVertexKHR
+            if (op == 71u && wc >= 4u && out.spirv[pos + 2u] == 11u && out.spirv[pos + 3u] == 5286u) has_bary = true; // BuiltIn BaryCoordKHR
+            if (op == 10u && wc >= 2u) {
+                const char* s = reinterpret_cast<const char*>(&out.spirv[pos + 1u]);
+                if (std::strstr(s, "SPV_KHR_fragment_shader_barycentric") != nullptr) has_ext = true;
+            }
+            pos += wc;
+        }
+        CHECK(has_ext && has_cap && has_per_vtx && has_bary,
+              "Wave 21 LDTRAM missing SPIR-V markers: ext=%d cap=%d per_vtx=%d bary=%d",
+              int(has_ext), int(has_cap), int(has_per_vtx), int(has_bary));
+    }
+
+    // Wave 21B: SM86 bindless cbuf table pointer (CbufTablePtr) + per-stage push-constant slots
+    {
+        auto make_stage_bytes = [](const uint32_t (*insns)[4], size_t n, uint32_t sph18) {
+            std::vector<uint8_t> bytes(128u + n * 16u, 0u);
+            uint32_t sph[32]{};
+            sph[18] = sph18;
+            std::memcpy(bytes.data(), sph, sizeof(sph));
+            std::memcpy(bytes.data() + 128u, insns, n * 16u);
+            return bytes;
+        };
+        const uint32_t ok_code[12][4] = {
+            {0xff017b82u, 0x00000000u, 0x00000800u, 0x000fc600u}, // LDC R1, c[0][RZ] (dynamic index)
+            {0x00047ab9u, 0x06000200u, 0x00000a00u, 0x000fc600u}, // ULDC.64 UR4, c[0x18][0x8]
+            {0x01027819u, 0x00000003u, 0x000006ffu, 0x000fc800u}, // SHF.L.U32 R2, R1, 0x3, RZ
+            {0xff037819u, 0x0000001fu, 0x00011402u, 0x000fcc00u}, // SHF.R.S32.HI R3, RZ, 0x1f, R2
+            {0x02027981u, 0x00000004u, 0x0c1eab00u, 0x000ee200u}, // LDG.E.64.STRONG.SM R2, [R2.64+UR4]
+            {0x020473c2u, 0x00000000u, 0x000e0000u, 0x004e3000u}, // R2UR UR4, R2
+            {0x04007582u, 0x00000400u, 0x08000a06u, 0x0000a200u}, // LDC.64 R0, cx[UR4][R6+0x10] (live out!)
+            {0x02087819u, 0x00000004u, 0x000006ffu, 0x000fc800u}, // SHF.L.U32 R8, R2, 0x4, RZ (decode desc VA)
+            {0x00067882u, 0x0000002cu, 0x00000000u, 0x000fe400u}, // UMOV UR6, 0x2c
+            {0x08027981u, 0x00000006u, 0x0c1e8900u, 0x00012800u}, // LDG.E.CONSTANT R2, [R8.64+UR6] (b76=0, live out!)
+            {0xff007322u, 0x00007000u, 0x00000cffu, 0x000fe200u}, // AST.64 a[0x70], R0, RZ (export R0..R3)
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        auto vs_bytes = make_stage_bytes(ok_code, 12u, 0u);
+        auto fs_bytes = make_stage_bytes(ok_code, 12u, 0xFu);
+        // Drop the AST export (insn 10) for FS so FS only exports R0..R3 via sph[18]=0xf.
+        std::memcpy(fs_bytes.data() + 128u + 10u * 16u, &ok_code[11], 16u);
+        fs_bytes.resize(128u + 11u * 16u);
+        shader::native::GraphicsSources srcs{};
+        srcs.vertex = {vs_bytes.data(), vs_bytes.size(), 0x20000000ull, shader::ProgramIsa::Sm86,
+                       shader::ProgramStage::Vertex};
+        srcs.fragment = {fs_bytes.data(), fs_bytes.size(), 0x20001000ull, shader::ProgramIsa::Sm86,
+                         shader::ProgramStage::Fragment};
+        shader::ShaderEnvContext env{};
+        const auto pair = shader::native::LinkGraphics(srcs, env);
+        CHECK(pair.ok, "Wave 21B LinkGraphics failed: %s", pair.error);
+        std::string vs_err, fs_err;
+        CHECK(ValidateSpirv(pair.vs_spirv, &vs_err), "Wave 21B VS SPIR-V invalid: %s", vs_err.c_str());
+        CHECK(ValidateSpirv(pair.fs_spirv, &fs_err), "Wave 21B FS SPIR-V invalid: %s", fs_err.c_str());
+        uint32_t tbl_mask = 0u, tbl_cnt = 0u;
+        for (const auto& b : pair.bindings) {
+            if (shader::IsBindlessCbufTableBinding(b)) {
+                CHECK(b.cbuf_index == 17u && b.cbuf_offset == 8u,
+                      "Wave 21B unexpected table binding c[%u][%u]", b.cbuf_index, b.cbuf_offset);
+                tbl_mask |= b.stage_mask;
+                ++tbl_cnt;
+            }
+        }
+        CHECK(tbl_cnt == 2u && tbl_mask == 3u,
+              "Wave 21B expected 2 per-stage bindless table bindings (mask=3), got cnt=%u mask=%u",
+              tbl_cnt, tbl_mask);
+        // Verify VS reads push constant word 8 (offset 32) and FS reads push constant word 10 (offset 40).
+        auto has_push_word = [](const std::vector<uint32_t>& spv, uint32_t word_idx) {
+            std::unordered_map<uint32_t, uint32_t> consts;
+            size_t pos = 5u;
+            while (pos < spv.size()) {
+                const uint32_t hdr = spv[pos];
+                const uint32_t wc = hdr >> 16;
+                const uint32_t op = hdr & 0xFFFFu;
+                if (wc == 0u || pos + wc > spv.size()) break;
+                if (op == 43u && wc == 4u) consts[spv[pos + 2u]] = spv[pos + 3u]; // OpConstant
+                if (op == 65u && wc == 5u) { // OpAccessChain
+                    auto it = consts.find(spv[pos + 4u]);
+                    if (it != consts.end() && it->second == word_idx) return true;
+                }
+                pos += wc;
+            }
+            return false;
+        };
+        auto has_const_u32 = [](const std::vector<uint32_t>& spv, uint32_t val) {
+            size_t pos = 5u;
+            while (pos < spv.size()) {
+                const uint32_t hdr = spv[pos];
+                const uint32_t wc = hdr >> 16;
+                const uint32_t op = hdr & 0xFFFFu;
+                if (wc == 0u || pos + wc > spv.size()) break;
+                if (op == 43u && wc == 4u && spv[pos + 3u] == val) return true; // OpConstant
+                pos += wc;
+            }
+            return false;
+        };
+        CHECK(has_push_word(pair.vs_spirv, 8u) && has_push_word(pair.fs_spirv, 10u),
+              "Wave 21B push-constant slot mismatch (expected VS=8, FS=10)");
+        CHECK(has_const_u32(pair.vs_spirv, 0x2cu) && has_const_u32(pair.fs_spirv, 0x2cu),
+              "Wave 21C constant UR offset 0x2c was dropped by descriptor_pair");
+
+        // Negative test: feeding an unshifted CbufTablePtr directly into a regular LDG must reject.
+        const uint32_t bad_code[7][4] = {
+            {0xff017b82u, 0x00000000u, 0x00000800u, 0x000fc600u}, // LDC R1, c[0][0] (dynamic index)
+            {0x00047ab9u, 0x06000200u, 0x00000a00u, 0x000fc600u}, // ULDC.64 UR4, c[0x18][0x8]
+            {0x01027819u, 0x00000003u, 0x000006ffu, 0x000fc800u}, // SHF.L.U32 R2, R1, 0x3, RZ
+            {0xff037819u, 0x0000001fu, 0x00011402u, 0x000fcc00u}, // SHF.R.S32.HI R3, RZ, 0x1f, R2
+            {0x02027981u, 0x00000004u, 0x0c1eab00u, 0x000ee200u}, // LDG.E.64.STRONG.SM R2, [R2.64+UR4]
+            {0x02007381u, 0x00000000u, 0x001e8900u, 0x000ee200u}, // LDG.E.CONSTANT R0, [R2] (live frag output)
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        auto bad_bytes = make_stage_bytes(bad_code, 7u, 0xFu);
+        shader::CompileInput bad_in{};
+        bad_in.program = {bad_bytes.data(), bad_bytes.size(), 0x20002000ull, shader::ProgramIsa::Sm86,
+                          shader::ProgramStage::Fragment};
+        shader::native::StageLink bad_link{};
+        const auto bad_out = shader::native::CompileStage(bad_in, bad_link);
+        std::string bda21_err;
+        bool has_bda21 = false;
+        for (const auto& b : bad_out.bindings) {
+            if (shader::IsBdaSpanTableBinding(b)) has_bda21 = true;
+            else CHECK(b.indirect_offset == UINT32_MAX || shader::IsBdaBufferTableBinding(b),
+                       "Wave 21B must not silently emit fixed indirect_offset=0x%x", b.indirect_offset);
+        }
+        CHECK(bad_out.ok && has_bda21,
+              "Wave 21B dynamic fragment pointer load must lower via BDA span table (ok=%d bda=%d err=%s)",
+              bad_out.ok ? 1 : 0, has_bda21 ? 1 : 0, bad_out.error);
+        CHECK(ValidateSpirv(bad_out.spirv, &bda21_err), "Wave 21B BDA SPIR-V invalid: %s", bda21_err.c_str());
+    }
+
+    // Wave 22A/22B/22C: FixedVa indirect, IMAD.WIDE constant FixedVa, and Add3 parent-relative offset
+    {
+        auto compile_cs_words = [&](const uint32_t (*insns)[4], size_t n, const char* label) {
+            shader::CompileInput in{};
+            in.program.bytes = reinterpret_cast<const uint8_t*>(insns);
+            in.program.size = n * 16u;
+            in.program.gpu_va = 0x30000000ull;
+            in.program.isa = shader::ProgramIsa::Sm86;
+            in.program.stage = shader::ProgramStage::Compute;
+            const auto out = shader::CompileComputeWith(in, shader::CompilerBackend::Native);
+            CHECK(out.ok, "%s failed: %s", label, out.error);
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "%s SPIR-V invalid: %s", label, err.c_str());
+            return out;
+        };
+
+        // 22A: UMOV UR6:UR7 = 0x1cb1e7000 -> LDG.E.64 R2, [UR6+0x28] -> IMAD.WIDE R4, R0, 4, R2 -> LD.E R6, [R4]
+        const uint32_t cs_22a[9][4] = {
+            {0x00007919u, 0x00000000u, 0x00002100u, 0x000e2800u}, // S2R R0, SR_TID.X
+            {0x00047ab9u, 0x00000000u, 0x00000a00u, 0x000fe400u}, // ULDC.64 UR4, c[0x0][0x0]
+            {0x00067882u, 0xcb1e7000u, 0x00000000u, 0x000fe400u}, // UMOV UR6, 0xcb1e7000
+            {0x00077882u, 0x00000001u, 0x00000000u, 0x000fe400u}, // UMOV UR7, 0x1
+            {0xff027981u, 0x00002806u, 0x0c1eab00u, 0x000ea200u}, // LDG.E.64.STRONG.SM R2, [UR6+0x28]
+            {0x00047825u, 0x00000004u, 0x078e0002u, 0x044fe200u}, // IMAD.WIDE R4, R0, 0x4, R2
+            {0x04067980u, 0x00000000u, 0x0010a900u, 0x000ea200u}, // LD.E.STRONG.SM R6, [R4]
+            {0xff007986u, 0x00000006u, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R6
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        const auto out_22a = compile_cs_words(cs_22a, 9u, "Wave 22A FixedVa indirect");
+        bool saw_ind = false;
+        for (const auto& b : out_22a.bindings) {
+            if (shader::IsFixedGpuVaBinding(b) && shader::IsFixedGpuVaIndirect(b) &&
+                shader::FixedGpuVaOf(b) == 0x1cb1e7028ull) {
+                saw_ind = true;
+            }
+        }
+        CHECK(saw_ind, "Wave 22A missing FixedGpuVaIndirect binding for 0x1cb1e7028");
+
+        // 22B: UMOV UR4:UR5 = 0x1cb758000 -> IMAD.U32 R2:R3 = UR4:UR5 -> IMAD.WIDE R2, R0, 4, R2 -> LDG.E R2, [R2]
+        const uint32_t cs_22b[10][4] = {
+            {0x00007919u, 0x00000000u, 0x00002100u, 0x000e2800u}, // S2R R0, SR_TID.X
+            {0x00087ab9u, 0x00000000u, 0x00000a00u, 0x000fe400u}, // ULDC.64 UR8, c[0x0][0x0]
+            {0x00047882u, 0xcb758000u, 0x00000000u, 0x000fe200u}, // UMOV UR4, 0xcb758000
+            {0x00057882u, 0x00000001u, 0x00000000u, 0x000fe200u}, // UMOV UR5, 0x1
+            {0xff027e24u, 0x00000004u, 0x0f8e00ffu, 0x000fe200u}, // IMAD.U32 R2, RZ, RZ, UR4
+            {0xff037e24u, 0x00000005u, 0x0f8e00ffu, 0x000fe200u}, // IMAD.U32 R3, RZ, RZ, UR5
+            {0x00027825u, 0x00000004u, 0x078e0202u, 0x000fcc00u}, // IMAD.WIDE R2, R0, 0x4, R2
+            {0x02027381u, 0x00000000u, 0x001ea900u, 0x00016200u}, // LDG.E.STRONG.SM R2, [R2]
+            {0xff007986u, 0x00000002u, 0x0c100908u, 0x000fe200u}, // STG.E [UR8], R2
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        const auto out_22b = compile_cs_words(cs_22b, 10u, "Wave 22B IMAD.WIDE constant FixedVa");
+        bool saw_dir = false;
+        for (const auto& b : out_22b.bindings) {
+            if (shader::IsFixedGpuVaBinding(b) && !shader::IsFixedGpuVaIndirect(b) &&
+                shader::FixedGpuVaOf(b) == 0x1cb758000ull) {
+                saw_dir = true;
+            }
+        }
+        CHECK(saw_dir, "Wave 22B missing direct FixedGpuVa binding for 0x1cb758000");
+
+        // 22C: Add3 parent-relative offset (UR8 loaded from UR6+0x40, added back to UR6) keeps UR6 base tag
+        const uint32_t cs_22c[10][4] = {
+            {0x00067ab9u, 0x00c00c00u, 0x00000a00u, 0x000fe400u}, // ULDC.64 UR6, c[0x3][0x30]
+            {0x000e7ab9u, 0x00006200u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR14, c[0x0][0x188]
+            {0xff0c7981u, 0x00004006u, 0x0c1eab00u, 0x000ee800u}, // LDG.E.64.STRONG.SM R12, [UR6+0x40]
+            {0x0c0873c2u, 0x00000000u, 0x000e0000u, 0x000ea200u}, // R2UR UR8, R12
+            {0x0d0973c2u, 0x00000000u, 0x000e0000u, 0x000e2200u}, // R2UR UR9, R13
+            {0x080e7290u, 0x00000006u, 0x0ff5e03fu, 0x004fe400u}, // UIADD3 UR14, UR8, UR6, URZ
+            {0x090f7290u, 0x00000007u, 0x0ff5e43fu, 0x001fca00u}, // UIADD3.X UR15, UR9, UR7, URZ
+            {0xff067981u, 0x0000000eu, 0x0c1ea900u, 0x000ea200u}, // LDG.E.STRONG.SM R6, [UR14]
+            {0xff007986u, 0x00000006u, 0x0c100906u, 0x000fe200u}, // STG.E [UR6], R6
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        const auto out_22c = compile_cs_words(cs_22c, 10u, "Wave 22C Add3 parent-relative offset");
+        for (const auto& b : out_22c.bindings) {
+            CHECK(!(shader::IsIndirectSsboBinding(b) && b.cbuf_index == 3u && b.cbuf_offset == 0x30u),
+                  "Wave 22C unexpectedly emitted indirect SSBO binding for parent-relative add");
+        }
+
+        // Wave 23A: dynamic + negative-offset LDG.E.64 -> handle-program SSBO indirection
+        const uint32_t cs_23a[13][4] = {
+            {0xff0c7424u, 0x00000001u, 0x078e00ffu, 0x000fe400u}, // IMAD.MOV.U32 R12, RZ, RZ, 0x1
+            {0xff017624u, 0x00003800u, 0x078e00ffu, 0x000fe200u}, // IMAD.MOV.U32 R1, RZ, RZ, c[0][0xe0]
+            {0x0c037a24u, 0x00003900u, 0x078e02ffu, 0x040fe400u}, // IMAD R3, R12, c[0][0xe4], RZ
+            {0x0c007625u, 0x00400000u, 0x078e0001u, 0x000fc800u}, // IMAD.WIDE.U32 R0, R12, R1, c[1][0x0]
+            {0x01017824u, 0x00000001u, 0x078e0203u, 0x000fe200u}, // IMAD.IADD R1, R1, 0x1, R3
+            {0x00027381u, 0xffffe000u, 0x001eab00u, 0x001ea200u}, // LDG.E.64.STRONG.SM R2, [R0+-0x20]
+            {0x00047381u, 0xfffff000u, 0x001eab00u, 0x000e2400u}, // LDG.E.64.STRONG.SM R4, [R0+-0x10]
+            {0x09067211u, 0x00000002u, 0x078020ffu, 0x004fca00u}, // LEA R6, P0, R9, R2, 0x4
+            {0xff077224u, 0x000000ffu, 0x000e0603u, 0x000fca00u}, // IMAD.X R7, RZ, RZ, R3, P0
+            {0x06007386u, 0x0000000cu, 0x0010ad00u, 0x0201e800u}, // STG.E.128.STRONG.SM [R6], R12
+            {0x04007386u, 0x0000000cu, 0x0010ad00u, 0x0201e800u}, // STG.E.128.STRONG.SM [R4], R12
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        const auto out_23a = compile_cs_words(cs_23a, 12u, "Wave 23A handle-program SSBO");
+        std::vector<uint64_t> resolved_vas;
+        for (const auto& b : out_23a.bindings) {
+            if (!shader::IsHandleProgramSsboBinding(b)) continue;
+            CHECK(b.handle_program < out_23a.handle_programs.size(), "Wave 23A invalid handle_program idx");
+            const uint64_t va = shader::descriptor::EvaluatePlanAddress64(
+                out_23a.handle_programs[b.handle_program],
+                [](uint32_t bank, uint32_t off) -> uint32_t {
+                    if (bank == 1u && off == 0u) return 0x20001000u;
+                    if (bank == 1u && off == 4u) return 0x00000001u;
+                    if (bank == 0u && off == 0xe0u) return 0x00000100u;
+                    if (bank == 0u && off == 0xe4u) return 0x00000000u;
+                    return 0u;
+                },
+                [](uint64_t) -> uint32_t { return 0u; });
+            resolved_vas.push_back(va);
+        }
+        CHECK(resolved_vas.size() == 2u, "Wave 23A expected 2 distinct handle-program SSBO bindings, got %zu",
+              resolved_vas.size());
+        std::sort(resolved_vas.begin(), resolved_vas.end());
+        CHECK(resolved_vas[0] == 0x1200010e0ull && resolved_vas[1] == 0x1200010f0ull,
+              "Wave 23A resolved VAs mismatch: 0x%llx 0x%llx",
+              static_cast<unsigned long long>(resolved_vas[0]),
+              static_cast<unsigned long long>(resolved_vas[1]));
+
+        // Wave 23B-1: predicated R2UR double-transfer feeding 1D TLD.SCR.LZ
+        const uint32_t cs_23b1[14][4] = {
+            {0x00027a02u, 0x00003800u, 0x00000f00u, 0x000fe400u}, // MOV R2, c[0][0xe0]
+            {0x00037a02u, 0x00003900u, 0x00000f00u, 0x000fca00u}, // MOV R3, c[0][0xe4]
+            {0x02007810u, 0x00000080u, 0x0780e0ffu, 0x000fe200u}, // IADD3 R0, P0, R2, 0x80, RZ
+            {0xff017224u, 0x000000ffu, 0x000e0603u, 0x000fca00u}, // IMAD.X R1, RZ, RZ, R3, P0
+            {0x02067381u, 0x00007000u, 0x001ea900u, 0x000ea200u}, // LDG.E.STRONG.SM R6, [R2+0x70]
+            {0x06007804u, 0x00000003u, 0x00000000u, 0x000fda00u}, // R2P PR, R6, 0x3
+            {0x00220381u, 0xffffd000u, 0x001ea900u, 0x000ea800u}, // @P0 LDG.E.STRONG.SM R34, [R0+-0x30]
+            {0x220403c2u, 0x00000000u, 0x000e0000u, 0x004e2200u}, // @P0 R2UR UR4, R34
+            {0x001c7c02u, 0x00000004u, 0x08000f00u, 0x000fe200u}, // MOV R28, UR4
+            {0x1c0403c2u, 0x00000000u, 0x000e0000u, 0x000e7000u}, // @P0 R2UR UR4, R28
+            {0xff3b7424u, 0x00000000u, 0x078e00ffu, 0x000fe200u}, // IMAD.MOV.U32 R59, RZ, RZ, 0
+            {0x3b230f66u, 0x100004ffu, 0x0c9e01ffu, 0x002fc200u}, // @P0 TLD.SCR.LZ.NODEP RZ, R35, R59, UR4, 0x0, 1D, 0x1
+            {0x02007386u, 0x00000023u, 0x0010a900u, 0x000fe200u}, // STG.E.STRONG.SM [R2], R35
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        const auto out_23b1 = compile_cs_words(cs_23b1, 14u, "Wave 23B-1 predicated R2UR 1D TLD");
+        bool saw_tld_hp = false;
+        for (const auto& b : out_23b1.bindings) {
+            if (b.type == 2u && b.handle_program < out_23b1.handle_programs.size()) {
+                saw_tld_hp = true;
+                const uint32_t h = shader::descriptor::EvaluatePlan(
+                    out_23b1.handle_programs[b.handle_program],
+                    [](uint32_t bank, uint32_t off) -> uint32_t {
+                        if (bank == 0u && off == 0xe0u) return 0x40001000u;
+                        if (bank == 0u && off == 0xe4u) return 0x00000001u;
+                        return 0u;
+                    },
+                    [](uint64_t va) -> uint32_t {
+                        return (va == 0x140001050ull) ? 0x12345u : 0u;
+                    });
+                CHECK(h == 0x12345u, "Wave 23B-1 expected handle 0x12345, got 0x%x", h);
+            }
+        }
+        CHECK(saw_tld_hp, "Wave 23B-1 missing sampled image handle_program");
+
+        // Wave 23B-2: signed ISETP.GE predicate in HandleProgram (0, +1, -1)
+        const uint32_t cs_23b2[10][4] = {
+            {0x00047ab9u, 0x00c00000u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR4, c[3][0x0]
+            {0x00067ab9u, 0x00c00100u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR6, c[3][0x4]
+            {0x000d7a02u, 0x00c00800u, 0x00000f00u, 0x000fe200u}, // MOV R13, c[3][0x20]
+            {0x0d00720cu, 0x000000ffu, 0x03f06270u, 0x000fc400u}, // ISETP.GE.AND P0, PT, R13, RZ, PT
+            {0x000c7c02u, 0x00000004u, 0x08000f00u, 0x000fe200u}, // MOV R12, UR4
+            {0x0c0603c2u, 0x00000000u, 0x000e0000u, 0x004e2200u}, // @P0 R2UR UR6, R12
+            {0xff3b7424u, 0x00000000u, 0x078e00ffu, 0x000fe200u}, // IMAD.MOV.U32 R59, RZ, RZ, 0
+            {0x3b237f66u, 0x100006ffu, 0x0c9e01ffu, 0x002fc200u}, // TLD.SCR.LZ.NODEP RZ, R35, R59, UR6, 0x0, 1D, 0x1
+            {0xff007986u, 0x00000023u, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R35
+            {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+        };
+        const auto out_23b2 = compile_cs_words(cs_23b2, 10u, "Wave 23B-2 signed predicate HandleProgram");
+        bool saw_signed_hp = false;
+        for (const auto& b : out_23b2.bindings) {
+            if (b.type == 2u && b.handle_program < out_23b2.handle_programs.size()) {
+                saw_signed_hp = true;
+                auto eval_for = [&](uint32_t s) {
+                    return shader::descriptor::EvaluatePlan(
+                        out_23b2.handle_programs[b.handle_program],
+                        [&](uint32_t bank, uint32_t off) -> uint32_t {
+                            if (bank == 3u && off == 0x0u) return 0x111u;
+                            if (bank == 3u && off == 0x4u) return 0x222u;
+                            if (bank == 3u && off == 0x20u) return s;
+                            return 0u;
+                        },
+                        [](uint64_t) -> uint32_t { return 0u; });
+                };
+                CHECK(eval_for(0u) == 0x111u && eval_for(1u) == 0x111u && eval_for(0xFFFFFFFFu) == 0x222u,
+                      "Wave 23B-2 signed ISETP.GE mismatch: 0->0x%x 1->0x%x -1->0x%x",
+                      eval_for(0u), eval_for(1u), eval_for(0xFFFFFFFFu));
+            }
+        }
+        CHECK(saw_signed_hp, "Wave 23B-2 missing sampled image handle_program");
+
+        // Wave 24A: thread-varying LDG.E.64 offset must fail closed (no silent indirect_offset=0 fallback)
+        {
+            const uint32_t cs_24a[9][4] = {
+                {0x00007919u, 0x00000000u, 0x00002100u, 0x000e2800u}, // S2R R0, SR_TID.X
+                {0x00047ab9u, 0x00000000u, 0x00000a00u, 0x000fe400u}, // ULDC.64 UR4, c[0x0][0x0]
+                {0x00027c02u, 0x00000004u, 0x08000f00u, 0x000fe200u}, // MOV R2, UR4
+                {0x00037c02u, 0x00000005u, 0x08000f00u, 0x000fe200u}, // MOV R3, UR5
+                {0x00047825u, 0x00000008u, 0x078e0002u, 0x044fe200u}, // IMAD.WIDE R4, R0, 0x8, R2
+                {0x04067981u, 0x00000000u, 0x001eab00u, 0x000ea200u}, // LDG.E.64.STRONG.SM R6, [R4]
+                {0x06087981u, 0x00000400u, 0x001ea900u, 0x000ea200u}, // LDG.E.STRONG.SM R8, [R6+0x4]
+                {0xff007986u, 0x00000008u, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R8
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            shader::CompileInput in{};
+            in.program = {reinterpret_cast<const uint8_t*>(cs_24a), sizeof(cs_24a), 0x30000000ull,
+                          shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+            const auto out = shader::CompileComputeWith(in, shader::CompilerBackend::Native);
+            std::string bda24_err;
+            bool has_bda24 = false;
+            for (const auto& b : out.bindings) {
+                if (shader::IsBdaSpanTableBinding(b)) has_bda24 = true;
+                else CHECK(b.indirect_offset == UINT32_MAX || shader::IsBdaBufferTableBinding(b),
+                           "Wave 24A must not silently emit indirect_offset=0x%x", b.indirect_offset);
+            }
+            CHECK(out.ok && has_bda24,
+                  "Wave 24A thread-varying LDG.E.64 must lower via BDA span table (ok=%d bda=%d err='%s')",
+                  out.ok ? 1 : 0, has_bda24 ? 1 : 0, out.error);
+            CHECK(ValidateSpirv(out.spirv, &bda24_err), "Wave 24A BDA SPIR-V invalid: %s", bda24_err.c_str());
+        }
+
+        // Wave 24B: bounds-clamped stride-16 descriptor table with guarded OpSelect shift-by-4 + Choice + UIADD3/X
+        {
+            const uint32_t cs_24b[19][4] = {
+                {0x00047ab9u, 0x06800000u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR4, c[0x1a][0x0] (out)
+                {0x00057ab9u, 0x06800c00u, 0x00000800u, 0x000fe200u}, // ULDC UR5, c[0x1a][0xc] (idx)
+                {0x00067ab9u, 0x06800800u, 0x00000800u, 0x000fe200u}, // ULDC UR6, c[0x1a][0x8] (limit)
+                {0x0500728cu, 0x00000006u, 0x0bf06070u, 0x001fcc00u}, // UISETP.LT.U32 UP0, UPT, UR5, UR6, UPT
+                {0x0000781cu, 0x00000000u, 0x03f0f008u, 0x000fca00u}, // PLOP3 P0, PT, UP0
+                {0x05058899u, 0x00000004u, 0x0800063fu, 0x000fc800u}, // @UP0 USHF.L UR5, UR5, 4
+                {0x00067ab9u, 0x06800400u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR6, c[0x1a][0x4] (table)
+                {0xff027e24u, 0x00000005u, 0x0f8e00ffu, 0x000fe200u}, // IMAD.MOV R2, RZ, RZ, UR5
+                {0x02028981u, 0x00000006u, 0x081e8b00u, 0x000ea800u}, // @UP0 LDG.E.64 R2, [R2+UR6]
+                {0xff000981u, 0x00000006u, 0x0c1e8b00u, 0x000ea200u}, // @!UP0 LDG.E.64 R0, [UR6]
+                {0x020483c2u, 0x00000000u, 0x000e0000u, 0x004eb000u}, // @UP0 R2UR UR4, R2 (clobber handled below)
+                {0x030583c2u, 0x00000000u, 0x000e0000u, 0x000f3000u}, // @UP0 R2UR UR5, R3
+                {0x000c03c2u, 0x00000000u, 0x000e0000u, 0x0000b000u}, // @!UP0 R2UR UR12, R0
+                {0x010d03c2u, 0x00000000u, 0x000e0000u, 0x00012200u}, // @!UP0 R2UR UR13, R1
+                {0x000c8c82u, 0x00000004u, 0x08000000u, 0x004fc400u}, // @UP0 UMOV UR12, UR4
+                {0x000d8c82u, 0x00000005u, 0x08000000u, 0x010fe400u}, // @UP0 UMOV UR13, UR5
+                {0xff077981u, 0x0000000cu, 0x0c1ea900u, 0x000ea200u}, // LDG.E R7, [UR12]
+                {0xff007986u, 0x00000007u, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R7 (note: UR4 overwritten; checked by compile)
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            // Use UR10:UR11 for output buffer so @UP0 R2UR UR4:UR5 does not clobber output.
+            uint32_t cs_24b_ok[20][4]{};
+            cs_24b_ok[0][0] = 0x000a7ab9u; cs_24b_ok[0][1] = 0x06800000u; cs_24b_ok[0][2] = 0x00000a00u; cs_24b_ok[0][3] = 0x000fe200u; // ULDC.64 UR10, c[0x1a][0x0]
+            for (size_t i = 1; i < 17; ++i) std::memcpy(cs_24b_ok[i], cs_24b[i], 16u);
+            cs_24b_ok[17][0] = 0x04087290u; cs_24b_ok[17][1] = 0x0000000cu; cs_24b_ok[17][2] = 0x0ff1e03fu; cs_24b_ok[17][3] = 0x000fc400u; // UIADD3 UR8, UR4, UR12
+            cs_24b_ok[18][0] = 0x3f097290u; cs_24b_ok[18][1] = 0x0000000du; cs_24b_ok[18][2] = 0x087fe43fu; cs_24b_ok[18][3] = 0x000fe400u; // UIADD3.X UR9, URZ, UR13
+            cs_24b_ok[19][0] = 0xff077981u; cs_24b_ok[19][1] = 0x00000008u; cs_24b_ok[19][2] = 0x0c1ea900u; cs_24b_ok[19][3] = 0x000ea200u; // LDG.E R7, [UR8]
+            uint32_t cs_24b_fin[22][4]{};
+            for (size_t i = 0; i < 20; ++i) std::memcpy(cs_24b_fin[i], cs_24b_ok[i], 16u);
+            cs_24b_fin[20][0] = 0xff007986u; cs_24b_fin[20][1] = 0x00000007u; cs_24b_fin[20][2] = 0x0c10090au; cs_24b_fin[20][3] = 0x000fe200u; // STG.E [UR10], R7
+            cs_24b_fin[21][0] = 0x0000794du; cs_24b_fin[21][1] = 0x00000000u; cs_24b_fin[21][2] = 0x03800000u; cs_24b_fin[21][3] = 0x000fea00u; // EXIT
+            const auto out_24b = compile_cs_words(cs_24b_fin, 22u, "Wave 24B BDA buffer table");
+            bool saw_bda_tbl = false;
+            for (const auto& b : out_24b.bindings) {
+                if (shader::IsBdaBufferTableBinding(b)) saw_bda_tbl = true;
+            }
+            CHECK(saw_bda_tbl, "Wave 24B missing BDA buffer table binding");
+            bool has_cap_psb = false, has_addr_psb = false, has_u2p = false;
+            for (size_t w = 5; w < out_24b.spirv.size();) {
+                const uint32_t op = out_24b.spirv[w] & 0xFFFFu;
+                const uint32_t wc = out_24b.spirv[w] >> 16;
+                if (!wc || w + wc > out_24b.spirv.size()) break;
+                if (op == 17u && wc >= 2u && out_24b.spirv[w + 1] == 5347u) has_cap_psb = true;
+                if (op == 14u && wc >= 3u && out_24b.spirv[w + 1] == 5348u) has_addr_psb = true;
+                if (op == 120u) has_u2p = true;
+                w += wc;
+            }
+            CHECK(has_cap_psb && has_addr_psb && has_u2p,
+                  "Wave 24B missing PSB SPIR-V ops (cap=%d addr=%d u2p=%d)",
+                  has_cap_psb ? 1 : 0, has_addr_psb ? 1 : 0, has_u2p ? 1 : 0);
+
+            // Wave 24B negative: stride-16 CbufTablePtr loaded via LDG.E.64 and used as STG.E target:
+            // in Compute it must NOT emit a read-only BDA buffer table binding (routes cleanly to BDA span table);
+            // in Fragment (no BDA span table) it must fail closed.
+            const uint32_t cs_24b_neg[7][4] = {
+                {0x00057ab9u, 0x06800c00u, 0x00000800u, 0x000fe200u}, // ULDC UR5, c[0x1a][0xc]
+                {0x05057899u, 0x00000004u, 0x0800063fu, 0x000fc800u}, // USHF.L UR5, UR5, 4
+                {0x00067ab9u, 0x06800400u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR6, c[0x1a][0x4]
+                {0xff027e24u, 0x00000005u, 0x0f8e00ffu, 0x000fe200u}, // IMAD.MOV R2, RZ, RZ, UR5
+                {0x02027981u, 0x00000006u, 0x081e8b00u, 0x000ea800u}, // LDG.E.64 R2, [R2+UR6]
+                {0x02007986u, 0x00000005u, 0x00100900u, 0x000fe200u}, // STG.E [R2], R5
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            shader::CompileInput neg_in{};
+            neg_in.program = {reinterpret_cast<const uint8_t*>(cs_24b_neg), sizeof(cs_24b_neg), 0x30000000ull,
+                              shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+            const auto neg_out = shader::CompileComputeWith(neg_in, shader::CompilerBackend::Native);
+            bool neg_has_bda_tbl = false, neg_has_bda_span = false;
+            for (const auto& b : neg_out.bindings) {
+                if (shader::IsBdaBufferTableBinding(b)) neg_has_bda_tbl = true;
+                if (shader::IsBdaSpanTableBinding(b)) neg_has_bda_span = true;
+            }
+            CHECK(!neg_has_bda_tbl, "Wave 24B negative STG to CbufTablePtr must not emit BDA buffer table");
+            CHECK(neg_out.ok && neg_has_bda_span,
+                  "Wave 24B negative STG in Compute should route to BDA span table (ok=%d span=%d err='%s')",
+                  neg_out.ok ? 1 : 0, neg_has_bda_span ? 1 : 0, neg_out.error);
+            if (neg_out.ok) {
+                std::string err;
+                CHECK(ValidateSpirv(neg_out.spirv, &err), "Wave 24B neg BDA span SPIR-V invalid: %s", err.c_str());
+            }
+            {
+                std::vector<uint8_t> fs_neg(128u + sizeof(cs_24b_neg), 0u);
+                fs_neg[72] = 0x0Fu;
+                std::memcpy(fs_neg.data() + 128u, cs_24b_neg, sizeof(cs_24b_neg));
+                shader::CompileInput fs_in{};
+                fs_in.program = {fs_neg.data(), fs_neg.size(), 0x30001000ull,
+                                 shader::ProgramIsa::Sm86, shader::ProgramStage::Fragment};
+                shader::native::StageLink fs_link{};
+                const auto fs_out = shader::native::CompileStage(fs_in, fs_link);
+                bool fs_has_bda_span = false;
+                for (const auto& b : fs_out.bindings) {
+                    if (shader::IsBdaSpanTableBinding(b)) fs_has_bda_span = true;
+                }
+                CHECK(fs_out.ok && fs_has_bda_span,
+                      "Wave 24B STG to CbufTablePtr in Fragment should route to BDA span table (ok=%d span=%d err='%s')",
+                      fs_out.ok ? 1 : 0, fs_has_bda_span ? 1 : 0, fs_out.error);
+                if (fs_out.ok) {
+                    std::string err;
+                    CHECK(ValidateSpirv(fs_out.spirv, &err), "Wave 24B Fragment BDA span SPIR-V invalid: %s", err.c_str());
+                }
+            }
+        }
+
+        // Wave 24B ISBE skew=1 output read-back in Mesh stage
+        {
+            const uint32_t mesh_code[4][4] = {
+                {0xff027424u, 0x3f800000u, 0x078e00ffu, 0x000fe200u}, // IMAD.MOV R2, RZ, RZ, 1.0f
+                {0xff007927u, 0x00000002u, 0x0000f800u, 0x0001e800u}, // ISBE.WR attr[RZ+0] skew=1 = R2
+                {0xff037923u, 0x00000000u, 0x0000f800u, 0x000fe600u}, // ISBE.RD R3 = attr[RZ+0] skew=1 out=1
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            const uint32_t fs_code[1][4] = {
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            std::vector<uint8_t> arena(0x200000u, 0u);
+            const uint64_t moff = 0x100000u, foff = 0x140000u;
+            // Minimal 128-byte SPH headers (type=MESH/FS with Position output on mesh)
+            arena[moff + 53] = 0xF0u; // AttrPosition X/Y/Z/W
+            arena[foff + 72] = 0x0Fu; // FS RT0 RGBA output mask
+            std::memcpy(arena.data() + moff + 128u, mesh_code, sizeof(mesh_code));
+            std::memcpy(arena.data() + foff + 128u, fs_code, sizeof(fs_code));
+            shader::ShaderEnvContext env{};
+            env.mesh_regs[0] = (32u << 0) | (32u << 16);
+            env.mesh_regs[1] = 2u;
+            const auto mb = shader::CompileSwitch2MeshBundleToSpirv(
+                arena.data(), 0, 0, moff, moff, foff, foff, &env);
+            CHECK(mb.ok, "Wave 24B ISBE skew=1 output read failed: %s", mb.error);
+            std::string err;
+            CHECK(ValidateSpirv(mb.mesh_cs_spirv, &err), "Wave 24B ISBE mesh SPIR-V invalid: %s", err.c_str());
+        }
+
+        // Wave 2: SM86 MESH ISBEWR.O.32 (region=0, is_32=1) primitive count, constant aligned/unaligned, and dynamic map writes
+        {
+            const uint32_t mesh_isbewr32[7][4] = {
+                {0x00007919u, 0x00000000u, 0x00002100u, 0x000e2800u}, // S2R R6? -> R0 = SR_TID.X
+                {0xff077424u, 0x00010203u, 0x078e00ffu, 0x000fe200u}, // IMAD.MOV.U32 R7, RZ, RZ, 0x00010203
+                {0xff007927u, 0x00000307u, 0x00008800u, 0x000fe800u}, // ISBEWR.O.32 [RZ+0x3], R7 (prim count)
+                {0xff007927u, 0x00000707u, 0x00008800u, 0x000fe800u}, // ISBEWR.O.32 [RZ+0x7], R7 (const aligned map)
+                {0xff007927u, 0x00000607u, 0x00008800u, 0x000fe800u}, // ISBEWR.O.32 [RZ+0x6], R7 (const unaligned map)
+                {0x00007927u, 0x00000707u, 0x00008800u, 0x000fe800u}, // ISBEWR.O.32 [R0+0x7], R7 (dynamic map)
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            const uint32_t fs_code[1][4] = {
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            std::vector<uint8_t> arena(0x200000u, 0u);
+            const uint64_t moff = 0x100000u, foff = 0x140000u;
+            arena[moff + 53] = 0xF0u; // AttrPosition X/Y/Z/W
+            arena[foff + 72] = 0x0Fu; // FS RT0 RGBA
+            std::memcpy(arena.data() + moff + 128u, mesh_isbewr32, sizeof(mesh_isbewr32));
+            std::memcpy(arena.data() + foff + 128u, fs_code, sizeof(fs_code));
+            shader::ShaderEnvContext env{};
+            env.mesh_regs[0] = (32u << 0) | (32u << 16);
+            env.mesh_regs[1] = 2u;
+            const auto mb = shader::CompileSwitch2MeshBundleToSpirv(
+                arena.data(), 0, 0, moff, moff, foff, foff, &env);
+            CHECK(mb.ok, "SM86 ISBEWR.O.32 mesh map write failed: %s", mb.error);
+            std::string err;
+            CHECK(ValidateSpirv(mb.mesh_cs_spirv, &err), "SM86 ISBEWR.O.32 mesh SPIR-V invalid: %s", err.c_str());
+        }
+
+        // Wave 2: Discontiguous GPU VA shader linearization across page boundary + zero-copy contiguous fast path
+        {
+            std::vector<uint8_t> arena(0x300000u, 0u);
+            // GPU VA 0x118ef80 + 0x80 (SPH) = 0x118f000 crosses a 4 KiB / 64 KiB boundary into page 0x118f000.
+            // Place SPH at CPU 0x120f80 (end of page 0x120000), and code (NOP + EXIT) at discontiguous CPU 0x240000!
+            const uint64_t gpu_va = 0x118ef80ull;
+            const uint64_t cpu_p0 = 0x120f80ull;
+            const uint64_t cpu_p1 = 0x240000ull;
+            arena[cpu_p0 + 72] = 0x0Fu; // FS RT0 output mask in SPH
+            const uint32_t fs_split[2][4] = {
+                {0x00007918u, 0x00000000u, 0x00000000u, 0x000fe200u}, // NOP
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            std::memcpy(arena.data() + cpu_p1, fs_split, sizeof(fs_split));
+            // Leave page immediately after cpu_p0 (0x121000) zeroed to prove contiguous read would hit [000]!
+            struct SplitMap {
+                uint64_t p0_gpu, p0_cpu, p1_gpu, p1_cpu;
+            } smap{0x118e000ull, 0x120000ull, 0x118f000ull, 0x240000ull};
+            shader::ShaderEnvContext env{};
+            env.fastmem_base = arena.data();
+            env.translate_va = [](uint64_t gva, void* u) -> uint64_t {
+                const auto* m = static_cast<const SplitMap*>(u);
+                const uint64_t pg = gva & ~0xFFFull;
+                const uint64_t off = gva & 0xFFFull;
+                if (pg == m->p0_gpu) return m->p0_cpu + off;
+                if (pg == m->p1_gpu) return m->p1_cpu + off;
+                return 0ull;
+            };
+            env.translate_user = &smap;
+            std::vector<uint8_t> scratch;
+            size_t meas = 0u;
+            const auto view = shader::native_cache::LinearizeProgramView(
+                arena.data(), cpu_p0, gpu_va, shader::ProgramStage::Fragment, &env, scratch, &meas);
+            CHECK(view.Valid() && meas == 128u + sizeof(fs_split),
+                  "Discontiguous LinearizeProgramView failed (valid=%d meas=%zu)", view.Valid() ? 1 : 0, meas);
+            CHECK(view.bytes == scratch.data() && !scratch.empty(),
+                  "Discontiguous shader should linearize into scratch");
+            const auto vs_cpu = 0x180000ull;
+            arena[vs_cpu + 53] = 0xF0u;
+            std::memcpy(arena.data() + vs_cpu + 128u, &fs_split[1], 16u);
+            smap.p0_gpu = 0x118e000ull; // keep split map intact for FS; VS uses contiguous fallback
+            const auto pair = shader::CompileSwitch2GraphicsPairToSpirv(
+                arena.data(), vs_cpu, 0x2000000ull, cpu_p0, gpu_va, &env);
+            CHECK(pair.ok, "Discontiguous GPU VA FS pair compile failed: %s", pair.error);
+            std::string err;
+            CHECK(ValidateSpirv(pair.fs_spirv, &err), "Discontiguous GPU VA FS SPIR-V invalid: %s", err.c_str());
+
+            // Contiguous fast path: verify zero-copy (scratch stays empty, bytes points directly into arena).
+            const uint64_t c_cpu = 0x160000ull;
+            arena[c_cpu + 72] = 0x0Fu;
+            std::memcpy(arena.data() + c_cpu + 128u, fs_split, sizeof(fs_split));
+            SplitMap cmap{0x1500000ull, c_cpu, 0x1501000ull, c_cpu + 0x1000ull};
+            env.translate_user = &cmap;
+            std::vector<uint8_t> scratch2;
+            size_t meas2 = 0u;
+            const auto view2 = shader::native_cache::LinearizeProgramView(
+                arena.data(), c_cpu, 0x1500000ull, shader::ProgramStage::Fragment, &env, scratch2, &meas2);
+            CHECK(view2.Valid() && view2.bytes == arena.data() + c_cpu && scratch2.empty(),
+                  "Contiguous LinearizeProgramView should take zero-copy fast path");
+        }
+
+        // Wave 24C: SM86 CALL.ABS.NOINC (0x343) explicitly rejects with "indirect call"
+        {
+            const uint32_t cs_24c[2][4] = {
+                {0x00007343u, 0x00000000u, 0x00000000u, 0x000fea00u}, // CALL.ABS.NOINC
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            shader::CompileInput in{};
+            in.program = {reinterpret_cast<const uint8_t*>(cs_24c), sizeof(cs_24c), 0x30000000ull,
+                          shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+            const auto out = shader::CompileComputeWith(in, shader::CompilerBackend::Native);
+            CHECK(!out.ok && std::strstr(out.error, "indirect call") != nullptr,
+                  "Wave 24C expected 'indirect call', got ok=%d err='%s'",
+                  out.ok ? 1 : 0, out.error);
+        }
+
+        // Wave 24D: GuardImpossible detects contradiction on conjunctive predicate P0 vs !P0
+        {
+            const uint32_t cs_24d[12][4] = {
+                {0x00007919u, 0x00000000u, 0x00002100u, 0x000e2800u}, // S2R R0, SR_TID.X
+                {0xff077424u, 0x00000010u, 0x078e00ffu, 0x000fe200u}, // IMAD.MOV.U32 R7, RZ, RZ, 16
+                {0x00007a0cu, 0x00009c00u, 0x03f06270u, 0x000fe200u}, // ISETP.LT.U32 P0, PT, R0, c[0][0x270], PT
+                {0x00187625u, 0x00005e00u, 0x078e0207u, 0x040fe200u}, // IMAD.WIDE R24, R0, c[0][0x178], R7
+                {0x18288981u, 0x00000006u, 0x0c1e1d00u, 0x00012200u}, // @!P0 LDG.E.128 R40, [R24]
+                {0x00007a0cu, 0x00009d00u, 0x03f06270u, 0x000fce00u}, // ISETP.LT.U32 P0, PT, R0, c[0][0x274], PT
+                {0x00007a0cu, 0x00009e00u, 0x00706670u, 0x000fe200u}, // ISETP.LT.U32.AND P0, PT, R0, c[0][0x278], P0
+                {0x00288625u, 0x00009400u, 0x078e0207u, 0x004fca00u}, // @!P0 IMAD.WIDE R40, R0, c[0][0x250], R7
+                {0x282c8981u, 0x00000006u, 0x0c1e1d00u, 0x000ea200u}, // @!P0 LDG.E.128 R44, [R40]
+                {0x00047ab9u, 0x00009800u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR4, c[0][0x260]
+                {0xff007986u, 0x0000002cu, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R44
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            const auto out_24d = compile_cs_words(cs_24d, 12u, "Wave 24D GuardImpossible conjunctive P0");
+            for (const auto& b : out_24d.bindings) {
+                CHECK(!shader::IsIndirectSsboBinding(b) && !shader::IsHandleProgramSsboBinding(b),
+                      "Wave 24D unexpectedly kept dead indirect/HP SSBO binding (cb=%u off=0x%x ind=0x%x)",
+                      b.cbuf_index, b.cbuf_offset, b.indirect_offset);
+            }
+        }
+
+        // Wave 25A: BDA span-table binding ABI invariants & non-BDA preservation
+        {
+            static_assert(sizeof(shader::DescriptorBindingSpec) == 56u);
+            shader::DescriptorBindingSpec sb{};
+            sb.type = 1u;
+            sb.cbuf_index = 0u;
+            sb.cbuf_offset = 0u;
+            sb.indirect_offset = shader::kBdaSpanTableIndirectOffset;
+            sb.handle_program = 0xFFFFFFFFu;
+            CHECK(shader::IsBdaSpanTableBinding(sb), "Wave 25A IsBdaSpanTableBinding failed");
+            CHECK(!shader::IsIndirectSsboBinding(sb) && !shader::IsFixedGpuVaBinding(sb) &&
+                      !shader::IsBdaBufferTableBinding(sb),
+                  "Wave 25A BDA span-table sentinel collided with existing binding predicate");
+
+            const uint32_t cs_plain[3][4] = {
+                {0x00047ab9u, 0x00c00000u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR4, c[3][0x0]
+                {0xff007986u, 0x00000005u, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R5
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            const auto out_plain = compile_cs_words(cs_plain, 3u, "Wave 25A plain SSBO stays Logical");
+            for (const auto& b : out_plain.bindings) {
+                CHECK(!shader::IsBdaSpanTableBinding(b),
+                      "Wave 25A plain SSBO shader unexpectedly emitted BDA span table");
+            }
+            for (size_t w = 5; w < out_plain.spirv.size();) {
+                const uint32_t op = out_plain.spirv[w] & 0xFFFFu;
+                const uint32_t wc = out_plain.spirv[w] >> 16;
+                if (!wc || w + wc > out_plain.spirv.size()) break;
+                CHECK(!(op == 14u && wc >= 3u && out_plain.spirv[w + 1] == 5348u),
+                      "Wave 25A plain SSBO shader unexpectedly switched to PhysicalStorageBuffer64");
+                w += wc;
+            }
+        }
+
+        // Wave 25B: Compute BDA span-table via LDS.64 pointer round-trip across LDG/STG widths
+        {
+            const uint32_t cs_25b[17][4] = {
+                {0x00047ab9u, 0x00c00000u, 0x00000a00u, 0x000fe200u}, // ULDC.64 UR4, c[3][0x0]
+                {0xff027984u, 0x00000000u, 0x00000a00u, 0x000ea200u}, // LDS.64 R2, [RZ+0]
+                {0x02067981u, 0x00000000u, 0x001ea100u, 0x000ea200u}, // LDG.E.U8 R6, [R2+0]
+                {0x02077981u, 0x00000100u, 0x001ea300u, 0x000ea200u}, // LDG.E.S8 R7, [R2+1]
+                {0x02087981u, 0x00000200u, 0x001ea500u, 0x000ea200u}, // LDG.E.U16 R8, [R2+2]
+                {0x02097981u, 0x00000400u, 0x001ea700u, 0x000ea200u}, // LDG.E.S16 R9, [R2+4]
+                {0x020a7981u, 0x00000800u, 0x001ea900u, 0x000ea200u}, // LDG.E R10, [R2+8]
+                {0x020c7981u, 0x00001000u, 0x001eab00u, 0x000ea200u}, // LDG.E.64 R12, [R2+16]
+                {0x02107981u, 0x00002000u, 0x001ead00u, 0x000ea200u}, // LDG.E.128 R16, [R2+32]
+                {0x02007986u, 0x00004006u, 0x00100100u, 0x000fe200u}, // STG.E.U8 [R2+64], R6
+                {0x02007986u, 0x00004408u, 0x00100500u, 0x000fe200u}, // STG.E.U16 [R2+68], R8
+                {0x02007986u, 0x0000480au, 0x00100900u, 0x000fe200u}, // STG.E [R2+72], R10
+                {0x02007986u, 0x0000500cu, 0x00100b00u, 0x000fe200u}, // STG.E.64 [R2+80], R12
+                {0x02007986u, 0x00006010u, 0x00100d00u, 0x000fe200u}, // STG.E.128 [R2+96], R16
+                {0xff007986u, 0x0000000au, 0x0c100904u, 0x000fe200u}, // STG.E [UR4], R10
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            const auto out_25b = compile_cs_words(cs_25b, 16u, "Wave 25B BDA span table widths");
+            uint32_t span_cnt = 0u;
+            for (const auto& b : out_25b.bindings) {
+                if (shader::IsBdaSpanTableBinding(b)) {
+                    ++span_cnt;
+                    CHECK(!b.is_written, "Wave 25B span table binding must be read-only");
+                    CHECK(b.cbuf_index == 0u && b.cbuf_offset == 0u, "Wave 25B span table cbuf fields mismatch");
+                }
+            }
+            for (const auto& b : out_25b.bindings) {
+                if (shader::IsBdaSpanTableBinding(b)) {
+                    CHECK(shader::IsBdaSpanTableWriteBinding(b),
+                          "Wave 26A read+write BDA span table must use write sentinel");
+                    CHECK(!shader::IsIndirectSsboBinding(b),
+                          "Wave 26A write BDA span table collided with IsIndirectSsboBinding");
+                }
+            }
+            CHECK(span_cnt == 1u, "Wave 25B expected exactly 1 BDA span table binding, got %u", span_cnt);
+            CHECK((out_25b.cbuf_mask & 1u) == 0u && out_25b.cbuf_used_sizes[0] == 0u,
+                  "Wave 25B span table falsely polluted cbuf_mask=0x%x used[0]=%u",
+                  out_25b.cbuf_mask, out_25b.cbuf_used_sizes[0]);
+            bool has_psb_mm = false, has_psb_cap = false, has_loop = false, has_aligned = false;
+            for (size_t w = 5; w < out_25b.spirv.size();) {
+                const uint32_t op = out_25b.spirv[w] & 0xFFFFu;
+                const uint32_t wc = out_25b.spirv[w] >> 16;
+                if (!wc || w + wc > out_25b.spirv.size()) break;
+                if (op == 14u && wc >= 3u && out_25b.spirv[w + 1] == 5348u && out_25b.spirv[w + 2] == 1u)
+                    has_psb_mm = true;
+                if (op == 17u && wc >= 2u && out_25b.spirv[w + 1] == 5347u) has_psb_cap = true;
+                if (op == 246u) has_loop = true; // OpLoopMerge
+                if (op == 61u && wc >= 5u && (out_25b.spirv[w + 4] & 2u) != 0u) has_aligned = true; // OpLoad Aligned
+                if (op == 62u && wc >= 4u && (out_25b.spirv[w + 3] & 2u) != 0u) has_aligned = true; // OpStore Aligned
+                w += wc;
+            }
+            CHECK(has_psb_mm && has_psb_cap && has_loop && has_aligned,
+                  "Wave 25B missing SPIR-V markers (mm=%d cap=%d loop=%d aligned=%d)",
+                  has_psb_mm ? 1 : 0, has_psb_cap ? 1 : 0, has_loop ? 1 : 0, has_aligned ? 1 : 0);
+        }
+
+        // Wave 26A: read-only BDA span table sentinel + StorageRelocations sub-interval BDA table test
+        {
+            const uint32_t cs_26a_ro[4][4] = {
+                {0xff027984u, 0x00000000u, 0x00000a00u, 0x000ea200u}, // LDS.64 R2, [RZ+0]
+                {0x020a7981u, 0x00000800u, 0x001ea900u, 0x000ea200u}, // LDG.E R10, [R2+8]
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+                {0x0000794du, 0x00000000u, 0x03800000u, 0x000fea00u}, // EXIT
+            };
+            const auto out_ro = compile_cs_words(cs_26a_ro, 3u, "Wave 26A read-only BDA span table");
+            uint32_t ro_cnt = 0u;
+            for (const auto& b : out_ro.bindings) {
+                if (shader::IsBdaSpanTableBinding(b)) {
+                    ++ro_cnt;
+                    CHECK(!shader::IsBdaSpanTableWriteBinding(b),
+                          "Wave 26A read-only BDA span table falsely marked write");
+                    CHECK(!b.is_written, "Wave 26A read-only BDA span table is_written must be false");
+                    CHECK(b.indirect_offset == shader::kBdaSpanTableIndirectOffset,
+                          "Wave 26A read-only BDA span table expected 0xFFFFFFFAu");
+                }
+            }
+            CHECK(ro_cnt == 1u, "Wave 26A expected 1 read-only BDA span table binding, got %u", ro_cnt);
+
+            struct RelocEntry { uint64_t old_hva; uint32_t old_sz; uint64_t new_hva; uint32_t new_sz; };
+            const std::vector<RelocEntry> moves = {
+                {0x800000000ull, 0x4000u, 0x810000000ull, 0x8000u},
+                {0x810000000ull, 0x8000u, 0x820000000ull, 0x10000u},
+            };
+            const gpu::StorageRelocations remap(moves);
+            // Split 32B span-table entry inside [old_hva, old_hva + old_sz)
+            uint64_t split_bda = 0x800001000ull;
+            uint32_t split_sz = 0x1000u;
+            remap(split_bda, split_sz);
+            CHECK(split_bda == 0x820001000ull && split_sz == 0xf000u,
+                  "Wave 26A split span relocation failed (bda=0x%llx sz=0x%x)",
+                  static_cast<unsigned long long>(split_bda), split_sz);
+            // 16B buffer-table {ehva, out_sz} entry
+            uint64_t tbl_ehva = 0x800000000ull;
+            uint32_t tbl_sz = 0x4000u;
+            remap(tbl_ehva, tbl_sz);
+            CHECK(tbl_ehva == 0x820000000ull && tbl_sz == 0x10000u,
+                  "Wave 26A buffer table relocation failed (bda=0x%llx sz=0x%x)",
+                  static_cast<unsigned long long>(tbl_ehva), tbl_sz);
+        }
+
+        // Wave 26B: Tegra TSC max_anisotropy hardware lookup table (bits 22:20)
+        {
+            static constexpr float kExpectedAniso[8] = {
+                1.0f, 2.0f, 4.0f, 6.0f, 8.0f, 10.0f, 12.0f, 16.0f
+            };
+            for (uint32_t raw = 0u; raw < 8u; ++raw) {
+                const uint32_t tsc[8] = {0xFF8FFFFFu | (raw << 20), 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+                const float got = gpu::tegra::TscMaxAnisotropy(tsc);
+                CHECK(got == kExpectedAniso[raw],
+                      "Wave 26B TscMaxAnisotropy(raw=%u) expected %.1f, got %.1f",
+                      raw, kExpectedAniso[raw], got);
+            }
+        }
+    }
+
+    std::printf("  PASS (Phase 2 SM86 native compiler + SPIR-V validation OK)\n");
 }
 
 void TestPhase2NupVdecAndNativeOrder() {
@@ -2244,6 +3701,12 @@ void TestPhase2NupVdecAndNativeOrder() {
               static_cast<unsigned long long>(nup.Selected().program_id));
         CHECK(nup.Selected().romfs_layers.size() == 3u, "S2E expected 3 RomFS layers, got %zu",
               nup.Selected().romfs_layers.size());
+        CHECK(nup.FindProgramRomFsLayers(0u) == nup.Selected().romfs_layers,
+              "S2E FindProgramRomFsLayers(0) must return merged Switch 2 Edition RomFS layers");
+        CHECK(nup.FindProgramRomFsLayers(1u) == nup.Selected().romfs_layers,
+              "S2E FindProgramRomFsLayers(1) must return merged Switch 2 Edition RomFS layers");
+        CHECK(nup.FindProgramRomFsLayers(2u).empty(),
+              "S2E FindProgramRomFsLayers(2) must be empty for absent program index");
         loader::VirtualRomFs vrom;
         CHECK(vrom.MountNup(&nup), "S2E VirtualRomFs::MountNup failed");
         // Expect 4 unique files: base.txt, ed.txt, shared.txt (upgraded), upg.txt!
@@ -2350,10 +3813,25 @@ void TestPhase2NupVdecAndNativeOrder() {
         vdec.Configure("video/vp9", 64u, 64u, 200u);
         uint64_t sid = 0u;
         uint8_t pkt[4] = {0x82u, 0x49u, 0x83u, 0x00u};
-        // Fill past kMaxQueuedInputs (WorkerLoop can pull up to kMaxDecodedAhead = 3 into decoded_).
-        size_t accepted = 0u;
+        // Wait for the worker to fill its decode-ahead queue before measuring
+        // input capacity. Otherwise a dequeue between two submissions can
+        // legitimately turn the second "busy" into an accepted packet.
+        constexpr size_t ahead = video::Nx2VideoEngine::kMaxDecodedAhead;
+        constexpr size_t capacity = ahead + video::Nx2VideoEngine::kMaxQueuedInputs;
+        const auto prime = [&] {
+            const auto target = vdec.DecodedFrames() + ahead;
+            for (size_t i = 0; i < ahead; ++i) {
+                pkt[3] = static_cast<uint8_t>(i);
+                CHECK(vdec.SubmitInput(pkt, sizeof(pkt), i * 1000ull, false, &sid),
+                      "predecode %zu was not admitted", i);
+            }
+            for (unsigned t = 0; t < 500 && vdec.DecodedFrames() < target; ++t) usleep(1000);
+            CHECK(vdec.DecodedFrames() == target, "worker did not reach decode-ahead capacity");
+        };
+        prime();
+        size_t accepted = ahead;
         size_t refused_at = 0u;
-        for (size_t i = 0; i < 40u; ++i) {
+        for (size_t i = ahead; i < 40u; ++i) {
             pkt[3] = static_cast<uint8_t>(i);
             if (vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(i) * 1000ull, false, &sid)) {
                 ++accepted;
@@ -2362,10 +3840,8 @@ void TestPhase2NupVdecAndNativeOrder() {
                 break;
             }
         }
-        CHECK(accepted >= video::Nx2VideoEngine::kMaxQueuedInputs,
-              "vdec must accept at least %zu burst packets (accepted=%zu)",
-              video::Nx2VideoEngine::kMaxQueuedInputs, accepted);
-        CHECK(refused_at > 0u, "vdec must eventually report ResultDecoderBusy when queue fills");
+        CHECK(accepted == capacity && refused_at == capacity,
+              "vdec must report busy exactly at capacity %zu (accepted=%zu)", capacity, accepted);
 
         // Non-retrying client ignores busy and submits two more distinct packets, then EOS.
         pkt[3] = static_cast<uint8_t>(refused_at + 1u);
@@ -2394,7 +3870,7 @@ void TestPhase2NupVdecAndNativeOrder() {
         CHECK(saw_eos && got_pts.size() == total_frames,
               "vdec non-retrying client lost frames: got=%zu want=%zu eos=%u",
               got_pts.size(), total_frames, saw_eos ? 1u : 0u);
-        for (size_t i = 0; i < total_frames; ++i) {
+        for (size_t i = 0; i < total_frames && i < got_pts.size(); ++i) {
             CHECK(got_pts[i] == static_cast<uint64_t>(i) * 1000ull,
                   "vdec non-retrying pts[%zu]=%llu want=%llu", i,
                   static_cast<unsigned long long>(got_pts[i]),
@@ -2403,19 +3879,16 @@ void TestPhase2NupVdecAndNativeOrder() {
 
         // Retrying client: retry the identical refused packet multiple times, then Flush() discards held packet.
         vdec.Configure("video/vp9", 64u, 64u, 300u);
+        prime();
         size_t r_idx = 0u;
-        for (size_t i = 0; i < 64u; ++i) {
+        for (size_t i = ahead; i < 64u; ++i) {
             pkt[3] = static_cast<uint8_t>(i);
-            if (!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(i) * 1000ull, false, &sid)) {
-                // Allow worker thread to finish pre-decoding up to kMaxDecodedAhead so inputs_ stays saturated.
-                usleep(2000);
-                if (!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(i) * 1000ull, false, &sid)) {
-                    r_idx = i;
-                    break;
-                }
+            if (!vdec.SubmitInput(pkt, sizeof(pkt), i * 1000ull, false, &sid)) {
+                r_idx = i;
+                break;
             }
         }
-        CHECK(r_idx >= video::Nx2VideoEngine::kMaxQueuedInputs, "retry test reached full queue");
+        CHECK(r_idx == capacity, "retry test reached full queue at %zu", r_idx);
         // Retrying exact same packet twice must deduplicate (held_input_ replaced, not pushed to inputs_).
         pkt[3] = static_cast<uint8_t>(r_idx);
         CHECK(!vdec.SubmitInput(pkt, sizeof(pkt), static_cast<uint64_t>(r_idx) * 1000ull, false, &sid),
@@ -2433,6 +3906,63 @@ void TestPhase2NupVdecAndNativeOrder() {
         CHECK(post_fl.image == 2u && post_fl.pts_us == 777000ull,
               "post-flush must emit 777000, not stale held_input_ (got pts=%llu)",
               static_cast<unsigned long long>(post_fl.pts_us));
+        vdec.Shutdown();
+    }
+
+    // 5. Nx2VideoEngine multi-buffer startup pre-roll & ClientHeldImages > 2 no-drop guard:
+    //    Multi-buffer rings (>= 3 registered images) must fill all registered free buffers at full
+    //    decode speed without artificial PTS usleep starvation, and never drop frames while the
+    //    client holds > 2 buffers.
+    {
+        video::Nx2VideoEngine vdec;
+        vdec.Init(
+            [](uint32_t id, video::VdecImageTarget* out, void*) -> bool {
+                out->image_id = id;
+                out->width = 64u;
+                out->height = 64u;
+                out->pitch = 64u;
+                out->size = 64u * 64u;
+                return true;
+            },
+            nullptr, nullptr, nullptr);
+        const uint8_t annexb_cfg[] = {0u, 0u, 0u, 1u, 0x67u, 0x42u, 0x00u, 0x1Eu};
+        vdec.Configure("video/avc", 64u, 64u, 400u, annexb_cfg, sizeof(annexb_cfg));
+        vdec.Start();
+        for (uint32_t id = 1u; id <= 4u; ++id) {
+            vdec.RegisterOrReleaseBuffer(id, false, 1u);
+        }
+        uint64_t sid = 0u;
+        const uint8_t pkt[8] = {0u, 0u, 0u, 1u, 0x65u, 0x88u, 0x84u, 0x00u};
+        const uint64_t t0_ns = platform::NowNs();
+        for (uint64_t i = 0u; i < 4u; ++i) {
+            CHECK(vdec.SubmitInput(pkt, sizeof(pkt), i * 33333ull, false, &sid),
+                  "vdec pre-roll submit %llu", static_cast<unsigned long long>(i));
+        }
+        for (int t = 0; t < 200 && vdec.CompletedSyncpt() < 404u; ++t) usleep(1000);
+        const uint64_t elapsed_ms = (platform::NowNs() - t0_ns) / 1000000ull;
+        CHECK(vdec.CompletedSyncpt() == 404u && vdec.TestOutputCount() == 4u,
+              "vdec 4-buf pre-roll incomplete: sp=%u out=%zu",
+              vdec.CompletedSyncpt(), vdec.TestOutputCount());
+        CHECK(elapsed_ms < 80ull,
+              "vdec 4-buf pre-roll stalled by PTS sleep (%llu ms >= 80 ms)",
+              static_cast<unsigned long long>(elapsed_ms));
+
+        // Client acquires 3 of 4 buffers (holding > 2), waits 80 ms, then submits 2 more frames and
+        // releases one buffer: decoder-side drop-behind must NOT drop frame 4 (pts=133332).
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            video::VdecOutputInfo oi{};
+            CHECK(vdec.GetOutputInfo(&oi, 2u + i), "vdec pre-roll acquire %u", i);
+        }
+        usleep(80000);
+        CHECK(vdec.SubmitInput(pkt, sizeof(pkt), 4ull * 33333ull, false, &sid), "vdec submit 4");
+        CHECK(vdec.SubmitInput(pkt, sizeof(pkt), 5ull * 33333ull, false, &sid), "vdec submit 5");
+        vdec.RegisterOrReleaseBuffer(1u, true, 10u);
+        video::VdecOutputInfo o4{};
+        for (int t = 0; t < 200 && !vdec.GetOutputInfo(&o4, 11u); ++t) usleep(1000);
+        CHECK(o4.image == 1u && o4.pts_us == 4ull * 33333ull,
+              "vdec client_held>2 dropped frame 4: got pts=%llu want=%llu",
+              static_cast<unsigned long long>(o4.pts_us),
+              static_cast<unsigned long long>(4ull * 33333ull));
         vdec.Shutdown();
     }
 
@@ -2664,6 +4194,66 @@ void TestImageRegistryAndGob() {
         CHECK(m_old.matched && m_old.kind == SurfaceKind::Rt && m_old.slot == 406u,
               "newer rendered RT must beat stale older-frame Depth");
 
+        // Regression test: an older-frame 2D Vol must NEVER shadow a newer rendered RT at the same VA,
+        // while a same-frame Vol still takes priority for mipmapped/layered targets.
+        ImageRegistry vreg;
+        vreg.Clear();
+        vreg.Reserve(4);
+        vreg.AddVol(7u, 0x815c980000ull, 1920u, 1080u, 1u, 1u, 1u, 1u, 0ull, 1920u * 1080u * 4u,
+                    VK_FORMAT_R8G8B8A8_UNORM, /*last_used_frame=*/50ull, false, false, 1u);
+        vreg.AddRt(163u, 0x815c980000ull, 1920u, 1080u, VK_FORMAT_R8G8B8A8_UNORM, false, 100ull,
+                   false, false, false, false, /*last_render_frame=*/100ull);
+        vreg.Finalize();
+        SurfaceQuery qv{};
+        qv.gpu_va = 0x815c980000ull; qv.width = 1920u; qv.height = 1080u; qv.tex_type = 1u;
+        qv.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const SurfaceMatch mv_rt = vreg.Find(qv);
+        CHECK(mv_rt.matched && mv_rt.kind == SurfaceKind::Rt && mv_rt.slot == 163u,
+              "newer rendered RT must beat stale older-frame Vol at same VA");
+        ImageRegistry vreg_same;
+        vreg_same.Clear();
+        vreg_same.Reserve(4);
+        vreg_same.AddVol(8u, 0x815c980000ull, 1920u, 1080u, 1u, 1u, 1u, 1u, 0ull, 1920u * 1080u * 4u,
+                         VK_FORMAT_R8G8B8A8_UNORM, /*last_used_frame=*/100ull, false, false, 1u);
+        vreg_same.AddRt(164u, 0x815c980000ull, 1920u, 1080u, VK_FORMAT_R8G8B8A8_UNORM, false, 100ull,
+                        false, false, false, false, /*last_render_frame=*/100ull);
+        vreg_same.Finalize();
+        const SurfaceMatch mv_same = vreg_same.Find(qv);
+        CHECK(mv_same.matched && mv_same.kind == SurfaceKind::Vol && mv_same.slot == 8u,
+              "same-frame Vol should retain priority over RT at same VA");
+
+        // Regression test (Wave 5C): sampling an older-written Vol on frame 100 bumps last_used_frame
+        // to 100 while last_write_frame stays 50; a live RT rendered on frame 100 MUST beat it!
+        ImageRegistry vreg_sampled;
+        vreg_sampled.Clear();
+        vreg_sampled.Reserve(4);
+        vreg_sampled.AddVol(9u, 0x815c980000ull, 1920u, 1080u, 1u, 1u, 1u, 1u, 0ull, 1920u * 1080u * 4u,
+                            VK_FORMAT_R8G8B8A8_UNORM, /*last_used_frame=*/100ull, false, false, 1u,
+                            nullptr, 0ull, false, /*last_write_frame=*/50ull);
+        vreg_sampled.AddRt(165u, 0x815c980000ull, 1920u, 1080u, VK_FORMAT_R8G8B8A8_UNORM, false, 100ull,
+                           false, false, false, false, /*last_render_frame=*/100ull);
+        vreg_sampled.Finalize();
+        const SurfaceMatch mv_sampled = vreg_sampled.Find(qv);
+        CHECK(mv_sampled.matched && mv_sampled.kind == SurfaceKind::Rt && mv_sampled.slot == 165u,
+              "live rendered RT must beat older-written Vol even if Vol was sampled on current frame");
+
+        // Regression test (Wave 5C): an unrendered RT (last_render_frame==0) with matching format must
+        // NEVER beat a rendered RT (last_render_frame>0) at the same VA.
+        ImageRegistry rreg_unren;
+        rreg_unren.Clear();
+        rreg_unren.Reserve(4);
+        rreg_unren.AddRt(10u, 0x815d000000ull, 1920u, 1080u, VK_FORMAT_R8G8B8A8_UNORM, false, 100ull,
+                         false, false, false, false, /*last_render_frame=*/0ull);
+        rreg_unren.AddRt(11u, 0x815d000000ull, 1920u, 1080u, VK_FORMAT_B8G8R8A8_UNORM, false, 99ull,
+                         false, false, false, false, /*last_render_frame=*/99ull);
+        rreg_unren.Finalize();
+        SurfaceQuery qr{};
+        qr.gpu_va = 0x815d000000ull; qr.width = 1920u; qr.height = 1080u; qr.tex_type = 1u;
+        qr.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const SurfaceMatch mr_unren = rreg_unren.Find(qr);
+        CHECK(mr_unren.matched && mr_unren.kind == SurfaceKind::Rt && mr_unren.slot == 11u,
+              "rendered RT must beat unrendered placeholder RT even if unrendered format matches");
+
         // DRS GOB-padded depth recency: newer unpadded 854x480 Depth must beat stale exact-dim 864x480 Depth.
         ImageRegistry dreg_drs;
         dreg_drs.Clear();
@@ -2679,6 +4269,72 @@ void TestImageRegistryAndGob() {
         const SurfaceMatch m_drs = dreg_drs.Find(q_drs);
         CHECK(m_drs.matched && m_drs.kind == SurfaceKind::Depth && m_drs.slot == 21u,
               "newer GOB-compatible DRS depth (854x480) must beat stale padded slot (864x480)");
+
+        // Regression test (Wave 6A): a zombie/unrendered or dim/BPP-mismatched Depth slot must NEVER
+        // shadow a non-depth LUT or compressed texture reusing the same VA.
+        ImageRegistry dreg_lut;
+        dreg_lut.Clear();
+        dreg_lut.Reserve(4);
+        dreg_lut.AddDepth(22u, 0x8160000000ull, 1920u, 1080u, 1u, 1u, 0ull, nullptr,
+                          VK_FORMAT_D32_SFLOAT_S8_UINT, /*last_used_frame=*/100ull, false,
+                          /*last_render_frame=*/100ull);
+        dreg_lut.AddDepth(23u, 0x8161000000ull, 1920u, 1080u, 1u, 1u, 0ull, nullptr,
+                          VK_FORMAT_D32_SFLOAT_S8_UINT, /*last_used_frame=*/100ull, false,
+                          /*last_render_frame=*/0ull);
+        dreg_lut.Finalize();
+        SurfaceQuery q_lut{};
+        q_lut.gpu_va = 0x8160000000ull; q_lut.width = 128u; q_lut.height = 2u; q_lut.tex_type = 1u;
+        q_lut.tic_fmt = 0x03u; q_lut.want_vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+        CHECK(!dreg_lut.Find(q_lut).matched,
+              "128x2 RGBA16F LUT must never alias onto 1920x1080 D32S8 Depth slot");
+
+        // Regression test (Wave 11I): BGRA8<->RGBA8 sampled match, fresher render_frame priority over
+        // older RGBA8 RT or unwritten Vol, BGRA8 compute storage Rgba8Storage view, and UNORM->sRGB Srgb view.
+        {
+            ImageRegistry mreg;
+            mreg.Clear();
+            mreg.Reserve(8);
+            mreg.AddRt(10u, 0x815c820000ull, 1920u, 1080u, VK_FORMAT_R8G8B8A8_UNORM, false, 50ull,
+                       false, false, false, true, /*last_render_frame=*/50ull);
+            mreg.AddRt(163u, 0x815c820000ull, 1920u, 1080u, VK_FORMAT_B8G8R8A8_UNORM, false, 10163ull,
+                       false, false, true, true, /*last_render_frame=*/10163ull, 0ull,
+                       /*has_rgba8_storage=*/true, /*has_srgb=*/true);
+            mreg.AddVol(1u, 0x815c820000ull, 1920u, 1080u, 1u, 1u, 1u, 1u, 0ull, 0ull,
+                        VK_FORMAT_R8G8B8A8_UNORM, 10163ull, false, false, 0u, nullptr, 0ull, false,
+                        /*last_write_frame=*/0ull);
+            mreg.Finalize();
+            SurfaceQuery q_bgra{};
+            q_bgra.gpu_va = 0x815c820000ull; q_bgra.width = 1920u; q_bgra.height = 1080u; q_bgra.tex_type = 1u;
+            q_bgra.tic_fmt = 0x08u; q_bgra.want_vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; q_bgra.for_storage = false;
+            const SurfaceMatch m_bgra = mreg.Find(q_bgra);
+            CHECK(m_bgra.matched && m_bgra.kind == SurfaceKind::Rt && m_bgra.slot == 163u,
+                  "fresher BGRA8 RT must beat stale RGBA8 RT and unwritten Vol on TIC 0x08 sampled query");
+
+            SurfaceQuery q_st = q_bgra;
+            q_st.for_storage = true;
+            const SurfaceMatch m_st = mreg.Find(q_st);
+            CHECK(m_st.matched && m_st.kind == SurfaceKind::Rt && m_st.slot == 163u &&
+                  m_st.view == SurfaceViewVariant::Rgba8Storage,
+                  "BGRA8 RT with Rgba8Storage view must satisfy R8G8B8A8_UNORM compute storage query");
+
+            SurfaceQuery q_srgb = q_bgra;
+            q_srgb.srgb = true;
+            q_srgb.want_vk_fmt = VK_FORMAT_R8G8B8A8_SRGB;
+            const SurfaceMatch m_srgb = mreg.Find(q_srgb);
+            CHECK(m_srgb.matched && m_srgb.kind == SurfaceKind::Rt && m_srgb.slot == 163u &&
+                  m_srgb.view == SurfaceViewVariant::Srgb,
+                  "UNORM RT sampled via sRGB TIC must select SurfaceViewVariant::Srgb");
+        }
+        SurfaceQuery q_bc{};
+        q_bc.gpu_va = 0x8160000000ull; q_bc.width = 1920u; q_bc.height = 1080u; q_bc.tex_type = 1u;
+        q_bc.tic_fmt = 0x24u; q_bc.want_vk_fmt = VK_FORMAT_UNDEFINED;
+        CHECK(!dreg_lut.Find(q_bc).matched,
+              "block-compressed non-depth TIC must never alias onto Depth slot");
+        SurfaceQuery q_unren{};
+        q_unren.gpu_va = 0x8161000000ull; q_unren.width = 1920u; q_unren.height = 1080u; q_unren.tex_type = 1u;
+        q_unren.tic_fmt = 0x09u; q_unren.want_vk_fmt = VK_FORMAT_R32_SFLOAT;
+        CHECK(!dreg_lut.Find(q_unren).matched,
+              "unrendered zombie Depth slot (last_render_frame==0) must never shadow non-depth texture");
     }
     // Cube, CubeArray, VolMip, and skip_vol
     {
@@ -3650,96 +5306,500 @@ static void TestPackRtBlendAndTexelBufferTic() {
 }
 
 void TestTextureBufferTrackCachedAndIsInteger() {
-    std::printf("[TEST] TextureBufferDescriptor::is_integer & TrackCached(BitwiseOr32)...\n");
-    using namespace Shader;
+    std::printf("[TEST] TextureBufferDescriptor::is_integer & TrackCached(BitwiseOr32) via native SM86...\n");
+    struct Instruction { uint32_t words[4]; };
+    auto make_ldc32 = [](uint32_t dst, uint32_t offset) -> Instruction {
+        return Instruction{{
+            0x7b82u | ((dst & 0xFFu) << 16) | (255u << 24),
+            ((offset & 0xFFFFu) << 6),
+            (4u << 9),
+            0u,
+        }};
+    };
+    // LOP3.LUT (0x212) Form=1, lut=0xFC (a | b, also handled by native TIC|TSC pairing)
+    auto make_or = [](uint32_t dst, uint32_t ra, uint32_t rb) -> Instruction {
+        return Instruction{{
+            0x7212u | ((dst & 0xFFu) << 16) | ((ra & 0xFFu) << 24),
+            rb & 0xFFu,
+            0xFFu | (0xFCu << 8) | (7u << 17) | (7u << 23),
+            0u,
+        }};
+    };
+    // TLD.LZ.1D (0x367 Form=1): shape=0, lod=1(bits 87..89 -> bits 23..25 of w2),
+    // mask=1(bits 72..75 -> bit 8 of w2), spar=7(bits 81..83 -> bits 17..19 of w2), A=coord(RZ=255), B=handle_reg
+    auto make_tld_buf = [](uint32_t dst, uint32_t handle_reg) -> Instruction {
+        return Instruction{{
+            0x7367u | ((dst & 0xFFu) << 16) | (255u << 24),
+            handle_reg & 0xFFu,
+            (1u << 8) | (7u << 17) | (1u << 23),
+            0u,
+        }};
+    };
+    constexpr Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
 
-    class MockEnv final : public Environment {
-    public:
-        u64 ReadInstruction(u32) override { return 0; }
-        u32 ReadCbufValue(u32 index, u32 offset) override {
-            if (index != 0u) return 0u;
-            switch (offset) {
-            case 0x20u: return 0x10u;       // integer TBUF TIC index
-            case 0x24u: return 3u << 20;    // TSC index
-            case 0x30u: return 0x11u;       // normalized/float TBUF TIC index
-            case 0x34u: return 3u << 20;    // TSC index
-            default: return 0u;
-            }
-        }
-        TextureType ReadTextureType(u32) override { return TextureType::Buffer; }
-        TexturePixelFormat ReadTexturePixelFormat(u32 raw_handle) override {
-            return (raw_handle & 0xFFFFFu) == 0x10u ? TexturePixelFormat::R32_UINT
-                                                    : TexturePixelFormat::A8B8G8R8_UNORM;
-        }
-        bool IsTexturePixelFormatInteger(u32 raw_handle) override {
-            return (raw_handle & 0xFFFFFu) == 0x10u;
-        }
-        u32 ReadViewportTransformState() override { return 0; }
-        u32 TextureBoundBuffer() const override { return 0; }
-        u32 LocalMemorySize() const override { return 0; }
-        u32 SharedMemorySize() const override { return 0; }
-        std::array<u32, 3> WorkgroupSize() const override { return {1, 1, 1}; }
-        bool HasHLEMacroState() const override { return false; }
-        std::optional<ReplaceConstant> GetReplaceConstBuffer(u32, u32) override { return std::nullopt; }
-        void Dump(u64, u64) override {}
+    std::vector<uint8_t> tic_pool(64u * 32u, 0u);
+    auto set_tic = [&](uint32_t idx, uint32_t comp_type, uint32_t tex_type) {
+        uint32_t w0 = comp_type << 7;
+        uint32_t w4 = tex_type << 23;
+        std::memcpy(tic_pool.data() + idx * 32u + 0u, &w0, 4);
+        std::memcpy(tic_pool.data() + idx * 32u + 16u, &w4, 4);
+    };
+    set_tic(0x10u, 4u /* U32 */, 6u /* Buffer */);
+    set_tic(0x11u, 0u /* F32 */, 6u /* Buffer */);
+
+    uint32_t cbuf0[32]{};
+    cbuf0[0x20u / 4u] = 0x10u;
+    cbuf0[0x24u / 4u] = 3u << 20;
+    cbuf0[0x30u / 4u] = 0x11u;
+    cbuf0[0x34u / 4u] = 3u << 20;
+
+    constexpr Instruction kLdcOut{{0x000a7b82u | (255u << 24), (0x40u << 6), (5u << 9), 0u}};
+    constexpr Instruction kStgOut4{{0x00007986u | (10u << 24), 4u, (4u << 9), 0u}};
+    constexpr Instruction kStgOut5{{0x00007986u | (10u << 24), 5u, (4u << 9), 0u}};
+    constexpr Instruction kStgOut6{{0x00007986u | (10u << 24), 6u, (4u << 9), 0u}};
+
+    const Instruction prog[] = {
+        make_ldc32(0u, 0x20u),
+        make_ldc32(1u, 0x24u),
+        make_or(0u, 0u, 1u),
+        make_tld_buf(4u, 0u),
+        make_ldc32(2u, 0x30u),
+        make_ldc32(3u, 0x34u),
+        make_or(2u, 2u, 3u),
+        make_tld_buf(5u, 2u),
+        make_tld_buf(6u, 0u), // duplicate combined handle cb0[0x20] | cb0[0x24]
+        kLdcOut,
+        kStgOut4,
+        kStgOut5,
+        kStgOut6,
+        kExit,
     };
 
-    ObjectPool<IR::Inst> inst_pool{64};
-    ObjectPool<IR::Block> block_pool{8};
-    IR::Block* block = block_pool.Create(inst_pool);
-
-    auto append_tbuf_fetch = [&](u32 off_lo, u32 off_hi) -> IR::Inst* {
-        block->AppendNewInst(IR::Opcode::GetCbufU32, {IR::Value{0u}, IR::Value{off_lo}});
-        IR::Inst* c_lo = &block->Instructions().back();
-        block->AppendNewInst(IR::Opcode::GetCbufU32, {IR::Value{0u}, IR::Value{off_hi}});
-        IR::Inst* c_hi = &block->Instructions().back();
-        block->AppendNewInst(IR::Opcode::BitwiseOr32, {IR::Value{c_lo}, IR::Value{c_hi}});
-        IR::Inst* handle = &block->Instructions().back();
-        IR::TextureInstInfo info{};
-        info.type.Assign(TextureType::Buffer);
-        block->AppendNewInst(IR::Opcode::BindlessImageFetch,
-                             {IR::Value{handle}, IR::Value{0u}, IR::Value{0u}, IR::Value{0u}, IR::Value{0u}});
-        IR::Inst* fetch = &block->Instructions().back();
-        fetch->SetFlags(info);
-        return fetch;
+    shader::ShaderEnvContext env{};
+    env.workgroup_size[0] = 32u;
+    env.tic_pool_ptr = tic_pool.data();
+    env.cbuf_ptrs[0][0] = reinterpret_cast<const uint8_t*>(cbuf0);
+    env.cbuf_sizes[0][0] = sizeof(cbuf0);
+    const shader::ProgramView view{
+        reinterpret_cast<const uint8_t*>(prog), sizeof(prog),
+        0x10000000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
     };
+    const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+    CHECK(out.ok, "TBUF native compile failed: %s", out.error);
+    if (out.ok) {
+        std::string serr;
+        CHECK(ValidateSpirv(out.spirv, &serr), "TBUF SPIR-V invalid: %s", serr.c_str());
+    }
 
-    IR::Inst* fetch_int = append_tbuf_fetch(0x20u, 0x24u);
-    IR::Inst* fetch_flt = append_tbuf_fetch(0x30u, 0x34u);
-    // Reuse combined handle (cb0[0x20] | cb0[0x24]) to verify TrackCached + descriptor dedup.
-    IR::Inst* fetch_int_dup = append_tbuf_fetch(0x20u, 0x24u);
-
-    IR::Program program{};
-    program.stage = Stage::Compute;
-    program.blocks.push_back(block);
-    program.post_order_blocks.push_back(block);
-
-    HostTranslateInfo host_info{};
-    host_info.ApplyDescriptorLimitPolicy();
-    MockEnv env;
-    Optimization::TexturePass(env, program, host_info);
-
-    const auto& tbufs = program.info.texture_buffer_descriptors;
+    std::vector<const shader::DescriptorBindingSpec*> tbufs;
+    for (const auto& b : out.bindings) {
+        if (b.type == 4u) tbufs.push_back(&b);
+    }
     CHECK(tbufs.size() == 2u, "expected 2 deduplicated texture buffer descriptors, got %zu", tbufs.size());
     if (tbufs.size() == 2u) {
-        CHECK(tbufs[0].has_secondary && tbufs[0].cbuf_index == 0u && tbufs[0].cbuf_offset == 0x20u &&
-                  tbufs[0].secondary_cbuf_index == 0u && tbufs[0].secondary_cbuf_offset == 0x24u &&
-                  tbufs[0].is_integer,
-              "combined BitwiseOr32 integer TBUF descriptor fields mismatch");
-        CHECK(tbufs[1].has_secondary && tbufs[1].cbuf_index == 0u && tbufs[1].cbuf_offset == 0x30u &&
-                  tbufs[1].secondary_cbuf_index == 0u && tbufs[1].secondary_cbuf_offset == 0x34u &&
-                  !tbufs[1].is_integer,
-              "combined BitwiseOr32 non-integer TBUF descriptor fields mismatch");
+        CHECK(tbufs[0]->has_secondary && tbufs[0]->cbuf_index == 0u && tbufs[0]->cbuf_offset == 0x20u &&
+                  tbufs[0]->sec_cbuf_index == 0u && tbufs[0]->sec_cbuf_offset == 0x24u &&
+                  tbufs[0]->tex_type == 1u,
+              "combined BitwiseOr32 integer TBUF descriptor fields mismatch (tex_type=%u)", tbufs[0]->tex_type);
+        CHECK(tbufs[1]->has_secondary && tbufs[1]->cbuf_index == 0u && tbufs[1]->cbuf_offset == 0x30u &&
+                  tbufs[1]->sec_cbuf_index == 0u && tbufs[1]->sec_cbuf_offset == 0x34u &&
+                  tbufs[1]->tex_type == 0u,
+              "combined BitwiseOr32 non-integer TBUF descriptor fields mismatch (tex_type=%u)", tbufs[1]->tex_type);
     }
-    CHECK(fetch_int->Flags<IR::TextureInstInfo>().is_integer == 1u &&
-              fetch_int->Flags<IR::TextureInstInfo>().descriptor_index == 0u,
-          "integer ImageFetch flag or descriptor_index mismatch");
-    CHECK(fetch_flt->Flags<IR::TextureInstInfo>().is_integer == 0u &&
-              fetch_flt->Flags<IR::TextureInstInfo>().descriptor_index == 1u,
-          "float ImageFetch flag or descriptor_index mismatch");
-    CHECK(fetch_int_dup->Flags<IR::TextureInstInfo>().is_integer == 1u &&
-              fetch_int_dup->Flags<IR::TextureInstInfo>().descriptor_index == 0u,
-          "dedup integer ImageFetch flag or descriptor_index mismatch");
+    std::printf("  PASS\n");
+}
+
+void TestDynamicBindlessCbufArray() {
+    std::printf("[TEST] Dynamic Ampere bindless cbuf array (c17[0x540 + dyn] + SHF.L 49-bit VA)...\n");
+    struct Instruction { uint32_t words[4]; };
+    constexpr Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
+    // S2R R0, SR_TID.X (0x21)
+    constexpr Instruction kS2rTid{{0x00007919u, 0u, 0x2100u, 0u}};
+    // LOP3.LUT R0, R0, 0x30, RZ, 0xC0 -> R0 & 0x30
+    constexpr Instruction kMask4{{0x00007812u, 0x30u, 0xFFu | (0xC0u << 8) | (7u << 17) | (7u << 23), 0u}};
+    // SHF.R.U32.HI R0, RZ, 4, R0 -> OpShiftRightLogical(R0, 4) -> {0, 1, 2, 3}
+    // (C=0, mode=3 U32, right=bit 12, high=bit 16)
+    constexpr Instruction kShr4{{0xff007819u, 4u, 0x00u | (3u << 9) | (1u << 12) | (1u << 16), 0u}};
+    // SHF.L.U32 R0, R0, 3, RZ -> {0, 8, 16, 24}
+    constexpr Instruction kShl3{{0x00007819u, 3u, 0xffu | (3u << 9), 0u}};
+    // LDC.64 R2, c[17][R0 + 0x540] (0xb82, A=0, off=0x540, bank=17, kind=5)
+    constexpr Instruction kLdc64Dyn{{0x00027b82u, (0x540u << 6) | (17u << 22), (5u << 9), 0u}};
+    // SHF.L.U32 R2, R2, 4, RZ (0x819, dst=2, A=2, imm=4, C=255, mode=3(U32), right=0, high=0)
+    constexpr Instruction kShfL4{{0x02027819u, 4u, 0xffu | (3u << 9), 0u}};
+    // LDG.E.128 R4, [R2 + 0x10] (0x981, dst=4, A=2, off=0x10, kind=6 -> bits73..75=6)
+    constexpr Instruction kLdg128{{0x02047981u, (0x10u << 8), (6u << 9), 0u}};
+    constexpr Instruction kLdcOut{{0x000a7b82u | (255u << 24), (0x40u << 6), (5u << 9), 0u}};
+    constexpr Instruction kStgOut{{0x00007986u | (10u << 24), 4u, (4u << 9), 0u}};
+
+    const Instruction prog[] = {kS2rTid, kMask4, kShr4, kShl3, kLdc64Dyn, kShfL4, kLdg128, kLdcOut, kStgOut, kExit};
+    shader::ShaderEnvContext env{};
+    env.workgroup_size[0] = 32u;
+    const shader::ProgramView view{
+        reinterpret_cast<const uint8_t*>(prog), sizeof(prog),
+        0x10000000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+    };
+    const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+    CHECK(out.ok, "Dynamic bindless cbuf array compile failed: %s", out.error);
+    if (out.ok) {
+        std::string serr;
+        CHECK(ValidateSpirv(out.spirv, &serr), "Dynamic bindless cbuf array SPIR-V invalid: %s", serr.c_str());
+    }
+
+    std::vector<shader::DescriptorBindingSpec> ssbos;
+    for (const auto& b : out.bindings) {
+        if (shader::IsBindlessCbufBinding(b)) ssbos.push_back(b);
+    }
+    CHECK(ssbos.size() >= 4u, "Expected >= 4 bindless cbuf array SSBO descriptors, got %zu", ssbos.size());
+    bool found[4]{};
+    for (const auto& d : ssbos) {
+        CHECK(shader::IsBindlessCbufBinding(d) && d.cbuf_index == 17u,
+              "Expected bindless cbuf descriptor in bank 17, got ind=0x%x bank=%u off=0x%x",
+              d.indirect_offset, d.cbuf_index, d.cbuf_offset);
+        for (uint32_t k = 0; k < 4u; ++k) {
+            if (d.cbuf_index == 17u && d.cbuf_offset == 0x540u + k * 8u) found[k] = true;
+        }
+    }
+    CHECK(found[0] && found[1] && found[2] && found[3],
+          "Missing dynamic bindless cbuf slots 0x540..0x558 (%d,%d,%d,%d)",
+          found[0], found[1], found[2], found[3]);
+    std::printf("  PASS (%zu dynamic bindless slots tracked)\n", ssbos.size());
+}
+
+void TestBindlessDemand() {
+    // A register is reused on a different control path. The two paths
+    // reconverge before an access guarded by the original condition.
+    const std::string source = R"(
+OpCapability Shader
+OpCapability SampledImageArrayDynamicIndexing
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %ssbo %heap %face
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %heap DescriptorSet 2
+OpDecorate %heap Binding 0
+OpDecorate %ssbo DescriptorSet 1
+OpDecorate %ssbo Binding 6
+OpDecorate %arr ArrayStride 4
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %face BuiltIn FrontFacing
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%u = OpTypeInt 32 0
+%bool = OpTypeBool
+%f = OpTypeFloat 32
+%zero = OpConstant %u 0
+%other = OpConstant %u 107
+%limit = OpConstant %u 65536
+%mask = OpConstant %u 1048575
+%img = OpTypeImage %f 2D 0 0 0 1 Unknown
+%table = OpTypeArray %img %limit
+%heapPtr = OpTypePointer UniformConstant %table
+%imgPtr = OpTypePointer UniformConstant %img
+%arr = OpTypeRuntimeArray %u
+%block = OpTypeStruct %arr
+%bufPtr = OpTypePointer StorageBuffer %block
+%itemPtr = OpTypePointer StorageBuffer %u
+%boolPtr = OpTypePointer Input %bool
+%face = OpVariable %boolPtr Input
+%ssbo = OpVariable %bufPtr StorageBuffer
+%heap = OpVariable %heapPtr UniformConstant
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%cond = OpLoad %bool %face
+OpSelectionMerge %merge None
+OpBranchConditional %cond %left %right
+%left = OpLabel
+%p = OpAccessChain %itemPtr %ssbo %zero %zero
+%handle = OpLoad %u %p
+OpBranch %merge
+%right = OpLabel
+%unknown = OpIAdd %u %other %other
+OpBranch %merge
+%merge = OpLabel
+%value = OpPhi %u %handle %left %unknown %right
+%flip = OpLogicalNot %bool %cond
+OpSelectionMerge %end None
+OpBranchConditional %cond %use %end
+%use = OpLabel
+%low = OpBitwiseAnd %u %value %mask
+%valid = OpULessThan %bool %low %limit
+%tic = OpSelect %u %valid %low %zero
+%slot = OpAccessChain %imgPtr %heap %tic
+%image = OpLoad %img %slot
+OpBranch %end
+%end = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+    std::vector<shader::DescriptorBindingSpec> bindings(3);
+    auto& b = bindings[2];
+    b.binding = 6; b.type = 1; b.stage_mask = 2;
+    auto assemble = [](const std::string& body) {
+        std::vector<uint32_t> spv;
+        spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+        CHECK(tools.Assemble(body, &spv), "demand test assembly");
+        std::string errors;
+        CHECK(ValidateSpirv(spv, &errors), "demand test validation %s", errors.c_str());
+        return spv;
+    };
+    const auto good = assemble(source);
+    const auto plan = shader::AnalyzeTicAccess(good, bindings, 2, 1);
+    CHECK(plan.complete && plan.count == 1 && plan.sources[0] == 2, "guarded storage source");
+    auto direct = source;
+    direct.replace(direct.find("%p = OpAccessChain"), direct.find("OpBranch %merge") -
+                   direct.find("%p = OpAccessChain"), "");
+    std::string prefix = "%p = OpAccessChain %itemPtr %ssbo %zero %zero\n%handle = OpLoad %u %p\n";
+    std::string tail;
+    for (unsigned i = 0; i < 18; ++i) {
+        auto id = std::to_string(i);
+        prefix += "%test" + id + " = OpLoad %bool %face\n";
+        tail += "OpSelectionMerge %stop" + id + " None\nOpBranchConditional %test" + id +
+                " %work" + id + " %stop" + id + "\n%work" + id +
+                " = OpLabel\nOpBranch %stop" + id + "\n%stop" + id + " = OpLabel\n";
+    }
+    direct.insert(direct.find("%cond ="), prefix);
+    direct.insert(direct.find("OpReturn"), tail);
+    direct.replace(direct.find("%value %mask"), 6, "%handle");
+    const auto direct_plan = shader::AnalyzeTicAccess(assemble(direct), bindings, 2, 1);
+    CHECK(direct_plan.complete && direct_plan.count == 1 && direct_plan.sources[0] == 2,
+          "direct storage provenance is independent of unrelated control flow");
+    auto broadcast = direct;
+    broadcast.insert(broadcast.find("OpMemoryModel"),
+        "OpCapability GroupNonUniform\nOpCapability GroupNonUniformBallot\n");
+    broadcast.insert(broadcast.find("%main ="), "%sub = OpConstant %u 3\n");
+    broadcast.insert(broadcast.find("%cond ="),
+        "%shared = OpGroupNonUniformBroadcastFirst %u %sub %handle\n"
+        "OpSelectionMerge %done None\nOpSwitch %handle %done 4 %arm\n"
+        "%arm = OpLabel\nOpBranch %done\n%done = OpLabel\n");
+    broadcast.replace(broadcast.find("%handle %mask"), 7, "%shared");
+    const auto bcast = assemble(broadcast);
+    const auto read_only = shader::AnalyzeTicAccess(bcast, bindings, 2, 1);
+    CHECK(read_only.complete && read_only.count == 1 && read_only.sources[0] == 2,
+          "broadcast from read-only storage across a switch");
+    bindings[2].is_written = true;
+    CHECK(!shader::AnalyzeTicAccess(bcast, bindings, 2, 1).complete,
+          "a broadcast cannot make a writable handle safe");
+    bindings[2].is_written = false;
+    broadcast.replace(broadcast.find("%shared %mask"), 7, "%value");
+    CHECK(!shader::AnalyzeTicAccess(assemble(broadcast), bindings, 2, 1).complete,
+          "unresolved switch paths keep the full heap");
+    auto replace_once = [](std::string& s, const std::string& from, const std::string& to) {
+        const size_t pos = s.find(from);
+        CHECK(pos != std::string::npos, "missing pattern %s", from.c_str());
+        if (pos != std::string::npos) s.replace(pos, from.size(), to);
+    };
+    auto shuffle = direct;
+    shuffle.insert(shuffle.find("OpMemoryModel"),
+        "OpCapability GroupNonUniform\nOpCapability GroupNonUniformShuffle\n");
+    shuffle.insert(shuffle.find("%main ="), "%sub = OpConstant %u 3\n");
+    shuffle.insert(shuffle.find("%cond ="),
+        "%shfl = OpGroupNonUniformShuffle %u %sub %handle %zero\n");
+    replace_once(shuffle, "%handle %mask", "%shfl %mask");
+    const auto shfl_spv = assemble(shuffle);
+    const auto shfl_plan = shader::AnalyzeTicAccess(shfl_spv, bindings, 2, 1);
+    CHECK(shfl_plan.complete && shfl_plan.count == 1 && shfl_plan.sources[0] == 2,
+          "shuffle from read-only storage source");
+    bindings[2].is_written = true;
+    CHECK(!shader::AnalyzeTicAccess(shfl_spv, bindings, 2, 1).complete,
+          "shuffle cannot make a writable handle safe");
+    bindings[2].is_written = false;
+    auto shuffle_unknown = source;
+    shuffle_unknown.insert(shuffle_unknown.find("OpMemoryModel"),
+        "OpCapability GroupNonUniform\nOpCapability GroupNonUniformShuffle\n");
+    shuffle_unknown.insert(shuffle_unknown.find("%main ="), "%sub = OpConstant %u 3\n");
+    shuffle_unknown.insert(shuffle_unknown.find("%low ="),
+        "%shfl_u = OpGroupNonUniformShuffle %u %sub %value %zero\n");
+    replace_once(shuffle_unknown, "%cond %use", "%flip %use");
+    replace_once(shuffle_unknown, "%value %mask", "%shfl_u %mask");
+    CHECK(!shader::AnalyzeTicAccess(assemble(shuffle_unknown), bindings, 2, 1).complete,
+          "shuffle of reachable unknown phi keeps the full heap");
+    auto cube_arr = direct;
+    cube_arr.insert(cube_arr.find("OpMemoryModel"), "OpCapability SampledCubeArray\n");
+    replace_once(cube_arr, "OpDecorate %heap Binding 0", "OpDecorate %heap Binding 5");
+    replace_once(cube_arr, "OpTypeImage %f 2D 0 0 0 1 Unknown",
+                 "OpTypeImage %f Cube 0 1 0 1 Unknown");
+    const auto cube_plan = shader::AnalyzeTicAccess(assemble(cube_arr), bindings, 2, 1);
+    CHECK(cube_plan.complete && cube_plan.count == 1 && cube_plan.sources[0] == 2,
+          "bindless CubeArray binding 5 from read-only storage");
+    replace_once(cube_arr, "OpDecorate %heap Binding 5", "OpDecorate %heap Binding 6");
+    CHECK(!shader::AnalyzeTicAccess(assemble(cube_arr), bindings, 2, 1).complete,
+          "unsupported bindless binding 6 keeps the full heap");
+    auto indexed = direct;
+    indexed.insert(indexed.find("%face\n"), "%ubo ");
+    indexed.insert(indexed.find("OpDecorate %ssbo"), R"(OpDecorate %ubo DescriptorSet 1
+OpDecorate %ubo Binding 5
+OpDecorate %vecs ArrayStride 16
+OpDecorate %ub Block
+OpMemberDecorate %ub 0 Offset 0
+)");
+    indexed.insert(indexed.find("%main ="), R"(%one = OpConstant %u 1
+%vec = OpTypeVector %u 4
+%vecs = OpTypeArray %vec %other
+%ub = OpTypeStruct %vecs
+%up = OpTypePointer Uniform %ub
+%us = OpTypePointer Uniform %u
+%ubo = OpVariable %up Uniform
+)");
+    indexed.replace(indexed.find("%ssbo %zero %zero"), 17, "%ssbo %zero %index");
+    indexed.insert(indexed.find("%p = OpAccessChain"), R"(%ip = OpAccessChain %us %ubo %zero %one %one
+%input = OpLoad %u %ip
+%next = OpIAdd %u %input %other
+%flag = OpIEqual %bool %input %zero
+%test = OpLogicalNot %bool %flag
+%index = OpSelect %u %test %next %zero
+)");
+    bindings[1].stage_mask = 2;
+    bindings[1].binding = 5;
+    bindings[1].cbuf_index = 4;
+    auto words = assemble(indexed);
+    const auto exact = shader::AnalyzeTicAccess(words, bindings, 2, 1);
+    CHECK(exact.complete && exact.count == 1 && exact.reads.size() == 1 &&
+          !exact.Whole(0), "exact uniform-indexed word");
+    if (exact.reads.size() == 1) {
+        for (const uint32_t value : {0u, 0xfffffffeu, 512u}) {
+            bool valid = true;
+            auto result = shader::descriptor::EvaluatePlan(exact.reads[0].program,
+                [&](uint32_t bank, uint32_t offset) {
+                    valid = valid && bank == 4 && offset == 20;
+                    return value;
+                }, [&](uint64_t) { valid = false; return 0u; });
+            CHECK(valid && result == (value ? value + 107u : 0u), "index with wrapping math");
+        }
+    }
+    bindings[1].stage_mask = 1;
+    const auto unknown = shader::AnalyzeTicAccess(words, bindings, 2, 1);
+    CHECK(unknown.complete && unknown.Whole(0) && unknown.reads.empty(), "no matching uniform slot");
+    auto joined = exact;
+    CHECK(joined.Append(unknown) && joined.Append(exact) && joined.count == 1 &&
+          joined.Whole(0) && joined.reads.empty(), "a broad read dominates known indices");
+    indexed.replace(indexed.find("%test %next"), 5, "%varying");
+    indexed.insert(indexed.find("%index ="), "%varying = OpLoad %bool %face\n");
+    bindings[1].stage_mask = 2;
+    const auto varying = shader::AnalyzeTicAccess(assemble(indexed), bindings, 2, 1);
+    CHECK(varying.complete && varying.Whole(0), "lane-dependent addresses keep the full source");
+    auto opposite = source;
+    opposite.replace(opposite.find("%cond %use"), 5, "%flip");
+    CHECK(!shader::AnalyzeTicAccess(assemble(opposite), bindings, 2, 1).complete,
+          "reachable computed handles require all descriptors");
+    CHECK(!shader::AnalyzeTicAccess(good, bindings, 2, 0).complete, "descriptor set mismatch");
+    b.is_written = true;
+    CHECK(!shader::AnalyzeTicAccess(good, bindings, 2, 1).complete, "writable storage fallback");
+    b.is_written = false;
+    CHECK(!shader::AnalyzeTicAccess(std::span(good).first(good.size() - 1), bindings, 2, 1).complete,
+          "truncated module fallback");
+    gpu::BindlessDemand scan;
+    scan.Begin();
+    const uint32_t data[] = {0x5a300025u, 0x001fffffu, 0x0001aaaa, 37, 65535};
+    scan.Include(reinterpret_cast<const uint8_t*>(data), sizeof(data));
+    std::vector<uint32_t> seen;
+    scan.Visit([&](uint32_t index) { seen.push_back(index); });
+    CHECK(seen == std::vector<uint32_t>({0, 37, 65535}), "TIC coverage, bounds and duplicates");
+    scan.MarkScanned(0x1000, 64);
+    CHECK(scan.AlreadyScanned(0x1000, 32) && !scan.AlreadyScanned(0x1000, 80), "size growth");
+    scan.Begin();
+    CHECK(!scan.Contains(37) && !scan.AlreadyScanned(0x1000, 32), "per-frame source refresh");
+}
+
+void TestBindlessCbufTableAndGpuBindlessHeap() {
+    std::printf("[TEST] Pillar 1 bindless cbuf table + Pillar 2 set-2 GPU bindless TIC/TSC heap...\n");
+    struct Instruction { uint32_t words[4]; };
+    constexpr Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
+    // 1) Unbounded dynamic table load from bank 17 -> Table | (17<<16) -> SHF.L by 4 -> LDG.E.32 -> TEX.2D
+    // S2R R0, SR_TID.X (0x21)
+    constexpr Instruction kS2rTid{{0x00007919u, 0u, 0x2100u, 0u}};
+    // LDC.64 R2, c[17][R0 + 0x8] -> unbounded dynamic index triggers Table | (17<<16)
+    constexpr Instruction kLdc64Tbl{{0x00027b82u, (0x8u << 6) | (17u << 22), (5u << 9), 0u}};
+    // SHF.L.U32 R2, R2, 4, RZ
+    constexpr Instruction kShfL4{{0x02027819u, 4u, 0xffu | (2u << 9), 0u}};
+    // LDG.E.32 R6, [R2 + 0x10] (loads dynamic TIC|TSC handle; kind=4)
+    constexpr Instruction kLdg32{{0x02067981u, (0x10u << 8), (4u << 9), 0u}};
+    // TEX.2D R4, R0, R6 (0x361 Form=1: shape=1(2D) at bits 61..63 -> bit 29 of w1, A=0(coord), B=6(handle), mask=1, spar=7)
+    constexpr Instruction kTexBindless{{0x00047361u, 6u | (1u << 29), (1u << 8) | (7u << 17), 0u}};
+    constexpr Instruction kLdcOut{{0x000a7b82u | (255u << 24), (0x40u << 6), (5u << 9), 0u}};
+    constexpr Instruction kStgOut{{0x00007986u | (10u << 24), 4u, (4u << 9), 0u}};
+
+    const Instruction prog[] = {kS2rTid, kLdc64Tbl, kShfL4, kLdg32, kTexBindless, kLdcOut, kStgOut, kExit};
+    shader::ShaderEnvContext env{};
+    env.workgroup_size[0] = 32u;
+    const shader::ProgramView view{
+        reinterpret_cast<const uint8_t*>(prog), sizeof(prog),
+        0x10000000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+    };
+    const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+    CHECK(out.ok, "Bindless table + heap compile failed: %s", out.error);
+    if (out.ok) {
+        std::string serr;
+        CHECK(ValidateSpirv(out.spirv, &serr), "Bindless table + heap SPIR-V invalid: %s", serr.c_str());
+    }
+    CHECK(out.uses_bindless_tic_heap, "Expected uses_bindless_tic_heap=true");
+    bool saw_bindless_tbl = false;
+    for (const auto& sd : out.bindings) {
+        if (shader::IsBindlessCbufTableBinding(sd) && sd.cbuf_index == 17u) {
+            saw_bindless_tbl = true;
+        }
+    }
+    CHECK(saw_bindless_tbl, "Expected bindless cbuf table SSBO binding (cb=17)");
+
+    // 2) Bindless CubeArray sampling (TEX.CUBE_ARRAY, shape=7 -> Set 2 binding 5 + SampledCubeArray)
+    {
+        constexpr Instruction kTexBindlessCubeArr{{0x00047361u, 6u | (7u << 29), (1u << 8) | (7u << 17), 0u}};
+        const Instruction cube_arr_prog[] = {kS2rTid, kLdc64Tbl, kShfL4, kLdg32, kTexBindlessCubeArr, kLdcOut, kStgOut, kExit};
+        const shader::ProgramView ca_view{
+            reinterpret_cast<const uint8_t*>(cube_arr_prog), sizeof(cube_arr_prog),
+            0x10001000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+        };
+        const auto ca_out = shader::CompileComputeWith({ca_view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(ca_out.ok, "Bindless CubeArray compile failed: %s", ca_out.error);
+        if (ca_out.ok) {
+            std::string serr;
+            CHECK(ValidateSpirv(ca_out.spirv, &serr), "Bindless CubeArray SPIR-V invalid: %s", serr.c_str());
+        }
+        CHECK(ca_out.uses_bindless_tic_heap, "Expected CubeArray uses_bindless_tic_heap=true");
+    }
+
+    // 3) Verify RewriteSpirvDescriptorSet preserves DescriptorSet 2 while remapping Set 0 -> 1.
+    std::vector<uint32_t> spv = {
+        0x07230203u, 0x00010500u, 0u, 10u, 0u,
+        (4u << 16) | 71u, 1u, 34u, 0u, // OpDecorate %1 DescriptorSet 0 -> 1
+        (4u << 16) | 71u, 2u, 34u, 2u, // OpDecorate %2 DescriptorSet 2 -> stays 2
+    };
+    shader::RewriteSpirvDescriptorSet(spv, 1u);
+    CHECK(spv[8] == 1u && spv[12] == 2u, "RewriteSpirvDescriptorSet clobbered Set 2 (%u, %u)", spv[8], spv[12]);
+
+    // 4) Verify DecodeTicMipRange honors Tegra TIC res_min_mip_level..res_max_mip_level
+    //    so explicit-LOD cubemap sampling clamps strictly to populated guest mips.
+    {
+        uint32_t tic[8]{};
+        uint32_t base_m = 99u, cnt_m = 99u;
+        // Texture2DNoMipmap (tex_type=7) always yields [0, 1].
+        tic[3] = 7u << 28;
+        tic[7] = 2u | (5u << 4);
+        gpu::ParallelRecorder::DecodeTicMipRange(tic, 7u, base_m, cnt_m);
+        CHECK(base_m == 0u && cnt_m == 1u, "Texture2DNoMipmap mip range (%u,%u)", base_m, cnt_m);
+
+        // 5-mip cubemap (max_mip=4, res_min=0, res_max=4) on an 8-mip backing allocation.
+        tic[3] = 4u << 28;
+        tic[7] = 0u | (4u << 4);
+        gpu::ParallelRecorder::DecodeTicMipRange(tic, 3u, base_m, cnt_m);
+        CHECK(base_m == 0u && cnt_m == 5u, "5-mip cube range (%u,%u)", base_m, cnt_m);
+
+        // Sub-range view [2..4] of a 6-mip resource (max_mip=5, res_min=2, res_max=4).
+        tic[3] = 5u << 28;
+        tic[7] = 2u | (4u << 4);
+        gpu::ParallelRecorder::DecodeTicMipRange(tic, 3u, base_m, cnt_m);
+        CHECK(base_m == 2u && cnt_m == 3u, "sub-range [2..4] (%u,%u)", base_m, cnt_m);
+
+        // Single-mip view [3..3] (max_mip=5, res_min=3, res_max=3).
+        tic[7] = 3u | (3u << 4);
+        gpu::ParallelRecorder::DecodeTicMipRange(tic, 1u, base_m, cnt_m);
+        CHECK(base_m == 3u && cnt_m == 1u, "single-mip [3..3] (%u,%u)", base_m, cnt_m);
+
+        // Out-of-bounds res_max_mip (7 > max_mip=4) falls back safely to max_mip=4.
+        tic[3] = 4u << 28;
+        tic[7] = 1u | (7u << 4);
+        gpu::ParallelRecorder::DecodeTicMipRange(tic, 3u, base_m, cnt_m);
+        CHECK(base_m == 1u && cnt_m == 4u, "clamped res_max_mip (%u,%u)", base_m, cnt_m);
+    }
     std::printf("  PASS\n");
 }
 
@@ -3814,6 +5874,27 @@ void TestBareComputeSsbosAndDescriptorArrays() {
         bs[2].type = 3u; bs[2].stage_mask = 4u; bs[2].cbuf_index = 0u; bs[2].cbuf_offset = 0x70u;
         shader::MarkBareComputeSsboBindings(bs);
         CHECK(!bs[0].is_bare_pointer, "NVN 16B-aligned SSBO with next binding at +16 must stay NVN-sized");
+    }
+
+    // 5b. Pre-marked IR bare compute SSBO (e.g. padding-word read or static extent > adjacent word)
+    //     propagates across its cbuf bank without affecting unrelated banks or bindless cbuf descriptors.
+    {
+        DescriptorBindingSpec ir_bare{};
+        ir_bare.type = 1u; ir_bare.stage_mask = 4u; ir_bare.cbuf_index = 3u; ir_bare.cbuf_offset = 0x30u;
+        ir_bare.is_written = true; ir_bare.is_bare_pointer = true;
+        DescriptorBindingSpec ir_sib{};
+        ir_sib.type = 1u; ir_sib.stage_mask = 4u; ir_sib.cbuf_index = 3u; ir_sib.cbuf_offset = 0x50u;
+        DescriptorBindingSpec bindless_ubo{};
+        bindless_ubo.type = 1u; bindless_ubo.stage_mask = 4u; bindless_ubo.cbuf_index = 3u; bindless_ubo.cbuf_offset = 0x40u;
+        bindless_ubo.indirect_offset = shader::kBindlessCbufIndirectOffset;
+        DescriptorBindingSpec drv_nvn{};
+        drv_nvn.type = 1u; drv_nvn.stage_mask = 4u; drv_nvn.cbuf_index = 0u; drv_nvn.cbuf_offset = 0x110u;
+        std::vector<DescriptorBindingSpec> bs{ir_bare, ir_sib, bindless_ubo, drv_nvn};
+        shader::MarkBareComputeSsboBindings(bs);
+        CHECK(bs[0].is_bare_pointer && bs[1].is_bare_pointer,
+              "Pre-marked IR bare compute SSBO must propagate across its cbuf bank");
+        CHECK(!bs[2].is_bare_pointer, "Bindless cbuf descriptor in cb3 must keep its bit-packed size");
+        CHECK(!bs[3].is_bare_pointer, "Driver cbuf0 16B-aligned NVN SSBO must remain NVN-sized");
     }
 
     // 6. Descriptor array element stride and constant-buffer span calculation.
@@ -4177,7 +6258,8 @@ static void TestColdCacheInvariants() {
     //    must preserve Location 2 in BOTH VS output and FS input (guards against accidental
     //    geometry::Pack running on pre-translated non-GS FS IR) AND survive StageRamCache reuse.
     {
-        using Shader::Ampere::Instruction;
+        struct Sm86Insn { uint32_t words[4]; };
+        using Instruction = Sm86Insn;
         constexpr size_t kArenaSz = 0x20000000ull;
         void* fm_raw = mmap(nullptr, kArenaSz, PROT_READ | PROT_WRITE,
                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -4335,6 +6417,68 @@ void TestWave4And5PerformanceInvariants() {
         }
     }
 
+    // Compile order is independent of completion order. Reordering cannot
+    // duplicate an input, lose a compiled job or change identity on retry.
+    {
+        using Job = shader::PipelineCache::PendingAcoJob;
+        using Kind = shader::PipelineCache::PendingAcoKind;
+        shader::PipelineCache queue;
+        std::vector<std::pair<size_t, uint32_t>> reference;
+        for (uint32_t i = 0; i < 512; ++i) {
+            Job job{};
+            job.pipeline_id = i + 1;
+            job.vs_gpu_va = 123u + i;
+            const size_t words = 1u + (i * 9137u) % 43u;
+            size_t weight = words;
+            if (i % 3u == 0) {
+                job.kind = Kind::Graphics;
+                job.gfx_pair.tcs_spirv.resize(words, i);
+            } else if (i % 3u == 1) {
+                job.kind = Kind::Compute;
+                job.cs_out.uses_hmma = i & 1u;
+                if (job.cs_out.uses_hmma) weight *= 2;
+                job.cs_out.spirv.resize(words, i);
+            } else {
+                job.kind = Kind::Mesh;
+                job.mesh_bundle.dist_cs_spirv.resize(words, i);
+            }
+            queue.EnqueuePendingAco(std::move(job));
+            reference.push_back({weight, i + 1});
+        }
+        std::stable_sort(reference.begin(), reference.end(),
+                         [](auto a, auto b) { return a.first > b.first; });
+        constexpr auto mib = 1ull << 20;
+        CHECK(gpu::ForegroundCompilerLimit(4u, 100 * mib, 64 * mib) == 1u, "Small free pool");
+        CHECK(gpu::ForegroundCompilerLimit(4u, 600 * mib, 8 * mib) == 1u, "Fragmentation");
+        CHECK(gpu::ForegroundCompilerLimit(4u, 300 * mib, 128 * mib) == 2u, "Reserve");
+        CHECK(gpu::ForegroundCompilerLimit(4u, 512 * mib, 64 * mib) == 4u, "Balanced");
+        CHECK(!gpu::SeparateCompilerPeak(0, 0, 0), "no builds");
+        CHECK(!gpu::SeparateCompilerPeak(2, 3200 * mib, 1300 * mib), "small warm batch overlaps");
+        CHECK(!gpu::SeparateCompilerPeak(256, 6500 * mib, 3600 * mib), "unconstrained burst");
+        CHECK(gpu::SeparateCompilerPeak(160, 3000 * mib, 1200 * mib), "cold load peak");
+        CHECK(gpu::SeparateCompilerPeak(2, 512 * mib, mib), "fragmented image pool");
+        CHECK(gpu::SeparateCompilerPeak(1, 300 * mib, 180 * mib), "low reserve");
+        auto& early = queue.EarlyAcoQueue();
+        const auto* base = early.data();
+        gpu::SortAcoJobs(early);
+        gpu::SortAcoJobs(early);
+        for (size_t i = 0; i < early.size(); ++i) {
+            const auto id = reference[i].second;
+            const auto& j = early[i];
+            CHECK(j.pipeline_id == id && j.vs_gpu_va == 122u + id &&
+                  gpu::AcoWorkWords(j) == reference[i].first, "Stable priority and retained input");
+        }
+        early.erase(early.begin(), early.begin() + 8);
+        auto tail = queue.TakePendingAcoJobs();
+        CHECK(tail.data() == base && tail.size() == 504, "Early dispatch reuses pending job storage");
+        for (size_t i = 0; i < tail.size(); ++i) {
+            auto& job = tail[i];
+            job.ReleaseCompiledInputs();
+            CHECK(gpu::AcoWorkWords(job) == 0 && job.pipeline_id == reference[i + 8].second,
+                  "Input release retains publication identity");
+        }
+    }
+
     // 2. Two-Stage Cold PSO Split queue & CommitPendingAco OOM/out-of-range safety
     {
         shader::PipelineCache pc;
@@ -4356,6 +6500,24 @@ void TestWave4And5PerformanceInvariants() {
               taken[1].kind == shader::PipelineCache::PendingAcoKind::Compute,
               "TakePendingAcoJobs preserves FIFO order and kind");
     }
+
+    // 2b. PipelineIndex::FailPermanent suppresses retries across frames until RemoveIf clears the key
+    {
+        gpu::PipelineIndex pi;
+        pi.Reset();
+        const gpu::PipelineIndex::Key k{0x1000ull, 0x2000ull, 0x3000ull};
+        const auto l0 = pi.Begin(k, 10ull);
+        CHECK(l0.compile && l0.pipeline == 0u, "PipelineIndex initial Begin compiles");
+        pi.FailPermanent(l0.index);
+        CHECK(!pi.Begin(k, 11ull).compile && !pi.Begin(k, 100000ull).compile,
+              "PipelineIndex FailPermanent suppresses retries across frames");
+        const uint32_t removed = pi.RemoveIf([](const gpu::PipelineIndex::Key& ek, uint32_t) {
+            return ek.vs == 0x1000ull;
+        });
+        CHECK(removed == 1u && pi.Begin(k, 100001ull).compile,
+              "PipelineIndex RemoveIf clears FailPermanent entry");
+    }
+
 
     // 3. ImageRegistry::Find: 1-layer RT must not shadow 8-layer 2D_ARRAY or mismatched BPP
     {
@@ -4430,7 +6592,7 @@ void TestWave4And5PerformanceInvariants() {
             ctx.param_count = 2u;
             ctx.param_pos = 0u;
             // First write: 0 -> 0x12345678 MUST store and set state_dirty_mask bit 0x40
-            fn(&ctx);
+            fn(&ctx, params, 2u);
             CHECK(regs[0x200] == 0x12345678u, "dynamic write stored value");
             CHECK((ctx.state_dirty_mask & 0x0040u) == 0x0040u, "changed dynamic write dirtied mask");
             // Second identical write: 0x12345678 -> 0x12345678 MUST NOT falsely re-dirty state_dirty_mask!
@@ -4439,7 +6601,7 @@ void TestWave4And5PerformanceInvariants() {
             ctx.stopped = 0u;
             ctx.step_budget = 64u;
             ctx.state_dirty_mask = 0u;
-            fn(&ctx);
+            fn(&ctx, params, 2u);
             CHECK(ctx.state_dirty_mask == 0u, "unchanged dynamic write skipped false dirtying");
         }
     }
@@ -4503,6 +6665,41 @@ void TestWave4And5PerformanceInvariants() {
             const uint64_t p_x3 = (st.x[3] >> cpu::kDirtyPageShift) & cpu::kDirtyPageMask;
             CHECK(dp[p_sp] == 0u, "SP-based STLR and SIMD reg-off STR skipped dirty_pages mark");
             CHECK(dp[p_x0] == 1u && dp[p_x3] == 1u, "Non-SP STLR and SIMD reg-off STR marked dirty_pages");
+
+            // Writeback pre/post-indexed STP & STR dirty-page coalescing across a 4 KiB page boundary
+            std::fill(dp.begin(), dp.end(), 0u);
+            const uint64_t kWbCodeVa = kCodeVa + 0x1000ull;
+            const uint32_t wb_code[] = {
+                0xA8811404u, // stp x4, x5, [x0], #16
+                0xA8811404u, // stp x4, x5, [x0], #16
+                0xA8811404u, // stp x4, x5, [x0], #16
+                0xA8811404u, // stp x4, x5, [x0], #16
+                0xF8008C64u, // str x4, [x3, #8]!
+                0xF8008C64u, // str x4, [x3, #8]!
+                0xF8008C64u, // str x4, [x3, #8]!
+                0xD4000001u, // svc #0
+            };
+            std::memcpy(fastmem + kWbCodeVa, wb_code, sizeof(wb_code));
+            cpu::CpuState wst{};
+            jit.InitState(wst, /*core_id=*/0u, kWbCodeVa, kCodeVa + 0x10000ull);
+            wst.dirty_pages = dp.data();
+            const uint64_t x0_base = kCodeVa + 0x40000ull - 24ull; // straddles 0x40000 boundary
+            const uint64_t x3_base = kCodeVa + 0x60000ull - 16ull; // pre-index +8,+16,+24 straddles 0x60000
+            wst.x[0] = x0_base;
+            wst.x[3] = x3_base;
+            wst.x[4] = 0x1122334455667788ull;
+            wst.x[5] = 0x99AABBCCDDEEFF00ull;
+            const auto whr = jit.RunUntilHalt(wst);
+            CHECK(whr == cpu::HaltReason::Svc, "writeback coalescing block exited via SVC");
+            CHECK(wst.x[0] == x0_base + 64ull && wst.x[3] == x3_base + 24ull, "writeback updated base regs");
+            const uint64_t p_x0_lo = (x0_base >> cpu::kDirtyPageShift) & cpu::kDirtyPageMask;
+            const uint64_t p_x0_hi = ((x0_base + 63ull) >> cpu::kDirtyPageShift) & cpu::kDirtyPageMask;
+            const uint64_t p_x3_lo = ((x3_base + 8ull) >> cpu::kDirtyPageShift) & cpu::kDirtyPageMask;
+            const uint64_t p_x3_hi = ((x3_base + 24ull) >> cpu::kDirtyPageShift) & cpu::kDirtyPageMask;
+            CHECK(p_x0_lo != p_x0_hi && dp[p_x0_lo] == 1u && dp[p_x0_hi] == 1u,
+                  "Post-indexed STP coalescing marked both sides of page boundary");
+            CHECK(p_x3_lo != p_x3_hi && dp[p_x3_lo] == 1u && dp[p_x3_hi] == 1u,
+                  "Pre-indexed STR coalescing marked both sides of page boundary");
             jit.Shutdown();
             munmap(raw, kMemSz);
         }
@@ -4514,53 +6711,26 @@ void TestWave4And5PerformanceInvariants() {
 void TestAdaptiveFrameGen() {
     std::printf("[TEST] Adaptive Frame Generation (Config, Pure Adaptive Scheduler, LSFG 4 Loader + DXBC->SPIR-V)...\n");
 
-    // 1. Config defaults & INI round-trip (default = MihawkGen, target = 120 FPS; no x2/x3 multipliers).
-    {
+    // Legacy profiles must lose the retired settings on save, without losing adjacent options.
+    for (const char* mode : {"1", "2", "MihawkGen", "lsfg4", "invalid"}) {
+        char path[] = "/tmp/mariachii-retired-options-XXXXXX";
+        const int fd = mkstemp(path);
+        CHECK(fd >= 0, "temporary profile");
+        if (fd < 0) continue;
+        dprintf(fd, "vsync_locked_60=0\nframe_gen_mode=%s\nframe_gen_target_fps=144\nclock24=1\n", mode);
+        close(fd);
         ui::MariachiiConfig cfg{};
-        CHECK(cfg.frame_gen_mode == ui::FrameGenMode::MihawkGen,
-              "default frame_gen_mode must be MihawkGen (got %u)",
-              static_cast<unsigned>(cfg.frame_gen_mode));
-        CHECK(cfg.frame_gen_target_fps == 120u,
-              "default frame_gen_target_fps must be 120 (got %u)", cfg.frame_gen_target_fps);
-
-        char tmp_path[128];
-        std::snprintf(tmp_path, sizeof(tmp_path), "/tmp/mariachii_%ld_fg_cfg.ini",
-                      static_cast<long>(getpid()));
-
-        // Save/load Lsfg4 + 90 FPS
-        cfg.frame_gen_mode = ui::FrameGenMode::Lsfg4;
-        cfg.frame_gen_target_fps = 90u;
-        CHECK(cfg.Save(tmp_path), "MariachiiConfig::Save(Lsfg4/90) failed");
-        ui::MariachiiConfig loaded{};
-        CHECK(loaded.Load(tmp_path), "MariachiiConfig::Load(Lsfg4/90) failed");
-        CHECK(loaded.frame_gen_mode == ui::FrameGenMode::Lsfg4 && loaded.frame_gen_target_fps == 90u,
-              "FrameGen config round-trip Lsfg4/90 mismatch");
-
-        // Save/load Off + 60 FPS
-        cfg.frame_gen_mode = ui::FrameGenMode::Off;
-        cfg.frame_gen_target_fps = 60u;
-        CHECK(cfg.Save(tmp_path) && loaded.Load(tmp_path), "FrameGen config round-trip Off/60 failed");
-        CHECK(loaded.frame_gen_mode == ui::FrameGenMode::Off && loaded.frame_gen_target_fps == 60u,
-              "FrameGen config round-trip Off/60 mismatch");
-
-        // Verify numeric & symbolic parsing + out-of-range sanitization
-        if (FILE* f = std::fopen(tmp_path, "wb")) {
-            std::fputs("frame_gen_mode=lsfg4\nframe_gen_target_fps=144\n", f);
-            std::fclose(f);
+        CHECK(cfg.Load(path) && !cfg.vsync_locked_60 && cfg.clock24, "legacy profile %s", mode);
+        CHECK(cfg.Save(path), "save migrated profile %s", mode);
+        FILE* saved = std::fopen(path, "r");
+        CHECK(saved, "read migrated profile");
+        if (saved) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), saved))
+                CHECK(std::strncmp(line, "frame_gen_", 10) != 0, "retired option retained for %s", mode);
+            std::fclose(saved);
         }
-        CHECK(loaded.Load(tmp_path) && loaded.frame_gen_mode == ui::FrameGenMode::Lsfg4 &&
-                  loaded.frame_gen_target_fps == 144u,
-              "symbolic frame_gen_mode=lsfg4 and target=144 failed");
-
-        if (FILE* f = std::fopen(tmp_path, "wb")) {
-            std::fputs("frame_gen_mode=mihawkgen\nframe_gen_target_fps=999\n", f);
-            std::fclose(f);
-        }
-        CHECK(loaded.Load(tmp_path) && loaded.frame_gen_mode == ui::FrameGenMode::MihawkGen &&
-                  loaded.frame_gen_target_fps == 144u,
-              "invalid high target_fps should sanitize to 144 (got %u)", loaded.frame_gen_target_fps);
-
-        std::remove(tmp_path);
+        std::remove(path);
     }
 
     // 2. Pure Adaptive Frame Generation Scheduler math (timestamps, fractional t in (0,1), NO x2/x3 multipliers).
@@ -5095,10 +7265,11 @@ void TestTruthfulSyncClassifier() {
           r5.defer ? 1u : 0u, static_cast<unsigned>(r5.verdict));
 
     // 6. Completion with kProdOccQuery:
-    //   - sync_mode == 0 (conservative baseline) defers via DeferOccQuery.
-    //   - sync_mode >= 1 on presented frames (!slot_has_dma_rb) releases asynchronously via
-    //     ReleaseNoCpuReadback so Frame N+1 CPU overlaps Frame N GPU while prev_slot drains occ_readback_buf_.
-    //   - sync_mode >= 1 on mid-frame flushes (slot_has_dma_rb == true) defers via DeferDma.
+    //   - sync_mode <= 1 defers via DeferOccQuery so occlusion results land via mid-frame
+    //     EmitOccQueryResultsCopy + cpu_rb_event_ (or prev_slot drain) without 60 Hz pop-in.
+    //   - sync_mode >= 2 on presented frames (!slot_has_dma_rb) releases asynchronously via
+    //     ReleaseNoCpuReadback.
+    //   - Mid-frame flushes (slot_has_dma_rb == true) always defer via DeferDma.
     for (uint32_t sm : {0u, 1u, 2u}) {
         gpu::CrossPageSemaphoreOrder occ_ord;
         gpu::SemClassifyInput in_occ{};
@@ -5111,10 +7282,10 @@ void TestTruthfulSyncClassifier() {
         in_occ.snapshot_ready = true;
         in_occ.sync_mode = sm;
         const auto ro = gpu::ClassifySemaphore(in_occ, occ_ord);
-        if (sm == 0u) {
+        if (sm <= 1u) {
             CHECK(ro.defer && ro.verdict == gpu::SyncVerdict::DeferOccQuery,
-                  "Expected DeferOccQuery for Completion+kProdOccQuery in sync_mode=0 (defer=%u verdict=%u)",
-                  ro.defer ? 1u : 0u, static_cast<unsigned>(ro.verdict));
+                  "Expected DeferOccQuery for Completion+kProdOccQuery in sync_mode=%u (defer=%u verdict=%u)",
+                  sm, ro.defer ? 1u : 0u, static_cast<unsigned>(ro.verdict));
         } else {
             CHECK(!ro.defer && ro.verdict == gpu::SyncVerdict::ReleaseNoCpuReadback,
                   "Expected ReleaseNoCpuReadback for presented Completion+kProdOccQuery in sync_mode=%u (defer=%u verdict=%u)",
@@ -5142,55 +7313,78 @@ void TestTruthfulSyncClassifier() {
     std::printf("  PASS\n");
 }
 
-void TestSiritLocalAddressAndDeferredPhi() {
-    std::printf("[Test] Sirit Stream::LocalAddress + OpBranchConditional/OpPhi patching...\n");
-    Sirit::Module mod{0x00010500u};
-    mod.AddCapability(spv::Capability::Shader);
-    mod.SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
+void TestNativeSpirvControlFlowAndPhi() {
+    std::printf("[Test] Native SPIR-V Module OpSelectionMerge/OpPhi + LoopPhi/ClosePhi + SpirvBuilder...\n");
+    using namespace shader::native;
+    Module mod{16};
+    mod.Execution(Mode::LocalSize, 1u, 1u, 1u);
 
-    const Sirit::Id void_ty = mod.TypeVoid();
-    const Sirit::Id fn_ty = mod.TypeFunction(void_ty);
-    const Sirit::Id bool_ty = mod.TypeBool();
-    const Sirit::Id u32_ty = mod.TypeUInt(32);
-    const Sirit::Id cond = mod.ConstantTrue(bool_ty);
-    const Sirit::Id val0 = mod.Constant(u32_ty, uint32_t{11});
-    const Sirit::Id val1 = mod.Constant(u32_ty, uint32_t{22});
+    const Id val0 = mod.Constant(11u);
+    const Id val1 = mod.Constant(22u);
+    const Id then_lbl = mod.Fresh();
+    const Id merge_lbl = mod.Fresh();
 
-    const Sirit::Id entry_fn = mod.OpFunction(void_ty, spv::FunctionControlMask::MaskNone, fn_ty);
-    const Sirit::Id entry_lbl = mod.OpLabel();
-    const Sirit::Id then_lbl = mod.OpLabel();
-    const Sirit::Id merge_lbl = mod.OpLabel();
+    mod.Emit(Op::OpSelectionMerge, merge_lbl, spv::SelectionControlMask::MaskNone);
+    mod.Emit(Op::OpBranchConditional, mod.True, then_lbl, merge_lbl);
+    mod.Emit(Op::OpLabel, then_lbl);
+    mod.Emit(Op::OpBranch, merge_lbl);
+    mod.Emit(Op::OpLabel, merge_lbl);
+    const Id pairs[4] = {val0, mod.Entry, val1, then_lbl};
+    const Id sel_phi = mod.Phi(mod.U32, pairs);
 
-    mod.AddLabel(entry_lbl);
-    mod.OpSelectionMerge(merge_lbl, spv::SelectionControlMask::MaskNone);
-    // Regression: OpBranchConditional with (0, 0) weights previously over-reserved 6 words while
-    // writing 4, leaving words.size() == insert_index + 2 and misrecording DeferredOpPhi.
-    mod.OpBranchConditional(cond, then_lbl, merge_lbl);
+    // Loop with LoopPhi patched via ClosePhi at latch, exercising Prune() back-edge traversal.
+    const Id hdr_lbl = mod.Fresh();
+    const Id body_lbl = mod.Fresh();
+    const Id latch_lbl = mod.Fresh();
+    const Id after_lbl = mod.Fresh();
+    mod.Emit(Op::OpBranch, hdr_lbl);
+    mod.Emit(Op::OpLabel, hdr_lbl);
+    const Id loop_phi = mod.LoopPhi(mod.U32, sel_phi, merge_lbl, mod.Constant(0u), latch_lbl);
+    CHECK(mod.Open(loop_phi), "LoopPhi must start open before ClosePhi");
+    const Id loop_cond = mod.Compare(Op::OpULessThan, loop_phi, mod.Constant(3u));
+    mod.Emit(Op::OpLoopMerge, after_lbl, latch_lbl, spv::LoopControlMask::MaskNone);
+    mod.Emit(Op::OpBranchConditional, loop_cond, body_lbl, after_lbl);
+    mod.Emit(Op::OpLabel, body_lbl);
+    const Id next_val = mod.Binary(Op::OpIAdd, loop_phi, mod.Constant(1u));
+    mod.Emit(Op::OpBranch, latch_lbl);
+    mod.Emit(Op::OpLabel, latch_lbl);
+    mod.ClosePhi(loop_phi, next_val);
+    CHECK(!mod.Open(loop_phi), "ClosePhi must seal LoopPhi");
+    mod.Emit(Op::OpBranch, hdr_lbl);
+    mod.Emit(Op::OpLabel, after_lbl);
+    mod.Keep(loop_phi);
+    mod.Emit(Op::OpReturn);
+    mod.Prune();
 
-    mod.AddLabel(then_lbl);
-    mod.OpBranch(merge_lbl);
-
-    mod.AddLabel(merge_lbl);
-    const Sirit::Id parents[2] = {entry_lbl, then_lbl};
-    const Sirit::Id phi = mod.DeferredOpPhi(u32_ty, parents);
-    (void)phi;
-    mod.OpReturn();
-    mod.OpFunctionEnd();
-    mod.AddEntryPoint(spv::ExecutionModel::GLCompute, entry_fn, "main");
-    mod.AddExecutionMode(entry_fn, spv::ExecutionMode::LocalSize, 1u, 1u, 1u);
-
-    size_t calls = 0;
-    const Sirit::Id vals[2] = {val0, val1};
-    mod.PatchDeferredPhi([&](size_t arg, Sirit::Id parent) -> std::pair<Sirit::Id, Sirit::Id> {
-        CHECK(arg < 2, "Sirit PatchDeferredPhi out-of-bounds arg=%zu (LocalAddress desync)", arg);
-        ++calls;
-        return {vals[arg < 2 ? arg : 0], parent};
-    });
-    CHECK(calls == 2, "Sirit PatchDeferredPhi invoked %zu times (expected 2)", calls);
-
-    const std::vector<uint32_t> spv = mod.Assemble();
+    const std::vector<uint32_t> spv = mod.Assemble(Model::GLCompute);
     std::string spv_err;
-    CHECK(ValidateSpirv(spv, &spv_err), "Sirit DeferredOpPhi SPIR-V invalid: %s", spv_err.c_str());
+    CHECK(ValidateSpirv(spv, &spv_err), "Native Module Phi SPIR-V invalid: %s", spv_err.c_str());
+
+    // Also verify SpirvBuilder selection-merge + EmitPhi2 round-trip.
+    shader::SpirvBuilder b;
+    const uint32_t v_ty = b.TypeVoid();
+    const uint32_t f_ty = b.TypeFunction(v_ty);
+    const uint32_t b_ty = b.TypeBool();
+    const uint32_t u_ty = b.TypeInt(32, 0);
+    const uint32_t c_true = b.ConstTrue(b_ty);
+    const uint32_t c11 = b.ConstU32(u_ty, 11u);
+    const uint32_t c22 = b.ConstU32(u_ty, 22u);
+    uint32_t entry_lbl = 0u;
+    const uint32_t fn = b.BeginMain(v_ty, f_ty, &entry_lbl);
+    b.SetEntryPoint(shader::SpirvBuilder::ExecGLCompute, fn, "main", {});
+    b.SetLocalSize(fn, 1u, 1u, 1u);
+    const uint32_t b_then = b.AllocId();
+    const uint32_t b_merge = b.AllocId();
+    b.EmitSelectionMerge(b_merge);
+    b.EmitBranchConditional(c_true, b_then, b_merge);
+    b.EmitLabel(b_then);
+    b.EmitBranch(b_merge);
+    b.EmitLabel(b_merge);
+    const uint32_t b_phi = b.EmitPhi2(u_ty, c11, entry_lbl, c22, b_then);
+    (void)b_phi;
+    b.EndMain();
+    std::string b_err;
+    CHECK(ValidateSpirv(b.Finalize(), &b_err), "SpirvBuilder EmitPhi2 SPIR-V invalid: %s", b_err.c_str());
     std::printf("  PASS\n");
 }
 
@@ -5262,9 +7456,2172 @@ static void TestMegaBuild5PkgB() {
     std::printf("  PASS\n");
 }
 
+void TestOracle15GpuAndShaderRegressions() {
+    std::printf("[TEST] GPU and shader regressions (large-shadow cap, SM86 backward-BRA & BRA.U)...\n");
+
+    // 1. Large-shadow full-range cap must cover >= 2 MiB transient ASTC/staging buffers (Codex Priority #3)
+    CHECK(gpu::ParallelRecorder::kLargeShadowFullRangeMaxBytes >= (2u << 20),
+          "large-shadow full-range cap must cover >=2 MiB ASTC/transient staging buffers");
+
+    // 2. SM86 native compiler capture & control-flow regressions:
+    //    - Backward-BRA loop shader without closing self-branch compiles cleanly
+    //    - Closing self-branch after predicated exit still compiles cleanly
+    //    - Unconditional BRA.U (0x547) backward-branch terminates cleanly
+    {
+        struct Sm86Insn { uint32_t words[4]; };
+        constexpr Sm86Insn kNop{{0x00007918u, 0u, 0u, 0u}};
+        constexpr Sm86Insn kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
+        constexpr Sm86Insn kPredExit{{0x094du, 0u, 0x03800000u, 0u}};
+        // BRA -48 bytes (from index 2 back to index 0)
+        constexpr Sm86Insn kLoopBack{{0x7947u, 0xffffffd0u, 0x0383ffffu, 0u}};
+        // BRA -16 bytes (closing self-branch at index 3 -> index 3)
+        constexpr Sm86Insn kSelfBranch{{0x7947u, 0xfffffff0u, 0x0383ffffu, 0u}};
+        // BRA.U PT, UPT, -48 bytes (opcode 0x547, upred=7, uneg=0, mode=1, bit91=1)
+        constexpr Sm86Insn kLoopBackU{{0x07007547u, 0xffffffd1u, 0x0b83ffffu, 0u}};
+
+        auto compile_native_cs = [](const auto& insns, const char* label) {
+            shader::ShaderEnvContext env{};
+            env.workgroup_size[0] = 32u;
+            env.shared_mem_size = 0u;
+            const shader::ProgramView view{
+                reinterpret_cast<const uint8_t*>(insns.data()),
+                insns.size() * sizeof(Sm86Insn),
+                0x200000ull,
+                shader::ProgramIsa::Sm86,
+                shader::ProgramStage::Compute,
+            };
+            size_t total_bytes = insns.size() * sizeof(Sm86Insn);
+            const auto readable = [](size_t pos, size_t len, void* u) {
+                const size_t total = *static_cast<const size_t*>(u);
+                return pos <= total && len <= total - pos;
+            };
+            const size_t measured = shader::MeasureProgram(view, readable, &total_bytes);
+            CHECK(measured > 0u, "%s: MeasureProgram returned 0", label);
+            const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+            CHECK(out.ok, "%s: native compile failed: %s", label, out.error);
+            if (out.ok) {
+                std::string err;
+                CHECK(ValidateSpirv(out.spirv, &err), "%s: SPIR-V invalid: %s", label, err.c_str());
+            }
+        };
+
+        compile_native_cs(std::array{kNop, kPredExit, kLoopBack}, "backward-BRA loop");
+        compile_native_cs(std::array{kNop, kPredExit, kLoopBack, kSelfBranch, kNop}, "closing self-branch");
+        compile_native_cs(std::array{kNop, kPredExit, kLoopBackU}, "backward BRA.U (0x547)");
+        compile_native_cs(std::array{kNop, kExit}, "NOP+EXIT");
+    }
+    std::printf("  PASS\n");
+}
+
+static void TestCompilerContract() {
+    using namespace shader;
+    CHECK(ParseCompilerBackend("native") == CompilerBackend::Native, "native selector");
+    CHECK(ParseCompilerBackend("auto") == CompilerBackend::Invalid, "no implicit fallback");
+
+    const uint32_t stream[] = {0x7918u, 0u, 0u, 0u, 0x794du, 0u, 7u << 23, 0u};
+    std::array<uint8_t, sizeof(stream) + 1> bytes{};
+    std::memcpy(bytes.data() + 1u, stream, sizeof(stream));
+    ShaderEnvContext env{};
+    env.workgroup_size[0] = 8;
+    env.workgroup_size[1] = 4;
+    env.shared_mem_size = 0;
+    CompileInput in{{bytes.data() + 1, sizeof(stream), 0x200000u}, {}, &env};
+    CHECK(in.program.Valid() && !in.program.Contains(SIZE_MAX, 1) &&
+          !in.program.Contains(16, SIZE_MAX), "overflow-safe program views");
+    const auto resident = [](size_t pos, size_t len, void* user) {
+        const auto end = *static_cast<const size_t*>(user);
+        return pos <= end && len <= end - pos;
+    };
+    size_t mapped = sizeof(stream) - 1;
+    CHECK(!MeasureProgram(in.program, resident, &mapped), "reject torn capture");
+    ++mapped;
+    CHECK(MeasureProgram(in.program, resident, &mapped) == mapped, "bounded capture");
+    const auto alt = CompileComputeWith(in, CompilerBackend::Native);
+    CHECK(alt.ok && ValidateSpirv(alt.spirv), "native bounded translation: %s", alt.error);
+    CHECK(CompareCompute(in, alt, alt, {}) == Comparison::NoValidator,
+          "matching reflection still needs validation (invocations %u)", alt.invocations);
+    ComputeVerifier verification{};
+    verification.validate = [](const uint32_t* p, size_t n, void*) {
+        return ValidateSpirv(std::vector<uint32_t>(p, p + n));
+    };
+    CHECK(CompareCompute(in, alt, alt, verification) == Comparison::NoExecution, "validation alone is insufficient");
+    auto bad = alt;
+    bad.cbuf_used_sizes[17] = 4;
+    CHECK(CompareCompute(in, alt, bad, verification) == Comparison::Reflection, "binding mismatch");
+    bad = alt;
+    if (!bad.spirv.empty()) bad.spirv[0] = 0;
+    CHECK(CompareCompute(in, alt, bad, verification) == Comparison::InvalidModule, "invalid module");
+    verification.execute_pair = [](const CompileInput&, const Switch2SpirvOutput&,
+                                    const Switch2SpirvOutput&, void*) { return false; };
+    CHECK(CompareCompute(in, alt, alt, verification) == Comparison::Output, "readback mismatch");
+    {
+        auto test = in;
+        test.program.size--;
+        CHECK(!CompileComputeWith(test, CompilerBackend::Native).ok, "unaligned length");
+        test.program.size = 16;
+        CHECK(!CompileComputeWith(test, CompilerBackend::Native).ok, "non-terminated stream");
+        test = in;
+        test.abi.render_area_offset = 16;
+        CHECK(!CompileComputeWith(test, CompilerBackend::Native).ok, "stale layout");
+        test = in;
+        test.program.isa = ProgramIsa::Maxwell;
+        CHECK(!CompileComputeWith(test, CompilerBackend::Native).ok, "inconsistent environment");
+        test = in;
+        test.program.gpu_va = UINT64_MAX - 8;
+        CHECK(!CompileComputeWith(test, CompilerBackend::Native).ok, "address overflow");
+    }
+    auto test_store = std::to_array(host::kComputeStore);
+    ShaderEnvContext write_env{};
+    write_env.workgroup_size[0] = 32;
+    CompileInput write{{reinterpret_cast<const uint8_t*>(test_store.data()), sizeof(host::kComputeStore),
+                        0x100000u}, {}, &write_env};
+    const auto actual = CompileComputeWith(write, CompilerBackend::Native);
+    CHECK(actual.ok && actual.ssbo_count == 1u && actual.cbuf_used_sizes[0] == 64u &&
+          actual.bindings.size() == 2 && actual.bindings.back().is_written &&
+          actual.bindings.back().cbuf_offset == 48 && actual.bindings.back().sec_shift_left == 4,
+          "storage descriptor and byte extent: %s", actual.error);
+    verification.execute_pair = nullptr;
+    CHECK(CompareCompute(write, actual, actual, verification) == Comparison::NoExecution,
+          "conditional loop reflection and validation");
+    CHECK(actual.spirv == CompileComputeWith(write, CompilerBackend::Native).spirv,
+          "stable SSA emission");
+    test_store[9 * 4 + 1] = 0x10000;
+    CHECK(!CompileComputeWith(write, CompilerBackend::Native).ok, "reject branch outside source");
+    test_store[9 * 4 + 1] = 4;
+    CHECK(!CompileComputeWith(write, CompilerBackend::Native).ok, "reject branch inside instruction");
+    test_store[9 * 4 + 1] = 16;
+    test_store[17 * 4] = 0xff007986u;
+    test_store[17 * 4 + 2] = 0x0810a93fu;
+    CHECK(!CompileComputeWith(write, CompilerBackend::Native).ok, "reject unresolved storage base");
+    const auto assemble = [&](const auto& code) {
+        CompileInput test = write;
+        test.program.bytes = reinterpret_cast<const uint8_t*>(code.data());
+        test.program.size = code.size()*sizeof(uint32_t);
+        return CompileComputeWith(test, CompilerBackend::Native);
+    };
+    const auto check = [&](const auto& code, const char* description) {
+        const auto result = assemble(code);
+        CHECK(result.ok && ValidateSpirv(result.spirv), "%s: %s",description,result.error);
+    };
+    check(host::kIndexedBranch,"per-lane jump table");
+    check(host::kIndexedUniform,"uniform jump table");
+    check(host::kLoopEscape,"early loop escape");
+    check(host::kTranspose,"matrix transpose");
+    check(host::kMultiply,"matrix product");
+    auto corrupt = host::kIndexedBranch;
+    corrupt[12*4+1] = 16*1024;
+    CHECK(!assemble(corrupt).ok,"unmapped indexed branch target");
+    const auto selector = assemble(host::kImageSelector);
+    CHECK(selector.ok && ValidateSpirv(selector.spirv) && selector.handle_programs.size()==1 &&
+          selector.cbuf_mask==1 && selector.cbuf_used_sizes[0]==112,
+          "image selector reflection: %s",selector.error);
+    if (selector.handle_programs.size()==1) {
+        const auto& code = selector.handle_programs[0];
+        bool reads = false;
+        uint32_t mask = 0;
+        CHECK(descriptor::ScanPlan(code,&mask,nullptr,&reads) && reads && mask==1,
+              "record selector's memory dependency");
+        for (const uint64_t va : {0x820009000ull,0x200000008ull}) {
+            unsigned count = 0;
+            const auto result = descriptor::EvaluatePlan(code,
+                [&](uint32_t bank, uint32_t off) {
+                    return bank ? 0u : off==96 ? uint32_t(va) : off==100 ? uint32_t(va>>32) : 0u;
+                },
+                [&](uint64_t address) { ++count; return address==va-16 ? 0x90123u : 0u; });
+            CHECK(count==1 && result==0x90123u,"signed offset and live 40-bit address");
+        }
+        auto malformed = code;
+        malformed[1] |= 0xff00u;
+        bool touched = false;
+        CHECK(descriptor::EvaluatePlan(malformed,[](uint32_t,uint32_t){return 1u;},
+              [&](uint64_t){touched=true; return 42u;})==0 && !touched,
+              "invalid node cannot read memory");
+    }
+    bytes[18] = 0; // predicated exit must never be treated as unconditional
+    CHECK(!CompileComputeWith(in, CompilerBackend::Native).ok, "unsupported predicate");
+    {
+        // Regression guard (Wave 7D):
+        // 1) SM86 LDG 0x381 with Bit<91>()=1, Bit<72>()=0, untagged Ra=RZ and tagged uniform URb
+        //    must resolve its GPU address from URb instead of rejecting "unresolved GPU address".
+        // 2) SM86 LEA with shift=0, !x, !hi, !neg must preserve Ra's higher-rank pointer source.
+        const std::array<uint32_t, 6 * 4> ldg_lea = {
+            // ULDC.64 UR4, c[0][0x30]
+            0x7ab9u | (4u << 16) | (255u << 24), (0x30u << 6), (5u << 9), 0u,
+            // LDG.E.U32 R2, [RZ + UR4] (Bit<91>()=1, Bit<72>()=0)
+            0x7381u | (2u << 16) | (255u << 24), 4u, (4u << 9) | (1u << 27), 0u,
+            // LDC.64 R0, c[0][0x40]
+            0x7b82u | (0u << 16) | (255u << 24), (0x40u << 6), (5u << 9), 0u,
+            // LEA R6, R0, R2, 0 (Ra=R0 tagged base, Rb=R2 untagged offset, shift=0, pred=PT)
+            0x7211u | (6u << 16) | (0u << 24), 2u, (7u << 17), 0u,
+            // STG.E.U32 [R6], R2
+            0x7386u | (6u << 24), 2u, (4u << 9), 0u,
+            // EXIT
+            0x794du, 0u, 7u << 23, 0u,
+        };
+        const auto res = assemble(ldg_lea);
+        CHECK(res.ok && ValidateSpirv(res.spirv) && res.ssbo_count == 2u,
+              "SM86 LDG 0x381 (bit72=0 URb) + LEA Ra pointer propagation: %s", res.error);
+    }
+}
+
+static void TestSpirvCacheDeterminismAndEnvProbes() {
+    std::printf("[TEST] SPIR-V Cache Determinism (ShaderAbi) & TIC/Maxwell Env Probes...\n");
+    namespace nc = shader::native_cache;
+    char tmpl[] = "/tmp/mariachii_cache_reg_XXXXXX";
+    CHECK(mkdtemp(tmpl) != nullptr, "mkdtemp for cache regression test");
+    const std::string cache_dir(tmpl);
+    struct Cleanup {
+        std::string dir;
+        ~Cleanup() {
+            nc::SpirvDiskCache::Instance().ResetForTests();
+            nc::SpirvDiskCache::Instance().SetCacheDirectory("");
+            shader::ClearStageRamCache();
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{cache_dir};
+
+    nc::SpirvDiskCache::Instance().ResetForTests();
+    nc::SpirvDiskCache::Instance().SetCacheDirectory(cache_dir);
+    shader::ClearStageRamCache();
+
+    // 1. ShaderAbi tail-padding determinism across dirty stack memory
+    {
+        shader::ShaderEnvContext env{};
+        env.workgroup_size[0] = 32u;
+        auto compile_with_dirty_abi = [&](uint8_t fill) {
+            alignas(shader::ShaderAbi) uint8_t raw_abi[sizeof(shader::ShaderAbi)];
+            std::memset(raw_abi, fill, sizeof(raw_abi));
+            auto* abi = new (raw_abi) shader::ShaderAbi{};
+            const shader::ProgramView view{
+                reinterpret_cast<const uint8_t*>(host::kComputeStore),
+                sizeof(host::kComputeStore),
+                0x100000ull,
+                shader::ProgramIsa::Sm86,
+                shader::ProgramStage::Compute,
+            };
+            return shader::CompileCompute({view, *abi, &env});
+        };
+
+        const auto s0 = shader::GetSpirvCompileStats();
+        const auto out1 = compile_with_dirty_abi(0xAAu);
+        const auto s1 = shader::GetSpirvCompileStats();
+        CHECK(out1.ok && ValidateSpirv(out1.spirv), "dirty-stack kComputeStore #1 failed: %s", out1.error);
+        CHECK(s1.cs_sass_compiles == s0.cs_sass_compiles + 1u &&
+              s1.disk_misses == s0.disk_misses + 1u,
+              "first compile expected 1 compile + 1 disk miss");
+
+        const auto out2 = compile_with_dirty_abi(0x55u);
+        const auto s2 = shader::GetSpirvCompileStats();
+        CHECK(out2.ok && out2.spirv == out1.spirv, "dirty-stack kComputeStore #2 mismatch");
+        CHECK(s2.cs_sass_compiles == s1.cs_sass_compiles &&
+              s2.disk_hits == s1.disk_hits + 1u,
+              "identical kComputeStore across dirty stacks must hit cache (compiles %llu->%llu, hits %llu->%llu)",
+              static_cast<unsigned long long>(s1.cs_sass_compiles),
+              static_cast<unsigned long long>(s2.cs_sass_compiles),
+              static_cast<unsigned long long>(s1.disk_hits),
+              static_cast<unsigned long long>(s2.disk_hits));
+
+        shader::FlushSpirvDiskCache();
+        nc::SpirvDiskCache::Instance().ResetForTests();
+        nc::SpirvDiskCache::Instance().SetCacheDirectory(cache_dir);
+        shader::PreloadSpirvDiskCache();
+
+        const auto out3 = compile_with_dirty_abi(0xCCu);
+        const auto s3 = shader::GetSpirvCompileStats();
+        CHECK(out3.ok && out3.spirv == out1.spirv, "disk reload kComputeStore mismatch");
+        CHECK(s3.cs_sass_compiles == s2.cs_sass_compiles &&
+              s3.disk_hits == s2.disk_hits + 1u,
+              "disk reload kComputeStore must hit disk cache");
+    }
+
+    // Shared arena for TIC & Maxwell graphics probe tests
+    constexpr size_t kArenaSz = 0x02000000ull;
+    void* fm_raw = mmap(nullptr, kArenaSz, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(fm_raw != MAP_FAILED, "mmap probe test arena");
+    if (fm_raw != MAP_FAILED) {
+        auto* fm = static_cast<uint8_t*>(fm_raw);
+        constexpr uint64_t kTicPoolOff = 0x00200000ull;
+        constexpr uint64_t kTicPoolGpu = 0x20000000ull;
+        uint8_t cbuf0[64]{};
+        const uint32_t handle1 = 1u;
+        std::memcpy(cbuf0 + 16u, &handle1, 4u);
+
+        shader::ShaderEnvContext env{};
+        env.fastmem_base = fm;
+        env.translate_va = [](uint64_t gva, void*) -> uint64_t {
+            if (gva >= kTicPoolGpu && gva < kTicPoolGpu + 0x100000ull) {
+                return (gva - kTicPoolGpu) + kTicPoolOff;
+            }
+            if (gva >= 0x10000000ull && gva < 0x12000000ull) {
+                return gva - 0x10000000ull + 0x00400000ull;
+            }
+            return 0ull;
+        };
+        env.tic_pool_gpu_va = kTicPoolGpu;
+        env.cbuf_ptrs[0][0] = cbuf0;
+        env.cbuf_sizes[0][0] = sizeof(cbuf0);
+        env.workgroup_size[0] = 32u;
+        env.shared_mem_size = 0u;
+
+        auto set_tic1 = [&](uint32_t w0, uint32_t w2, uint32_t w4, uint32_t w5, uint32_t w7) {
+            uint32_t* t = reinterpret_cast<uint32_t*>(fm + kTicPoolOff + 32u);
+            std::memset(t, 0, 32u);
+            t[0] = w0;
+            t[2] = w2;
+            t[4] = w4;
+            t[5] = w5;
+            t[7] = w7;
+        };
+
+        // 2. Raw SUST (b.type == 3u) TIC format change: R16_FLOAT -> R32_UINT
+        {
+            const uint32_t sust_cs[8] = {
+                0xffff7b9du, (3u << 29) | (4u << 8) | 255u, (4u << 9), 0u,
+                0x0000794du, 0u, 0x03800000u, 0u,
+            };
+            const shader::ProgramView view{
+                reinterpret_cast<const uint8_t*>(sust_cs), sizeof(sust_cs),
+                0x300000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+
+            set_tic1(0x1Bu | (7u << 7), 0u, 1u << 23, 1u << 31, 0u); // R16_FLOAT
+            const auto st0 = shader::GetSpirvCompileStats();
+            const auto r16 = shader::CompileCompute({view, {}, &env});
+            const auto st1 = shader::GetSpirvCompileStats();
+            CHECK(r16.ok && ValidateSpirv(r16.spirv), "raw SUST R16_FLOAT failed: %s", r16.error);
+            CHECK(st1.cs_sass_compiles == st0.cs_sass_compiles + 1u, "raw SUST #1 compiled");
+            CHECK(r16.bindings.size() == 1u && r16.bindings[0].type == 3u && r16.bindings[0].img_format == 0u,
+                  "raw SUST R16_FLOAT binding metadata");
+
+            const auto r16_hit = shader::CompileCompute({view, {}, &env});
+            CHECK(r16_hit.ok && r16_hit.spirv == r16.spirv &&
+                  shader::GetSpirvCompileStats().cs_sass_compiles == st1.cs_sass_compiles,
+                  "raw SUST identical TIC must hit cache");
+
+            set_tic1(0x03u | (4u << 7), 0u, 1u << 23, 1u << 31, 0u); // R32_UINT raw_view
+            const auto r32 = shader::CompileCompute({view, {}, &env});
+            const auto st2 = shader::GetSpirvCompileStats();
+            CHECK(r32.ok && ValidateSpirv(r32.spirv), "raw SUST R32_UINT failed: %s", r32.error);
+            CHECK(st2.cs_sass_compiles == st1.cs_sass_compiles + 1u,
+                  "raw SUST TIC format change must invalidate cache");
+            CHECK(r32.bindings.size() == 1u && r32.bindings[0].img_format == 5u &&
+                  r32.spirv != r16.spirv,
+                  "raw SUST R32_UINT must emit distinct raw SPIR-V");
+        }
+
+        // 3a. b.type == 2u unnormalized (tic2[23:21] != 0) TIC invalidation
+        {
+            const auto tex_cs = host::StoreFixture({
+                0xff047b60u, (1u << 29) | (4u << 8) | 255u, (7u << 17) | (0xFu << 8) | 255u, 0u,
+            });
+            const shader::ProgramView view{
+                reinterpret_cast<const uint8_t*>(tex_cs.data()), tex_cs.size() * sizeof(uint32_t),
+                0x310000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+
+            set_tic1(0x08u | (2u << 7), 0u, 1u << 23, 0u, 0u); // 2DRect normalized-bit clear, tic2=0
+            const auto t_norm = shader::CompileCompute({view, {}, &env});
+            const auto st1 = shader::GetSpirvCompileStats();
+            CHECK(t_norm.ok && ValidateSpirv(t_norm.spirv), "TEX norm failed: %s", t_norm.error);
+            CHECK(std::any_of(t_norm.bindings.begin(), t_norm.bindings.end(),
+                              [](const auto& b) { return b.type == 2u; }),
+                  "TEX norm must keep sampled-image binding");
+
+            set_tic1(0x08u | (2u << 7), 1u << 21, 1u << 23, 0u, 0u); // unnormalized tic2[23:21] != 0
+            const auto t_unnorm = shader::CompileCompute({view, {}, &env});
+            const auto st2 = shader::GetSpirvCompileStats();
+            CHECK(t_unnorm.ok && ValidateSpirv(t_unnorm.spirv), "TEX unnorm failed: %s", t_unnorm.error);
+            CHECK(st2.cs_sass_compiles == st1.cs_sass_compiles + 1u &&
+                  t_unnorm.spirv.size() > t_norm.spirv.size(),
+                  "TIC tic2[23:21] unnormalized change must invalidate cache and emit size scaling");
+        }
+
+        // 3b. b.type == 2u MSAA (tic7[11:8] != 0) TIC invalidation
+        {
+            const auto txq_cs = host::StoreFixture({
+                0xff047b6fu, (1u << 29) | (4u << 8) | 255u, (7u << 17) | (0xFu << 8) | 255u, 0u,
+            });
+            const shader::ProgramView view{
+                reinterpret_cast<const uint8_t*>(txq_cs.data()), txq_cs.size() * sizeof(uint32_t),
+                0x320000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+
+            set_tic1(0x08u | (2u << 7), 0u, 1u << 23, 1u << 31, 0u); // non-MSAA 2D
+            const auto q_1x = shader::CompileCompute({view, {}, &env});
+            const auto st1 = shader::GetSpirvCompileStats();
+            CHECK(q_1x.ok && ValidateSpirv(q_1x.spirv), "TXQ 1x failed: %s", q_1x.error);
+            CHECK(std::any_of(q_1x.bindings.begin(), q_1x.bindings.end(),
+                              [](const auto& b) { return b.type == 2u; }),
+                  "TXQ 1x must keep sampled-image binding");
+
+            set_tic1(0x08u | (2u << 7), 0u, 1u << 23, 1u << 31, 2u << 8); // MSAA 4x
+            const auto q_ms = shader::CompileCompute({view, {}, &env});
+            const auto st2 = shader::GetSpirvCompileStats();
+            CHECK(q_ms.ok && ValidateSpirv(q_ms.spirv), "TXQ MSAA failed: %s", q_ms.error);
+            CHECK(st2.cs_sass_compiles == st1.cs_sass_compiles + 1u && q_ms.spirv != q_1x.spirv,
+                  "TIC tic7[11:8] MSAA change must invalidate cache");
+        }
+
+        // 4. Maxwell vtx_attrib_regs bit 6 (0x40u) cache invalidation
+        {
+            constexpr uint64_t kMxVsCpu = 0x00400000ull;
+            constexpr uint64_t kMxVsGpu = 0x10000000ull;
+            uint8_t vs_hdr[80]{};
+            vs_hdr[0x37] = 0xF0u; // omap_systemb position xyzw
+            std::memcpy(fm + kMxVsCpu, vs_hdr, sizeof(vs_hdr));
+            const uint64_t mx_code[6] = {
+                0ull,
+                (0xEFD8ull << 48) | (255ull << 39) | (0x2FCull << 20) | (7ull << 16) | (255ull << 8) | 0ull,
+                (0xEFD8ull << 48) | (255ull << 39) | (0ull << 20) | (7ull << 16) | (0ull << 8) | 1ull,
+                (0xEFF0ull << 48) | (255ull << 39) | (0x70ull << 20) | (7ull << 16) | (255ull << 8) | 1ull,
+                0ull,
+                (0xE300ull << 48) | (7ull << 16) | 15ull,
+            };
+            std::memcpy(fm + kMxVsCpu + 80u, mx_code, sizeof(mx_code));
+
+            shader::ShaderEnvContext mx_env{};
+            mx_env.fastmem_base = fm;
+            mx_env.is_maxwell_sass = true;
+            mx_env.has_vtx_attribs = true;
+            mx_env.vtx_attrib_regs[1] = 0u;
+
+            const auto st0 = shader::GetSpirvCompileStats();
+            const auto p1 = shader::CompileSwitch2GraphicsPairToSpirv(
+                fm, kMxVsCpu, kMxVsGpu, 0ull, 0ull, &mx_env);
+            const auto st1 = shader::GetSpirvCompileStats();
+            CHECK(p1.ok && ValidateSpirv(p1.vs_spirv), "Maxwell indexed ALD VS #1 failed: %s", p1.error);
+            CHECK(st1.gfx_sass_compiles == st0.gfx_sass_compiles + 1u, "Maxwell VS #1 compiled");
+
+            const auto p1_hit = shader::CompileSwitch2GraphicsPairToSpirv(
+                fm, kMxVsCpu, kMxVsGpu, 0ull, 0ull, &mx_env);
+            CHECK(p1_hit.ok && p1_hit.vs_spirv == p1.vs_spirv &&
+                  shader::GetSpirvCompileStats().gfx_sass_compiles == st1.gfx_sass_compiles,
+                  "Maxwell VS identical vtx_attrib_regs must hit cache");
+
+            mx_env.vtx_attrib_regs[1] = 0x40u; // constant-attribute bit 6 disables attrib 1
+            const auto p2 = shader::CompileSwitch2GraphicsPairToSpirv(
+                fm, kMxVsCpu, kMxVsGpu, 0ull, 0ull, &mx_env);
+            const auto st2 = shader::GetSpirvCompileStats();
+            CHECK(p2.ok && ValidateSpirv(p2.vs_spirv), "Maxwell indexed ALD VS #2 failed: %s", p2.error);
+            CHECK(st2.gfx_sass_compiles == st1.gfx_sass_compiles + 1u &&
+                  p2.vs_spirv != p1.vs_spirv,
+                  "Maxwell vtx_attrib_regs bit 6 (0x40) change must invalidate cache");
+        }
+
+        munmap(fm_raw, kArenaSz);
+    }
+    std::printf("  PASS\n");
+}
+
+static void TestHleDrawParamsAndPackHalfRegressions() {
+    std::printf("[TEST] HLE BaseVertex/BaseInstance (SM86+Maxwell) & PackHalf Finite Clamp...\n");
+
+    auto verify_builtins_loaded = [](const std::vector<uint32_t>& spv, const char* tag) {
+        constexpr uint32_t kBuiltInBaseVertex = 4424u;
+        constexpr uint32_t kBuiltInBaseInstance = 4425u;
+        uint32_t bv_var = 0u, bi_var = 0u;
+        bool bv_loaded = false, bi_loaded = false;
+        size_t i = 5u;
+        while (i < spv.size()) {
+            const uint32_t wc = spv[i] >> 16;
+            const uint32_t op = spv[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > spv.size()) break;
+            if (op == 71u /*OpDecorate*/ && wc == 4u && spv[i + 2u] == 11u /*BuiltIn*/) {
+                if (spv[i + 3u] == kBuiltInBaseVertex) bv_var = spv[i + 1u];
+                if (spv[i + 3u] == kBuiltInBaseInstance) bi_var = spv[i + 1u];
+            } else if (op == 61u /*OpLoad*/ && wc >= 4u) {
+                if (bv_var != 0u && spv[i + 3u] == bv_var) bv_loaded = true;
+                if (bi_var != 0u && spv[i + 3u] == bi_var) bi_loaded = true;
+            }
+            i += wc;
+        }
+        CHECK(bv_var != 0u && bi_var != 0u && bv_loaded && bi_loaded,
+              "%s: expected BuiltIn BaseVertex & BaseInstance declared and loaded "
+              "(bv_var=%u bv_load=%d bi_var=%u bi_load=%d)",
+              tag, bv_var, bv_loaded ? 1 : 0, bi_var, bi_loaded ? 1 : 0);
+    };
+
+    // 1. SM86 + Maxwell vertex shaders reading HLE BaseVertex & BaseInstance from hle_cb_bank
+    constexpr size_t kArenaSz = 0x01000000ull;
+    void* fm_raw = mmap(nullptr, kArenaSz, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    CHECK(fm_raw != MAP_FAILED, "mmap HLE draw params test arena");
+    if (fm_raw != MAP_FAILED) {
+        auto* fm = static_cast<uint8_t*>(fm_raw);
+        constexpr uint64_t kSm86Vs = 0x00200000ull;
+        constexpr uint64_t kMxVs = 0x00300000ull;
+
+        uint8_t sm86_hdr[128]{};
+        const uint32_t vs_c0 = 1u | (3u << 5) | (1u << 10);
+        std::memcpy(sm86_hdr, &vs_c0, 4);
+        sm86_hdr[0x37] = 0xF0u;
+        std::memcpy(fm + kSm86Vs, sm86_hdr, sizeof(sm86_hdr));
+        const uint32_t sm86_prog[4 * 4] = {
+            0xff007b82u, (1u << 22) | (0x10u << 6), (4u << 9), 0u, // LDC R0, c[1][0x10]
+            0xff017b82u, (1u << 22) | (0x14u << 6), (4u << 9), 0u, // LDC R1, c[1][0x14]
+            0xff007322u, (0x70u << 8), 0xFFu | (1u << 10), 0u,     // AST a[0x70], R0, 2
+            0x0000794du, 0u, 0x03800000u, 0u,                      // EXIT
+        };
+        std::memcpy(fm + kSm86Vs + 128u, sm86_prog, sizeof(sm86_prog));
+
+        shader::ShaderEnvContext env{};
+        env.fastmem_base = fm;
+        env.has_hle_draw_params = true;
+        env.hle_cb_bank = 1u;
+        env.hle_bv_off = 0x10u;
+        env.hle_bi_off = 0x14u;
+
+        const auto sm86_pair = shader::CompileSwitch2GraphicsPairToSpirv(
+            fm, kSm86Vs, kSm86Vs, 0ull, 0ull, &env);
+        CHECK(sm86_pair.ok, "SM86 HLE draw params VS failed: %s", sm86_pair.error);
+        if (sm86_pair.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(sm86_pair.vs_spirv, &err), "SM86 HLE VS SPIR-V invalid: %s", err.c_str());
+            verify_builtins_loaded(sm86_pair.vs_spirv, "SM86 HLE VS");
+        }
+
+        uint8_t mx_hdr[80]{};
+        mx_hdr[0x37] = 0xF0u;
+        std::memcpy(fm + kMxVs, mx_hdr, sizeof(mx_hdr));
+        const uint64_t mx_prog[6] = {
+            0ull,
+            (0xEF90ull << 48) | (4ull << 48) | (1ull << 36) | (0x10ull << 20) | (7ull << 16) | (255ull << 8) | 0ull,
+            (0xEF90ull << 48) | (4ull << 48) | (1ull << 36) | (0x14ull << 20) | (7ull << 16) | (255ull << 8) | 1ull,
+            (0xEFF0ull << 48) | (1ull << 47) | (255ull << 39) | (0x70ull << 20) | (7ull << 16) | (255ull << 8) | 0ull,
+            0ull,
+            (0xE300ull << 48) | (7ull << 16) | 15ull,
+        };
+        std::memcpy(fm + kMxVs + 80u, mx_prog, sizeof(mx_prog));
+        env.is_maxwell_sass = true;
+        const auto mx_pair = shader::CompileSwitch2GraphicsPairToSpirv(
+            fm, kMxVs, kMxVs, 0ull, 0ull, &env);
+        CHECK(mx_pair.ok, "Maxwell HLE draw params VS failed: %s", mx_pair.error);
+        if (mx_pair.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(mx_pair.vs_spirv, &err), "Maxwell HLE VS SPIR-V invalid: %s", err.c_str());
+            verify_builtins_loaded(mx_pair.vs_spirv, "Maxwell HLE VS");
+        }
+
+        munmap(fm_raw, kArenaSz);
+    }
+
+    // 2. PackHalf (round == 0, F2FP 0x23e) clamps finite 70000.0f -> 65504.0f (0x7bff) while keeping +Inf (0x7c00)
+    {
+        const auto pack_cs = host::StoreFixture({
+            0x00017802u, 0x4788b800u, 0x00000f00u, 0x000fe200u, // MOV R1, 70000.0f
+            0x00027802u, 0x7f800000u, 0x00000f00u, 0x000fe200u, // MOV R2, +Inf
+            0x0204723eu, 0x00000001u, 0x00000000u, 0x00000000u, // F2FP.F16.F32.PACK_AB R4, R2, R1 (round=0)
+        });
+        shader::ShaderEnvContext env{};
+        env.workgroup_size[0] = 32u;
+        env.shared_mem_size = 0u;
+        const shader::ProgramView view{
+            reinterpret_cast<const uint8_t*>(pack_cs.data()),
+            pack_cs.size() * sizeof(uint32_t),
+            0x100000ull,
+            shader::ProgramIsa::Sm86,
+            shader::ProgramStage::Compute,
+        };
+        const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "F2FP PackHalf compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "F2FP PackHalf SPIR-V invalid: %s", err.c_str());
+
+            bool has_clamp_max = false, has_inf_thresh = false, has_f16 = false, has_fconvert = false;
+            size_t i = 5u;
+            while (i < out.spirv.size()) {
+                const uint32_t wc = out.spirv[i] >> 16;
+                const uint32_t op = out.spirv[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > out.spirv.size()) break;
+                if (op == 43u /*OpConstant*/ && wc == 4u) {
+                    if (out.spirv[i + 3u] == 0x477fe000u) has_clamp_max = true;
+                    if (out.spirv[i + 3u] == 0x7f800000u) has_inf_thresh = true;
+                } else if (op == 22u /*OpTypeFloat*/ && wc >= 3u && out.spirv[i + 2u] == 16u) {
+                    has_f16 = true;
+                } else if (op == 115u /*OpFConvert*/) {
+                    has_fconvert = true;
+                }
+                i += wc;
+            }
+            CHECK(has_clamp_max && has_inf_thresh && has_f16 && has_fconvert,
+                  "PackHalf SPIR-V missing finite clamp / f16 convert (max=%d inf=%d f16=%d cvt=%d)",
+                  has_clamp_max ? 1 : 0, has_inf_thresh ? 1 : 0,
+                  has_f16 ? 1 : 0, has_fconvert ? 1 : 0);
+
+            // Execute on Vulkan GPU via VkContext if available
+            gpu::VkContext vk;
+            if (vk.Init(false)) {
+                constexpr uint32_t kBufBytes = 65536u;
+                const VkDescriptorSetLayoutBinding spec[]{
+                    {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                    {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+                VkDescriptorSetLayoutCreateInfo dsl_ci{};
+                dsl_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+                dsl_ci.bindingCount = 2;
+                dsl_ci.pBindings = spec;
+                VkDescriptorSetLayout ds_layout = VK_NULL_HANDLE;
+                VkDescriptorPool ds_pool = VK_NULL_HANDLE;
+                VkDescriptorSet ds = VK_NULL_HANDLE;
+                VkBuffer buf = VK_NULL_HANDLE;
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+                VkShaderModule smod = VK_NULL_HANDLE;
+                VkPipeline pipe = VK_NULL_HANDLE;
+                VkCommandPool cmd_pool = VK_NULL_HANDLE;
+                VkFence fence = VK_NULL_HANDLE;
+                void* mapped = nullptr;
+
+                const VkDescriptorPoolSize pool_sizes[]{{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+                                                        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+                VkDescriptorPoolCreateInfo dp_ci{};
+                dp_ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                dp_ci.maxSets = 1;
+                dp_ci.poolSizeCount = 2;
+                dp_ci.pPoolSizes = pool_sizes;
+
+                VkBufferCreateInfo b_ci{};
+                b_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+                b_ci.size = 2u * kBufBytes;
+                b_ci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+
+                if (vk.CreateDescriptorSetLayout(vk.device, &dsl_ci, nullptr, &ds_layout) == VK_SUCCESS &&
+                    vk.CreateDescriptorPool(vk.device, &dp_ci, nullptr, &ds_pool) == VK_SUCCESS &&
+                    vk.CreateBuffer(vk.device, &b_ci, nullptr, &buf) == VK_SUCCESS) {
+                    VkDescriptorSetAllocateInfo ds_ai{};
+                    ds_ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                    ds_ai.descriptorPool = ds_pool;
+                    ds_ai.descriptorSetCount = 1;
+                    ds_ai.pSetLayouts = &ds_layout;
+
+                    VkMemoryRequirements req{};
+                    vk.GetBufferMemoryRequirements(vk.device, buf, &req);
+                    const uint32_t mt = vk.FindMemoryType(
+                        req.memoryTypeBits,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                    VkMemoryAllocateInfo ma_ci{};
+                    ma_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    ma_ci.allocationSize = req.size;
+                    ma_ci.memoryTypeIndex = mt;
+
+                    if (mt != UINT32_MAX &&
+                        vk.AllocateDescriptorSets(vk.device, &ds_ai, &ds) == VK_SUCCESS &&
+                        vk.AllocateMemory(vk.device, &ma_ci, nullptr, &mem) == VK_SUCCESS &&
+                        vk.BindBufferMemory(vk.device, buf, mem, 0) == VK_SUCCESS &&
+                        vk.MapMemory(vk.device, mem, 0, b_ci.size, 0, &mapped) == VK_SUCCESS) {
+                        auto* words = static_cast<uint32_t*>(mapped);
+                        std::memset(words, 0, 2u * kBufBytes);
+                        words[12] = 0x10000004u;
+                        words[14] = kBufBytes - 4u;
+
+                        const VkDescriptorBufferInfo ubo_info{buf, 0u, kBufBytes};
+                        const VkDescriptorBufferInfo ssbo_info{buf, kBufBytes, kBufBytes};
+                        VkWriteDescriptorSet writes[2]{};
+                        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        writes[0].dstSet = ds;
+                        writes[0].dstBinding = 0;
+                        writes[0].descriptorCount = 1;
+                        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                        writes[0].pBufferInfo = &ubo_info;
+                        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        writes[1].dstSet = ds;
+                        writes[1].dstBinding = 1;
+                        writes[1].descriptorCount = 1;
+                        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        writes[1].pBufferInfo = &ssbo_info;
+                        vk.UpdateDescriptorSets(vk.device, 2, writes, 0, nullptr);
+
+                        VkPipelineLayoutCreateInfo pl_ci{};
+                        pl_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+                        pl_ci.setLayoutCount = 1;
+                        pl_ci.pSetLayouts = &ds_layout;
+
+                        VkShaderModuleCreateInfo sm_ci{};
+                        sm_ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                        sm_ci.pCode = out.spirv.data();
+                        sm_ci.codeSize = out.spirv.size() * sizeof(uint32_t);
+
+                        VkCommandPoolCreateInfo cp_ci{};
+                        cp_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+                        cp_ci.queueFamilyIndex = vk.graphics_queue_family;
+
+                        VkFenceCreateInfo f_ci{};
+                        f_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+
+                        if (vk.CreatePipelineLayout(vk.device, &pl_ci, nullptr, &pipe_layout) == VK_SUCCESS &&
+                            vk.CreateShaderModule(vk.device, &sm_ci, nullptr, &smod) == VK_SUCCESS &&
+                            vk.CreateCommandPool(vk.device, &cp_ci, nullptr, &cmd_pool) == VK_SUCCESS &&
+                            vk.CreateFence(vk.device, &f_ci, nullptr, &fence) == VK_SUCCESS) {
+                            VkComputePipelineCreateInfo cpi{};
+                            cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+                            cpi.layout = pipe_layout;
+                            cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                            cpi.stage.module = smod;
+                            cpi.stage.pName = "main";
+
+                            VkCommandBuffer cmd = VK_NULL_HANDLE;
+                            VkCommandBufferAllocateInfo cb_ai{};
+                            cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+                            cb_ai.commandPool = cmd_pool;
+                            cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                            cb_ai.commandBufferCount = 1;
+
+                            if (vk.CreateComputePipelines(vk.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &pipe) == VK_SUCCESS &&
+                                vk.AllocateCommandBuffers(vk.device, &cb_ai, &cmd) == VK_SUCCESS) {
+                                VkCommandBufferBeginInfo bi{};
+                                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                                vk.BeginCommandBuffer(cmd, &bi);
+                                vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                                vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe_layout,
+                                                         0, 1, &ds, 0, nullptr);
+                                vk.CmdDispatch(cmd, 1, 1, 1);
+                                VkMemoryBarrier mb{};
+                                mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                                mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                                mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+                                vk.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                                      VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                                vk.EndCommandBuffer(cmd);
+
+                                VkSubmitInfo si{};
+                                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                                si.commandBufferCount = 1;
+                                si.pCommandBuffers = &cmd;
+                                CHECK(vk.QueueSubmit(vk.graphics_queue, 1, &si, fence) == VK_SUCCESS,
+                                      "PackHalf Vulkan submit failed");
+                                vk.WaitFence(fence);
+                                const uint32_t got = words[kBufBytes / 4u + 1u];
+                                CHECK(got == 0x7c007bffu,
+                                      "PackHalf finite 70000.0f / +Inf expected 0x7c007bff, got 0x%08x", got);
+                            }
+                        }
+                    }
+                }
+                if (mapped) vk.UnmapMemory(vk.device, mem);
+                if (fence) vk.DestroyFence(vk.device, fence, nullptr);
+                if (cmd_pool) vk.DestroyCommandPool(vk.device, cmd_pool, nullptr);
+                if (pipe) vk.DestroyPipeline(vk.device, pipe, nullptr);
+                if (smod) vk.DestroyShaderModule(vk.device, smod, nullptr);
+                if (pipe_layout) vk.DestroyPipelineLayout(vk.device, pipe_layout, nullptr);
+                if (ds_pool) vk.DestroyDescriptorPool(vk.device, ds_pool, nullptr);
+                if (ds_layout) vk.DestroyDescriptorSetLayout(vk.device, ds_layout, nullptr);
+                if (buf) vk.DestroyBuffer(vk.device, buf, nullptr);
+                if (mem) vk.FreeMemory(vk.device, mem, nullptr);
+                vk.Shutdown();
+            }
+        }
+    }
+    std::printf("  PASS\n");
+}
+
+void TestNativeHwFtzAndV2F16() {
+    std::printf("[TEST] Native PS5-RADV hw_ftz_f32 + non-FTZ FRND/FMNMX + DenormPreserve64 + native v2f16...\n");
+    const auto saved_fc = shader::native_cache::GetHostFloatControls();
+    shader::HostFloatControls ps5_fc{};
+    ps5_fc.fp16_shared_with_fp64 = true;
+    ps5_fc.fp16_independent_of_fp32 = true;
+    ps5_fc.fp16_denorm_preserve = true;
+    ps5_fc.fp32_denorm_preserve = true;
+    ps5_fc.fp64_denorm_preserve = true;
+    ps5_fc.fp16_denorm_flush = true;
+    ps5_fc.fp32_denorm_flush = true;
+    ps5_fc.fp16_rounding_rte = true;
+    ps5_fc.fp64_rounding_rte = true;
+    ps5_fc.fp16_signed_zero_nan_preserve = true;
+    ps5_fc.fp32_signed_zero_nan_preserve = true;
+    ps5_fc.fp64_signed_zero_nan_preserve = true;
+    shader::SetHostFloatControls(ps5_fc);
+
+    struct Instruction { uint32_t words[4]; };
+    constexpr Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0u}};
+    // LDC.64 R10, c[0][0x00] (SSBO base)
+    constexpr Instruction kLdcBase{{0x000a7b82u | (255u << 24), 0u, (5u << 9), 0u}};
+    // LDG.E.64 R0, [R10 + 0] (loads R0, R1)
+    constexpr Instruction kLdg01{{0x0a007981u, 0u, (5u << 9), 0u}};
+    // LDG.E.64 R2, [R10 + 8] (loads R2, R3)
+    constexpr Instruction kLdg23{{0x0a027981u, (8u << 8), (5u << 9), 0u}};
+    // FADD.FTZ R4, R0, R1 (alu=0x021, form=1, bit80=1 -> w2 bit16)
+    constexpr Instruction kFaddFtz{{0x00047221u, 1u, (1u << 16), 0u}};
+    // Non-FTZ FADD.SAT R4, RZ, R4 (alu=0x021, form=1, ra=255, sat=1(bit77 -> w2 bit13), rnd=0, bit80=0)
+    constexpr Instruction kFaddSatZeroNoFtz{{0xff047221u, 4u, (1u << 13), 0u}};
+    // Non-FTZ FSET.LT.AND R5, R4, R1, PT (alu=0x00a, form=1, cmp=1(bits76..79 -> w2 bits12..15), pred=7(bits87..90 -> w2 bits23..26))
+    constexpr Instruction kFsetNoFtz{{0x0405720au, 1u, (1u << 12) | (7u << 23), 0u}};
+    // Non-FTZ FSETP.GT.AND P0, PT, R4, R1, PT (alu=0x00b, form=1, cmp=4, pd0=0(w2 bits17..19), pd1=7(w2 bits20..22), pred=7(w2 bits23..26))
+    constexpr Instruction kFsetpNoFtz{{0x0400720bu, 1u, (4u << 12) | (7u << 20) | (7u << 23), 0u}};
+    // Non-FTZ F2F.F32.F32 R5, R5 (alu=0x104, form=1, src=2(w2 bits20..21), dst=2(w2 bits11..12), bit80=0)
+    constexpr Instruction kF2fNoFtz{{0x00057304u, 5u, (2u << 11) | (2u << 20), 0u}};
+    // FMNMX R5, R4, R1, PT (alu=0x009, form=1, bit80=0 non-FTZ, pred=7 in bits87..90 -> w2 bits23..26)
+    constexpr Instruction kFmnmxNoFtz{{0x04057209u, 1u, (7u << 23), 0u}};
+    // FRND.F32.F32.FLOOR R6, R5 (alu=0x107, form=1, src=2(bits84..85), dst=2(bits75..76), rnd=1(bits78..79), bit80=0)
+    constexpr Instruction kFrndFloorNoFtz{{0x00067307u, 5u, (2u << 11) | (1u << 14) | (2u << 20), 0u}};
+    // HADD2 R7, R2, R3 (alu=0x030, form=1, native v2f16)
+    constexpr Instruction kHadd2{{0x02077230u, 3u, 0u, 0u}};
+    // DADD R8, R0, R2 (alu=0x029, form=1, uses F64 alongside F16 -> requires DenormPreserve 64 on RADV!)
+    constexpr Instruction kDadd{{0x00087229u, 2u, 0u, 0u}};
+    // STG.E.128 [R10 + 16], R4 (writes R4..R7) and STG.E.64 [R10 + 32], R8
+    constexpr Instruction kStg4{{0x0a007986u, 4u | (16u << 8), (6u << 9), 0u}};
+    constexpr Instruction kStg8{{0x0a007986u, 8u | (32u << 8), (5u << 9), 0u}};
+
+    const Instruction prog[] = {
+        kLdcBase, kLdg01, kLdg23, kFaddFtz, kFaddSatZeroNoFtz, kFsetNoFtz, kFsetpNoFtz, kF2fNoFtz,
+        kFmnmxNoFtz, kFrndFloorNoFtz, kHadd2, kDadd, kStg4, kStg8, kExit,
+    };
+    shader::ShaderEnvContext env{};
+    env.workgroup_size[0] = 32u;
+    const shader::ProgramView view{
+        reinterpret_cast<const uint8_t*>(prog), sizeof(prog),
+        0x10002000ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+    };
+    const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+    CHECK(out.ok, "PS5-RADV hw_ftz_f32 + v2f16 + f64 compile failed: %s", out.error);
+    if (out.ok) {
+        std::string serr;
+        CHECK(ValidateSpirv(out.spirv, &serr), "PS5-RADV hw_ftz_f32 SPIR-V invalid: %s", serr.c_str());
+        bool has_ftz32 = false, has_dp16 = false, has_dp64 = false, has_fadd_vec = false;
+        uint32_t fconvert_cnt = 0u;
+        const auto& w = out.spirv;
+        for (size_t i = 5u; i < w.size();) {
+            const uint32_t wc = w[i] >> 16;
+            const uint32_t op = w[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > w.size()) break;
+            if (op == 16u /* OpExecutionMode */ && wc >= 4u) {
+                if (w[i + 2u] == 4460u /* DenormFlushToZero */ && w[i + 3u] == 32u) has_ftz32 = true;
+                if (w[i + 2u] == 4459u /* DenormPreserve */ && w[i + 3u] == 16u) has_dp16 = true;
+                if (w[i + 2u] == 4459u /* DenormPreserve */ && w[i + 3u] == 64u) has_dp64 = true;
+            } else if (op == 115u /* OpFConvert */) {
+                ++fconvert_cnt;
+            } else if (op == 129u /* OpFAdd */) {
+                has_fadd_vec = true;
+            }
+            i += wc;
+        }
+        CHECK(has_ftz32, "Expected DenormFlushToZero 32 on PS5-RADV float controls");
+        CHECK(has_dp16 && has_dp64, "Expected DenormPreserve 16 and 64 when F16+F64 share mode (16=%d 64=%d)",
+              has_dp16 ? 1 : 0, has_dp64 ? 1 : 0);
+        CHECK(has_fadd_vec && fconvert_cnt == 0u,
+              "Expected native v2f16 OpFAdd without OpFConvert (fadd=%d fconv=%u)",
+              has_fadd_vec ? 1 : 0, fconvert_cnt);
+    }
+    // Negative check: general non-FTZ FADD (ra != RZ) must STILL suppress DenormFlushToZero 32.
+    {
+        constexpr Instruction kFaddGenNoFtz{{0x00047221u, 1u, 0u, 0u}};
+        const Instruction prog_neg[] = {kLdcBase, kLdg01, kFaddFtz, kFaddGenNoFtz, kStg4, kExit};
+        const shader::ProgramView view_neg{
+            reinterpret_cast<const uint8_t*>(prog_neg), sizeof(prog_neg),
+            0x10002100ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+        };
+        const auto out_neg = shader::CompileComputeWith({view_neg, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out_neg.ok, "general non-FTZ FADD compile failed: %s", out_neg.error);
+        if (out_neg.ok) {
+            bool has_ftz32 = false;
+            const auto& w = out_neg.spirv;
+            for (size_t i = 5u; i < w.size();) {
+                const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > w.size()) break;
+                if (op == 16u && wc >= 4u && w[i + 2u] == 4460u && w[i + 3u] == 32u) has_ftz32 = true;
+                i += wc;
+            }
+            CHECK(!has_ftz32, "General non-FTZ FADD must suppress DenormFlushToZero 32");
+        }
+    }
+    // Positive selective hw_ftz_f32_ check: FTZ-dominant shader (>=4:1 ratio, <=32 non-FTZ ops)
+    // with a non-FTZ FSWZADD (0x822) must enable DenormFlushToZero 32 and lower the non-FTZ op
+    // with pure-integer F32<->F64 helpers (zero OpFConvert) while passing spirv-val.
+    {
+        constexpr Instruction kFswzaddNoFtz{{0x00047822u, 0x00000001u, 0x00000001u, 0u}}; // op=0x822, D=4, A=0, B=0, C=1, !FTZ
+        const Instruction prog_sel[] = {
+            kLdcBase, kLdg01, kFaddFtz, kFaddFtz, kFaddFtz, kFaddFtz, kFswzaddNoFtz, kStg4, kExit
+        };
+        const shader::ProgramView view_sel{
+            reinterpret_cast<const uint8_t*>(prog_sel), sizeof(prog_sel),
+            0x10002140ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+        };
+        const auto out_sel = shader::CompileComputeWith({view_sel, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out_sel.ok, "selective hw_ftz_f32_ compile failed: %s", out_sel.error);
+        if (out_sel.ok) {
+            std::string serr;
+            CHECK(ValidateSpirv(out_sel.spirv, &serr), "selective hw_ftz_f32_ SPIR-V invalid: %s", serr.c_str());
+            bool has_ftz32 = false;
+            uint32_t fconv_cnt = 0u;
+            const auto& w = out_sel.spirv;
+            for (size_t i = 5u; i < w.size();) {
+                const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > w.size()) break;
+                if (op == 16u && wc >= 4u && w[i + 2u] == 4460u && w[i + 3u] == 32u) has_ftz32 = true;
+                else if (op == 115u /* OpFConvert */) ++fconv_cnt;
+                i += wc;
+            }
+            CHECK(has_ftz32, "Expected selective DenormFlushToZero 32 on 4:1 FTZ-dominant shader");
+            CHECK(fconv_cnt == 0u, "Selective hw_ftz_f32_ must avoid OpFConvert (got %u)", fconv_cnt);
+        }
+    }
+    // Verify K=16 HMMA uses a DontUnroll packed-FP16 Shuffle + FMA loop (zero call-site VGPR hoarding)
+    // and passes spirv-val cleanly.
+    {
+        // HMMA.16816.F16 R4, R0, R2, R255 (op=0x23c, wide=bit75 -> w2 bit11, A=R0..R3, B=R2..R3, C=RZ)
+        constexpr Instruction kHmma16{{0x0004723cu, 2u, (1u << 11) | 0xFFu, 0u}};
+        const Instruction prog_hmma[] = {kLdcBase, kLdg01, kLdg23, kHmma16, kStg4, kExit};
+        const shader::ProgramView view_hmma{
+            reinterpret_cast<const uint8_t*>(prog_hmma), sizeof(prog_hmma),
+            0x10002200ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+        };
+        const auto out_h = shader::CompileComputeWith({view_hmma, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out_h.ok, "HMMA K=16 compile failed: %s", out_h.error);
+        if (out_h.ok) {
+            std::string serr;
+            CHECK(ValidateSpirv(out_h.spirv, &serr), "HMMA K=16 SPIR-V invalid: %s", serr.c_str());
+            bool has_shuffle = false, has_dont_unroll = false, has_f16 = false;
+            const auto& w = out_h.spirv;
+            for (size_t i = 5u; i < w.size();) {
+                const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > w.size()) break;
+                if (op == 345u /* OpGroupNonUniformShuffle */) has_shuffle = true;
+                if (op == 246u /* OpLoopMerge */ && wc >= 4u && (w[i + 3u] & 2u /* DontUnroll */) != 0u) {
+                    has_dont_unroll = true;
+                }
+                if (op == 22u /* OpTypeFloat */ && wc >= 3u && w[i + 2u] == 16u) has_f16 = true;
+                i += wc;
+            }
+            CHECK(has_shuffle && has_dont_unroll && has_f16,
+                  "HMMA helper must use DontUnroll packed-FP16 OpGroupNonUniformShuffle loop");
+        }
+    }
+    // Verify SM86 STG.E.U16 and STG.E.U8 emit native 16/8-bit SSBO OpStore with ZERO OpAtomicCompareExchange.
+    {
+        // STG.E.U16 [R0], R2 (kind=2 -> w2 bit9=1, w2 bit10=0) and STG.E.U8 [R0+4], R2 (kind=0)
+        constexpr Instruction kStgU16{{0x00007386u, 0x00000200u, (2u << 9), 0u}};
+        constexpr Instruction kStgU8 {{0x00007386u, 0x00040200u, (0u << 9), 0u}};
+        const Instruction prog_narrow[] = {kLdcBase, kLdg01, kStgU16, kStgU8, kExit};
+        const shader::ProgramView view_n{
+            reinterpret_cast<const uint8_t*>(prog_narrow), sizeof(prog_narrow),
+            0x10002300ull, shader::ProgramIsa::Sm86, shader::ProgramStage::Compute,
+        };
+        const auto out_n = shader::CompileComputeWith({view_n, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out_n.ok, "Native 8/16-bit STG compile failed: %s", out_n.error);
+        if (out_n.ok) {
+            std::string serr;
+            CHECK(ValidateSpirv(out_n.spirv, &serr), "Native 8/16-bit STG SPIR-V invalid: %s", serr.c_str());
+            uint32_t cas_cnt = 0u, uconv_cnt = 0u, coherent_cnt = 0u;
+            const auto& w = out_n.spirv;
+            for (size_t i = 5u; i < w.size();) {
+                const uint32_t wc = w[i] >> 16, op = w[i] & 0xFFFFu;
+                if (wc == 0u || i + wc > w.size()) break;
+                if (op == 230u /* OpAtomicCompareExchange */) ++cas_cnt;
+                if (op == 113u /* OpUConvert */) ++uconv_cnt;
+                if (op == 71u /* OpDecorate */ && wc >= 3u && w[i + 2u] == 22u /* Coherent */) ++coherent_cnt;
+                if (op == 72u /* OpMemberDecorate */ && wc >= 4u && w[i + 3u] == 22u /* Coherent */) ++coherent_cnt;
+                i += wc;
+            }
+            CHECK(cas_cnt == 0u, "Native 8/16-bit SSBO store must not emit OpAtomicCompareExchange (got %u)", cas_cnt);
+            CHECK(uconv_cnt >= 2u, "Native 8/16-bit SSBO store must emit OpUConvert for U16 and U8 (got %u)", uconv_cnt);
+            CHECK(coherent_cnt == 0u, "Plain non-atomic 8/16-bit SSBO store must not emit Coherent (got %u)", coherent_cnt);
+        }
+    }
+    shader::SetHostFloatControls(saved_fc);
+    std::printf("  PASS\n");
+}
+
+void TestMeasureShaderProgramBytesPaged() {
+    std::printf("[TEST] Page-aware MeasureShaderProgramBytesPaged (tiny CS + page-crossing GFX + BRX fallback)...\n");
+    constexpr uint64_t kCpuBase = 0x200000ull;
+    std::vector<uint8_t> mem(0x208000u, 0u);
+    auto write_insn = [&](uint64_t cva, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+        const uint32_t words[4] = {w0, w1, w2, w3};
+        std::memcpy(mem.data() + cva, words, 16u);
+    };
+    // 1) Tiny 64-byte compute shader (3 NOPs + EXIT) followed by garbage at +64..+2048.
+    const uint64_t cs_cva = kCpuBase + 0x1000ull;
+    write_insn(cs_cva + 0u,  0x00007918u, 0u, 0u, 0u);
+    write_insn(cs_cva + 16u, 0x00007918u, 0u, 0u, 0u);
+    write_insn(cs_cva + 32u, 0x00007918u, 0u, 0u, 0u);
+    write_insn(cs_cva + 48u, 0x0000794du, 0u, 0x03800000u, 0u); // EXIT
+    std::memset(mem.data() + cs_cva + 64u, 0xA5, 2000u);
+    const size_t cs_sz = shader::native_cache::MeasureShaderProgramBytesPaged(
+        mem.data(), 0x80001000ull, cs_cva, nullptr, nullptr, /*is_compute=*/true, /*is_maxwell=*/false);
+    CHECK(cs_sz == 64u, "Tiny CS must measure exact 64 bytes (not 2048), got %zu", cs_sz);
+
+    // 2) Graphics SM86 shader (128B header) straddling a 4 KiB GPU VA boundary across non-contiguous CPU pages.
+    struct MapPair { uint64_t g0, c0, g1, c1; };
+    const MapPair mp{0x90000000ull, kCpuBase + 0x2000ull, 0x90001000ull, kCpuBase + 0x5000ull};
+    auto tr = [](uint64_t gva, void* u) -> uint64_t {
+        const auto* m = static_cast<const MapPair*>(u);
+        if ((gva & ~0xFFFull) == m->g0) return m->c0 + (gva & 0xFFFull);
+        if ((gva & ~0xFFFull) == m->g1) return m->c1 + (gva & 0xFFFull);
+        return 0ull;
+    };
+    // Place start at g0 + 0xF70: 128B header ends at g0 + 0xFF0; insn0 at +0xFF0 (page0), insn1 (EXIT) at g1 + 0x000 (page1).
+    write_insn(mp.c0 + 0xFF0u, 0x00007918u, 0u, 0u, 0u);
+    write_insn(mp.c1 + 0x000u, 0x0000794du, 0u, 0x03800000u, 0u);
+    const size_t gfx_sz = shader::native_cache::MeasureShaderProgramBytesPaged(
+        mem.data(), mp.g0 + 0xF70ull, mp.c0 + 0xF70ull, tr, const_cast<MapPair*>(&mp), false, false);
+    CHECK(gfx_sz == 160u, "Page-crossing GFX shader must measure 128+32=160 bytes, got %zu", gfx_sz);
+
+    // 3) Shader with BRX (0x949) must return 0 so caller falls back to conservative 2048B stamp.
+    const uint64_t brx_cva = kCpuBase + 0x6000ull;
+    write_insn(brx_cva + 0u,  0x00007949u, 0u, 0u, 0u);
+    write_insn(brx_cva + 16u, 0x0000794du, 0u, 0x03800000u, 0u);
+    const size_t brx_sz = shader::native_cache::MeasureShaderProgramBytesPaged(
+        mem.data(), 0xA0006000ull, brx_cva, nullptr, nullptr, true, false);
+    CHECK(brx_sz == 0u, "BRX shader must return 0 for fallback stamp, got %zu", brx_sz);
+    std::printf("  PASS\n");
+}
+
+void TestShaderGvaSpanInvalidation() {
+    std::printf("[TEST] Shader GVA Span Invalidation (no false gap invalidation)...\n");
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    const uint64_t gva_a = 0x141a00000ull;
+    const uint64_t gva_b = 0x1c3900000ull;
+    gpu::ParallelRecorder::AddMergedShaderSpan(spans, gva_a, gva_a + 0x10000ull);
+    gpu::ParallelRecorder::AddMergedShaderSpan(spans, gva_a + 0x12000ull, gva_a + 0x20000ull);
+    gpu::ParallelRecorder::AddMergedShaderSpan(spans, gva_b, gva_b + 0x8000ull);
+    CHECK(spans.size() == 2u, "Expected 2 disjoint shader heap spans, got %zu", spans.size());
+    const uint64_t min_g = gva_a;
+    const uint64_t max_g = gva_b + 0x8000ull;
+    // Unrelated VA inside the 2 GiB gap between heap A and heap B must not overlap.
+    const std::pair<uint64_t, uint64_t> gap_range{0x180000000ull, 0x100000ull};
+    CHECK(!gpu::ParallelRecorder::HasShaderSpanOverlap(spans, min_g, max_g, &gap_range, 1u),
+          "Unrelated VA inside shader heap gap must not trigger VerifyCachedShaders");
+    // Overlapping VA inside heap A or heap B must trigger invalidation.
+    const std::pair<uint64_t, uint64_t> hit_a{gva_a + 0x14000ull, 0x1000ull};
+    const std::pair<uint64_t, uint64_t> hit_b{gva_b + 0x7000ull, 0x2000ull};
+    CHECK(gpu::ParallelRecorder::HasShaderSpanOverlap(spans, min_g, max_g, &hit_a, 1u),
+          "Overlapping range in shader heap A must trigger VerifyCachedShaders");
+    CHECK(gpu::ParallelRecorder::HasShaderSpanOverlap(spans, min_g, max_g, &hit_b, 1u),
+          "Overlapping range in shader heap B must trigger VerifyCachedShaders");
+    std::printf("  PASS\n");
+}
+
+void TestLazyGpuOnlyReadbackEligibility() {
+    std::printf("[Test] Lazy GpuOnly SSBO readback eligibility guards...\n");
+    gpu::ParallelRecorder::LazyGpuOnlyState base{};
+    base.read_watcher_active = true;
+    base.allow_passive_ovl = true;
+    base.capture_active = false;
+    base.sync_mode = 1u;
+    base.readback_preempt = 1u;
+    base.gpu_written = true;
+    base.host_va0 = 0x50000000ull;
+    base.size = 65536u;
+    base.gw_drain_count = 4u;
+    base.cur_frame = 100u;
+
+    CHECK(gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(base),
+          "Steady-state large pure GpuOnly SSBO must be eligible for lazy readback skip");
+    {
+        auto s = base; s.read_watcher_active = false;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Detached/overflowed SsboReadWatcher must never defer GPU->CPU readbacks");
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyPageSkipEligible(s),
+              "Detached/overflowed SsboReadWatcher must never skip per-16KiB-page readbacks");
+    }
+    {
+        auto s = base; s.allow_passive_ovl = false;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Non-overlap mode must never defer GPU->CPU readbacks");
+    }
+    {
+        auto s = base; s.capture_active = true;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Capture frame must never defer GPU->CPU readbacks");
+    }
+    {
+        auto s = base; s.sync_mode = 0u;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Strict sync_mode=0 must never defer GPU->CPU readbacks");
+    }
+    {
+        auto s = base; s.readback_preempt = 0u;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "readback_preempt=0 must disable lazy GPU-only deferral");
+    }
+    {
+        auto s = base; s.size = 16384u;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Compact <=16 KiB SSBO must always drain for feedback-oscillation and CPU query safety");
+    }
+    {
+        auto s = base; s.gw_drain_count = 3u;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Warmup SSBO (<4 drains) must always drain");
+    }
+    {
+        auto s = base; s.last_eff_vis_cpu_visible = true;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "CpuVisibleStrict SSBO must never defer");
+    }
+    {
+        auto s = base; s.feedback_osc_locked = true;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Feedback-oscillation-locked SSBO must never defer");
+    }
+    {
+        auto s = base; s.tex_alias_sync = true;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Texture-aliased SSBO must never defer");
+    }
+    {
+        auto s = base; s.last_cpu_write_frame = 90u; s.cur_frame = 100u;
+        CHECK(!gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "Recently CPU-written SSBO must never whole-entry defer");
+        CHECK(gpu::ParallelRecorder::IsLazyGpuOnlyPageSkipEligible(s),
+              "Hybrid GpuOnly SSBO with recent CPU write on a subset of pages remains eligible for per-16KiB-page skip");
+        s.cur_frame = 107u;
+        CHECK(gpu::ParallelRecorder::IsLazyGpuOnlyReadbackEligible(s),
+              "SSBO with >16 frames since last CPU write becomes eligible");
+    }
+    // Exercise the PersistentSsboEntry production overload directly so struct field additions
+    // can never silently shift positional initializers.
+    CHECK(gpu::ParallelRecorder::TestLazyGpuOnlyEntryEligibility(
+              /*read_watcher_active=*/true, /*size=*/65536u, /*gw_drain_count=*/4u,
+              /*last_cpu_write_frame=*/0u, /*cur_frame=*/100u),
+          "PersistentSsboEntry overload must accept steady-state 64 KiB GpuOnly SSBO with read watcher");
+    CHECK(gpu::ParallelRecorder::TestLazyGpuOnlyEntryEligibility(
+              /*read_watcher_active=*/false, /*size=*/131072u, /*gw_drain_count=*/8u,
+              /*last_cpu_write_frame=*/0u, /*cur_frame=*/100u),
+          "PersistentSsboEntry overload must accept steady-state >64 KiB GpuOnly SSBO without read watcher");
+    CHECK(!gpu::ParallelRecorder::TestLazyGpuOnlyEntryEligibility(
+              /*read_watcher_active=*/false, /*size=*/4096u, /*gw_drain_count=*/8u,
+              /*last_cpu_write_frame=*/0u, /*cur_frame=*/100u),
+          "PersistentSsboEntry overload must keep <=4 KiB compact query SSBO drained without read watcher");
+    CHECK(gpu::ParallelRecorder::TestLazyGpuOnlyEntryEligibility(
+              /*read_watcher_active=*/false, /*size=*/8192u, /*gw_drain_count=*/8u,
+              /*last_cpu_write_frame=*/0u, /*cur_frame=*/100u),
+          "PersistentSsboEntry overload must accept steady-state >4 KiB pure GpuOnly SSBO without CPU writes");
+    CHECK(!gpu::ParallelRecorder::TestLazyGpuOnlyEntryEligibility(
+              /*read_watcher_active=*/false, /*size=*/65536u, /*gw_drain_count=*/8u,
+              /*last_cpu_write_frame=*/50u, /*cur_frame=*/100u),
+          "PersistentSsboEntry overload must keep CPU-written <=64 KiB SSBO drained without read watcher");
+    CHECK(!gpu::ParallelRecorder::TestLazyGpuOnlyEntryEligibility(
+              /*read_watcher_active=*/false, /*size=*/131072u, /*gw_drain_count=*/8u,
+              /*last_cpu_write_frame=*/0u, /*cur_frame=*/100u, /*tex_alias_sync=*/true),
+          "PersistentSsboEntry overload must reject tex_alias_sync SSBO");
+    std::printf("  PASS\n");
+}
+
+void TestWarmupProbeWritePolicy() {
+    std::printf("[Test] Warmup probe write policy guards...\n");
+    gpu::ParallelRecorder::WarmupProbeState base{};
+    base.allow_passive_ovl = true;
+    base.use_read_watch = false;
+    base.steady_rendering = true;
+    base.has_compute_writer = true;
+    base.gw_drain_count = 0u;
+    base.size = 4096u;
+    base.valid_cpu_va = true;
+
+    CHECK(!gpu::ParallelRecorder::ShouldWarmupProbeWrite(base),
+          "Steady-state clean streaming compute SSBO under passive overlap without read-watch must skip warmup probe stall");
+    {
+        auto s = base; s.gw_drain_count = 10u; s.rb_df = 45u;
+        CHECK(!gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Steady-state returning clean compute SSBO (rb_df > 30) must skip sporadic warmup probe stall");
+    }
+    {
+        auto s = base; s.steady_rendering = false;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Boot/loading/transition (!steady_rendering) must preserve strict warmup probe sync");
+        s.gw_drain_count = 10u; s.rb_df = 45u;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Boot/loading/transition sporadic compact compute SSBO must preserve strict warmup probe sync");
+    }
+    {
+        auto s = base; s.use_read_watch = true;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Active read-watcher runs must preserve strict warmup probe sync");
+    }
+    {
+        auto s = base; s.is_dma_copy_rb = true;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "DMA copy readback SSBO must preserve strict warmup probe sync");
+    }
+    {
+        auto s = base; s.tex_alias_sync = true;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Texture-aliased SSBO must preserve strict warmup probe sync");
+    }
+    {
+        auto s = base; s.feedback_osc_locked = true;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Feedback-oscillation-locked SSBO must preserve strict warmup probe sync");
+    }
+    {
+        auto s = base; s.cpu_read_tier = 1u;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "SSBO with observed CPU read tier must preserve strict warmup probe sync");
+    }
+    {
+        auto s = base; s.steady_rendering = false; s.has_compute_writer = false;
+        CHECK(!gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Graphics-only clean SSBO under passive overlap without read-watch keeps nocs_passive_skip");
+    }
+    {
+        auto s = base; s.horizon_gpu_only = true; s.steady_rendering = false;
+        CHECK(!gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Horizon GPU-only SSBO never triggers warmup probe write");
+    }
+    {
+        auto s = base; s.allow_passive_ovl = false;
+        CHECK(gpu::ParallelRecorder::ShouldWarmupProbeWrite(s),
+              "Non-overlap mode must keep strict warmup probe sync");
+    }
+    std::printf("  PASS\n");
+}
+
+void TestWave9Regressions() {
+    std::printf("[Test] Wave 9 regressions (G8R24 stencil TIC, legacy fixed-fnc varying, non-WG MEMBAR)...\n");
+    // 1. G8R24 (0x0D) / G24R8 (0x0E) depth-stencil TIC detection and swizzled UINT channel extraction.
+    CHECK(gpu::tegra::IsDepthStencilTicFormat(0x0Du), "0x0D (G8R24) must be depth/stencil TIC format");
+    CHECK(gpu::tegra::IsDepthStencilTicFormat(0x0Eu), "0x0E (G24R8) must be depth/stencil TIC format");
+    CHECK(gpu::tegra::TicSampledCompType(0x601a510du) == 4u,
+          "G8R24 stencil view (swiz.x=G, G=UINT) must report UINT comp_type=4");
+    CHECK(gpu::tegra::NormalizeTicSwizzleForFormat(0xc03u, VK_FORMAT_D24_UNORM_S8_UINT, true, 0x0Du, true) == 0xe02u,
+          "G8R24 stencil swizzle (G,0,0,1i) must normalize to (R,0,0,1f)=0xe02");
+
+    // 2. Legacy fixed-function varying decoder (Color[0..3], Fog, FixedFncTexture[0..9]).
+    unsigned lv = 99u, lc = 99u;
+    CHECK(shader::native::DecodeLegacyVarying(0x280u, lv, lc) && lv == 0u && lc == 0u, "Color0.r decode");
+    CHECK(shader::native::DecodeLegacyVarying(0x2e8u, lv, lc) && lv == 4u && lc == 0u, "Fog decode");
+    CHECK(shader::native::DecodeLegacyVarying(0x300u, lv, lc) && lv == 5u && lc == 0u, "FixedFncTexture0S decode");
+    CHECK(shader::native::DecodeLegacyVarying(0x39cu, lv, lc) && lv == 14u && lc == 3u, "FixedFncTexture9Q decode");
+    CHECK(!shader::native::DecodeLegacyVarying(0x080u, lv, lc), "Generic attr must not decode as legacy");
+
+    // 3. SM86 LinkGraphics with VS exporting legacy FixedFncTexture0S (0x300) and FS reading it via IPA
+    //    plus executing MEMBAR (0x992) in Fragment stage (must NOT emit WorkgroupMemory 0x100 -> VUID 07321).
+    std::vector<uint8_t> vs_bytes(128u + 4u * 16u, 0u);
+    {
+        const uint32_t sph0 = 3u | (1u << 10);
+        std::memcpy(vs_bytes.data(), &sph0, 4);
+        const uint32_t code[16] = {
+            0x00007802u, 0x3f800000u, 0x00000f00u, 0u,            // MOV R0, 1.0f
+            0xffff7322u, (0x070u << 8) | 0u, 0x000000ffu, 0u,     // AST a[0x70], R0 (Pos.x)
+            0xffff7322u, (0x300u << 8) | 0u, 0x000000ffu, 0u,     // AST a[0x300], R0 (FixedFncTexture0S)
+            0x0000794du, 0u, 7u << 23, 0u,                        // EXIT
+        };
+        std::memcpy(vs_bytes.data() + 128u, code, sizeof(code));
+    }
+    std::vector<uint8_t> fs_bytes(128u + 3u * 16u, 0u);
+    {
+        const uint32_t sph0 = 3u | (5u << 10); // Fragment
+        std::memcpy(fs_bytes.data(), &sph0, 4);
+        fs_bytes[60] = 0x02u; // ImapFixedFncTexture[0].S = Perspective (2)
+        const uint32_t omap_target = 0x0000000fu; // RT0 RGBA
+        std::memcpy(fs_bytes.data() + 72u, &omap_target, 4);
+        const uint32_t code[12] = {
+            0xff007326u, 0u, (7u << 17) | 0xc0u, 0u,              // IPA R0, a[0x300]
+            0x00007992u, 0u, 0u, 0u,                              // MEMBAR (must strip WorkgroupMemory in FS)
+            0x0000794du, 0u, 7u << 23, 0u,                        // EXIT
+        };
+        std::memcpy(fs_bytes.data() + 128u, code, sizeof(code));
+    }
+    shader::ShaderEnvContext env{};
+    shader::native::GraphicsSources srcs{};
+    srcs.vertex = {vs_bytes.data(), vs_bytes.size(), 0x100000ull, shader::ProgramIsa::Sm86,
+                   shader::ProgramStage::Vertex};
+    srcs.fragment = {fs_bytes.data(), fs_bytes.size(), 0x200000ull, shader::ProgramIsa::Sm86,
+                     shader::ProgramStage::Fragment};
+    auto pair = shader::native::LinkGraphics(srcs, env);
+    CHECK(pair.ok, "Legacy varying + FS MEMBAR LinkGraphics failed: %s", pair.error);
+    std::string verr, ferr;
+    CHECK(ValidateSpirv(pair.vs_spirv, &verr), "Legacy varying VS failed spirv-val: %s", verr.c_str());
+    CHECK(ValidateSpirv(pair.fs_spirv, &ferr), "Legacy varying + MEMBAR FS failed spirv-val: %s", ferr.c_str());
+    std::printf("  PASS\n");
+}
+
+void TestWave10Regressions() {
+    std::printf("[Test] Wave 10 regressions (SM86 ITS BSSY/BREAK/BSYNC, null-VA Guest HandlePlan)...\n");
+    // 1. SM86 ITS BSSY (0x945) without BSYNC at target-16, predicated BSYNC (0x941), and BREAK (0x942).
+    {
+        std::vector<uint8_t> fs_bytes(128u + 5u * 16u, 0u);
+        const uint32_t sph0 = 3u | (5u << 10);
+        std::memcpy(fs_bytes.data(), &sph0, 4);
+        const uint32_t omap_target = 0x0000000fu;
+        std::memcpy(fs_bytes.data() + 72u, &omap_target, 4);
+        const uint32_t code[20] = {
+            // +00: BSSY B0, +0x40 (target = +0x50 == function_limit, no BSYNC at target-16)
+            0x00007945u, 0x00000040u, 7u << 23, 0u,
+            // +10: BREAK B0 (no forward BSYNC)
+            0x00007942u, 0u, 7u << 23, 0u,
+            // +20: @P0 BSYNC B0 (predicated BSYNC)
+            0x00000941u, 0u, 7u << 23, 0u,
+            // +30: MOV R0, 1.0f
+            0x00007802u, 0x3f800000u, 0x00000f00u, 0u,
+            // +40: EXIT
+            0x0000794du, 0u, 7u << 23, 0u,
+        };
+        std::memcpy(fs_bytes.data() + 128u, code, sizeof(code));
+        std::vector<uint8_t> vs_bytes(128u + 3u * 16u, 0u);
+        const uint32_t vs_sph0 = 3u | (1u << 10);
+        std::memcpy(vs_bytes.data(), &vs_sph0, 4);
+        const uint32_t vs_code[12] = {
+            0x00007802u, 0x3f800000u, 0x00000f00u, 0u,
+            0xffff7322u, (0x070u << 8) | 0u, 0x000000ffu, 0u,
+            0x0000794du, 0u, 7u << 23, 0u,
+        };
+        std::memcpy(vs_bytes.data() + 128u, vs_code, sizeof(vs_code));
+        shader::ShaderEnvContext env{};
+        shader::native::GraphicsSources srcs{};
+        srcs.vertex = {vs_bytes.data(), vs_bytes.size(), 0x110000ull, shader::ProgramIsa::Sm86,
+                       shader::ProgramStage::Vertex};
+        srcs.fragment = {fs_bytes.data(), fs_bytes.size(), 0x210000ull, shader::ProgramIsa::Sm86,
+                         shader::ProgramStage::Fragment};
+        auto pair = shader::native::LinkGraphics(srcs, env);
+        CHECK(pair.ok, "SM86 ITS BSSY/BREAK/BSYNC LinkGraphics failed: %s", pair.error);
+        std::string ferr;
+        CHECK(ValidateSpirv(pair.fs_spirv, &ferr), "SM86 ITS BSSY FS failed spirv-val: %s", ferr.c_str());
+
+        // Negative: corrupt BSSY with D=16 (>= 16 barrier regs) must cleanly reject.
+        uint32_t bad_bssy[4] = {0x00107945u, 0x00000010u, 7u << 23, 0u};
+        std::memcpy(fs_bytes.data() + 128u, bad_bssy, sizeof(bad_bssy));
+        auto bad = shader::native::LinkGraphics(srcs, env);
+        CHECK(!bad.ok, "Corrupt BSSY (D>=16) must reject cleanly");
+    }
+    // 2. EvaluatePlan null-VA Guest node in untaken Select arm must return fallback instead of aborting.
+    {
+        using H = shader::descriptor::HandleOp;
+        const uint32_t words[] = {
+            shader::descriptor::kPlanTag,
+            static_cast<uint32_t>(H::Literal), 0u,                  // 1: cond = 0 (false)
+            static_cast<uint32_t>(H::Guest), 8u,                    // 2: guest(0+0+8) -> null VA -> 0
+            static_cast<uint32_t>(H::Literal), 0x0020000du,         // 3: fallback handle
+            static_cast<uint32_t>(H::Select) | (1u << 8) | (2u << 16) | (3u << 24), 32u, // 4: cond ? v2 : v3
+        };
+        const uint32_t got = shader::descriptor::EvaluatePlan(
+            std::span<const uint32_t>(words),
+            [](uint32_t, uint32_t) -> uint32_t { return 0u; },
+            [](uint64_t) -> uint32_t { return 0xDEADBEEFu; });
+        CHECK(got == 0x0020000du, "EvaluatePlan Select with untaken null Guest must yield 0x0020000d (got 0x%x)", got);
+    }
+    // 3. SM86 top-of-stack local memory (cb0[0x28] = 0x00fffdc0 -> R1 = 0x00fffdb0, lmem=592):
+    //    STL/LDL must rebase [0x01000000 - lmem, 0x01000000) into [0, lmem) and bounds-guard every store/load
+    //    so unbounded RADV mubuf_scratch (NUM_RECORDS = 0xffffffff) never faults with 0xa0d0c005.
+    {
+        const uint32_t cs_code[24] = {
+            // +00: LDC.U32 R1, c[0][0x28]: op=0xb82, D=1, A=255(RZ), size=4(U32) in [75:73], bank=0, imm=0x28
+            0x00017b82u | (255u << 24), (0x28u << 6), (4u << 9), 0u,
+            // +10: IADD3 R1, R1, -0x10, RZ  (op=0x810, D=1, A=1, imm32=-0x10, C=255)
+            0x00017810u | (1u << 24), 0xfffffff0u, (255u << 0), 0u,
+            // +20: MOV R0, 0x12345678
+            0x00007802u, 0x12345678u, 0x00000f00u, 0u,
+            // +30: STL [R1 + 0], R0  (op=0x387, A=1, B=0, kind=4 (U32) in [75:73])
+            0x00007387u | (1u << 24), 0u, (4u << 9), 0u,
+            // +40: LDL R2, [R1 + 0]  (op=0x383, D=2, A=1, kind=4 (U32) in [75:73])
+            0x00027383u | (1u << 24), 0u, (4u << 9), 0u,
+            // +50: EXIT
+            0x0000794du, 0u, 7u << 23, 0u,
+        };
+        shader::ShaderEnvContext env{};
+        env.workgroup_size[0] = 256u;
+        env.workgroup_size[1] = 1u;
+        env.workgroup_size[2] = 1u;
+        env.local_mem_size = 592u;
+        const shader::ProgramView view{
+            reinterpret_cast<const uint8_t*>(cs_code), sizeof(cs_code), 0x310000ull,
+            shader::ProgramIsa::Sm86, shader::ProgramStage::Compute};
+        auto cs = shader::CompileCompute({view, {}, &env});
+        CHECK(cs.ok, "SM86 top-of-stack STL/LDL CompileCompute failed: %s", cs.error);
+        std::string err;
+        CHECK(ValidateSpirv(cs.spirv, &err), "SM86 top-of-stack STL/LDL failed spirv-val: %s", err.c_str());
+        bool has_high_base = false, has_window_top = false, has_lmem_bound = false, has_branch_cond = false;
+        for (size_t wi = 5; wi < cs.spirv.size();) {
+            const uint32_t hdr = cs.spirv[wi];
+            const uint32_t op = hdr & 0xffffu;
+            const uint32_t wc = hdr >> 16;
+            if (wc == 0 || wi + wc > cs.spirv.size()) break;
+            if (op == 43u /* OpConstant */ && wc >= 4) {
+                const uint32_t v = cs.spirv[wi + 3];
+                if (v == (0x01000000u - 592u)) has_high_base = true;
+                if (v == 0x01000000u) has_window_top = true;
+                if (v == 592u) has_lmem_bound = true;
+            } else if (op == 250u /* OpBranchConditional */) {
+                has_branch_cond = true;
+            }
+            wi += wc;
+        }
+        CHECK(has_high_base && has_window_top && has_lmem_bound && has_branch_cond,
+              "SM86 STL/LDL missing high-window rebase/bounds guard (hi=%d top=%d bound=%d br=%d)",
+              int(has_high_base), int(has_window_top), int(has_lmem_bound), int(has_branch_cond));
+    }
+    std::printf("  PASS\n");
+}
+
+static void TestWaveA1NativeFixes() {
+    std::printf("[TEST] Wave A1 native SM86 fixes (95d/95c, f9b, flat exits, BRX zero pad, c17 ptr, Choice cbuf)...\n");
+    struct Instruction { uint32_t words[4]; };
+    auto compile_cs = [](const std::vector<Instruction>& prog, shader::ShaderEnvContext* env = nullptr) {
+        shader::ShaderEnvContext local_env{};
+        if (!env) {
+            local_env.workgroup_size[0] = 32u;
+            local_env.workgroup_size[1] = 1u;
+            local_env.workgroup_size[2] = 1u;
+            env = &local_env;
+        }
+        shader::ProgramView view{reinterpret_cast<const uint8_t*>(prog.data()),
+                                 prog.size() * sizeof(Instruction),
+                                 0x10000000ull,
+                                 shader::ProgramIsa::Sm86,
+                                 shader::ProgramStage::Compute};
+        return shader::CompileComputeWith({view, {}, env}, shader::CompilerBackend::Native);
+    };
+    const Instruction kNop{{0x00007918u, 0u, 0u, 0x000fe200u}};
+    const Instruction kExit{{0x0000794du, 0u, 0x03800000u, 0x000fea00u}};
+
+    // 1. NANOSLEEP (0x95d) and BPT.TRAP (0x95c) compile & validate.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x0000795du, 0x00000032u, 0x03800000u, 0x000fe400u}},
+            Instruction{{0x0000795cu, 0x00000004u, 0x00300000u, 0x001fea00u}},
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "95d/95c compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "95d/95c spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 2. Form-7 uniform-handle SUST.P.3D (0xf9b) compiles & validates.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (10u << 16) | (63u << 24), (0x40u << 6) | (0u << 22), (4u << 9), 0u}},
+            Instruction{{0x00000f9bu, 0xa0000a04u, 0x08100f00u, 0x0001e200u}},
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "0xf9b SUST.P uniform handle failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "0xf9b spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 3. Deep 150-branch same-target early-exit chain flattens without control flow depth rejection.
+    {
+        constexpr uint32_t kBranches = 150u;
+        std::vector<Instruction> prog;
+        prog.reserve(kBranches + 2u);
+        for (uint32_t i = 0; i < kBranches; ++i) {
+            const uint32_t off = (kBranches - i) * 16u;
+            prog.push_back(Instruction{{0x00000947u, off, 0x03800000u, 0x000fea00u}});
+        }
+        prog.push_back(kNop);
+        prog.push_back(kExit);
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "deep same-target early-exit failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "deep same-target early-exit spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 4. BRX (0x949) shader followed by zero-filled page padding stops cleanly in Plan().
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x00007947u, 32u, 0x03800000u, 0x000fea00u}},
+            kNop,
+            Instruction{{0x00007949u, 0u, 0x03800000u, 0x000fea00u}}, // limit points here
+            Instruction{{0u, 0u, 0u, 0u}},
+            Instruction{{0u, 0u, 0u, 0u}},
+        };
+        const auto out = compile_cs(prog);
+        CHECK(std::string(out.error).find("instruction [000") == std::string::npos,
+              "BRX zero padding leaked into decode: %s", out.error);
+    }
+
+    // 5. 32-bit LDC.U32 from c[17][0x18]/c[17][0x1c] used as LDG.E pointer must NOT be treated as blit.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7b82u | (0u << 16) | (255u << 24), (0x18u << 6) | (17u << 22), (4u << 9), 0u}},
+            Instruction{{0x7b82u | (1u << 16) | (255u << 24), (0x1cu << 6) | (17u << 22), (4u << 9), 0u}},
+            Instruction{{0x7981u | (2u << 16) | (0u << 24), 0u, (4u << 9), 0u}},
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x40u << 6) | (0u << 22), (5u << 9), 0u}},
+            Instruction{{0x7986u | (4u << 24), 2u, (4u << 9), 0u}},
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(!out.uses_render_area, "32-bit c[17][0x18..0x1f] pointer shader misclassified as blit!");
+    }
+
+    // 6. ConstantDescriptor with a Choice-tagged handle compiles & validates.
+    {
+        // Two arms assign different ULDC.64 SSBO bases to UR4, then LDC.U32 reads cx[UR4][0x10].
+        std::vector<Instruction> prog{
+            Instruction{{0x00000947u, 32u, 0x03800000u, 0x000fea00u}}, // @P0 BRA +32 (arm B)
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x40u << 6) | (0u << 22), (5u << 9), 0u}},
+            Instruction{{0x00007947u, 32u, 0x03800000u, 0x000fea00u}}, // BRA +32 (join)
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x50u << 6) | (0u << 22), (5u << 9), 0u}},
+            // Join: LDC.U32 R2, cx[UR4][0x10] (bit 91 = 1 -> bindless cbuf), then store to c[0][0x60].
+            Instruction{{0x7b82u | (2u << 16) | (255u << 24), (0x10u << 6) | (4u << 22), (4u << 9) | (1u << 27), 0u}},
+            Instruction{{0x7b82u | (6u << 16) | (255u << 24), (0x60u << 6) | (0u << 22), (5u << 9), 0u}},
+            Instruction{{0x7986u | (6u << 24), 2u, (4u << 9), 0u}},
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "ConstantDescriptor Choice failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "ConstantDescriptor Choice spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 7. Literal 64-bit GPU VA (FixedVa): UMOV UR6/UR7 + LDG.E.64 + STG.E.64 + ATOMG.E.ADD.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7882u | (6u << 16) | (255u << 24), 0xcb1e7000u, 0u, 0x000fe200u}}, // UMOV UR6, 0xcb1e7000
+            Instruction{{0x7882u | (7u << 16) | (255u << 24), 0x00000001u, 0u, 0x000fe200u}}, // UMOV UR7, 0x1
+            Instruction{{0x7981u | (2u << 16) | (255u << 24), 6u | (0x28u << 8), (5u << 9) | (1u << 27), 0u}}, // LDG.E.64 R2, [UR6+0x28]
+            Instruction{{0x7986u | (255u << 24), 2u | (0x30u << 8), 6u | (5u << 9) | (1u << 27), 0u}}, // STG.E.64 [UR6+0x30], R2
+            Instruction{{0x79a8u | (4u << 16) | (255u << 24), 2u | (0x38u << 8), 6u | (7u << 17) | (1u << 27), 0u}}, // ATOMG.E.ADD R4, [UR6+0x38], R2
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "FixedVa compile failed: %s", out.error);
+        bool saw_fixed = false;
+        for (const auto& b : out.bindings) {
+            if (shader::IsFixedGpuVaBinding(b) && shader::FixedGpuVaOf(b) == 0x1cb1e7000ull && b.is_written)
+                saw_fixed = true;
+        }
+        CHECK(saw_fixed, "FixedVa binding missing or wrong VA/written flag!");
+        CHECK(out.cbuf_mask == 0u, "FixedVa leaked into cbuf_mask: 0x%x", out.cbuf_mask);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "FixedVa spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 8a. Split 32-bit indirect pointer (LDG.E lo/hi -> R2UR -> IMAD.WIDE -> LDG.E).
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x1f0u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR4, c[0][0x1f0]
+            Instruction{{0x7981u | (6u << 16) | (255u << 24), 4u | (0x88u << 8), (4u << 9) | (1u << 27), 0u}}, // LDG.E R6, [UR4+0x88]
+            Instruction{{0x7981u | (7u << 16) | (255u << 24), 4u | (0x8cu << 8), (4u << 9) | (1u << 27), 0u}}, // LDG.E R7, [UR4+0x8c]
+            Instruction{{0x73c2u | (10u << 16) | (6u << 24), 0u, (7u << 17), 0u}}, // R2UR UR10, R6
+            Instruction{{0x73c2u | (11u << 16) | (7u << 24), 0u, (7u << 17), 0u}}, // R2UR UR11, R7
+            Instruction{{0x7802u | (1u << 16) | (255u << 24), 4u, 0xfu << 8, 0u}}, // MOV R1, 4
+            Instruction{{0x7e25u | (6u << 16) | (0u << 24), 10u, 1u | (7u << 17), 0u}}, // IMAD.WIDE R6, R0, R1, UR10
+            Instruction{{0x7981u | (8u << 16) | (6u << 24), 0u, (4u << 9), 0u}}, // LDG.E R8, [R6]
+            Instruction{{0x7986u | (255u << 24), 8u, 4u | (4u << 9) | (1u << 27), 0u}}, // STG.E [UR4+0x0], R8
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "Split-32 indirect ptr compile failed: %s", out.error);
+        bool saw_ind = false;
+        for (const auto& b : out.bindings) {
+            if (b.type == 1u && b.cbuf_index == 0u && b.cbuf_offset == 0x1f0u && b.indirect_offset == 0x88u)
+                saw_ind = true;
+        }
+        CHECK(saw_ind, "Split-32 indirect binding (0, 0x1f0, 0x88) missing!");
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Split-32 indirect spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 8b. Tentative 32-bit indirect rank safety: scalar LDG.E index must NOT hijack a real cbuf pointer.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x1f0u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR4, c[0][0x1f0]
+            Instruction{{0x7981u | (5u << 16) | (255u << 24), 4u | (0x10u << 8), (4u << 9) | (1u << 27), 0u}}, // LDG.E R5, [UR4+0x10]
+            Instruction{{0x7ab9u | (6u << 16) | (63u << 24), (0x160u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR6, c[0][0x160]
+            Instruction{{0x7c10u | (6u << 16) | (5u << 24), 6u, 255u | (7u << 17) | (7u << 20), 0u}}, // IADD3 R6, R5, UR6, RZ
+            Instruction{{0x7981u | (8u << 16) | (6u << 24), 0u, (4u << 9), 0u}}, // LDG.E R8, [R6]
+            Instruction{{0x7986u | (255u << 24), 8u, 4u | (4u << 9) | (1u << 27), 0u}}, // STG.E [UR4+0x0], R8
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "Tentative-32 rank test compile failed: %s", out.error);
+        bool saw_real = false, saw_hijack = false;
+        for (const auto& b : out.bindings) {
+            if (b.type == 1u && b.cbuf_index == 0u && b.cbuf_offset == 0x160u && b.indirect_offset == UINT32_MAX)
+                saw_real = true;
+            if (b.type == 1u && b.cbuf_index == 0u && b.cbuf_offset == 0x1f0u && b.indirect_offset == 0x10u)
+                saw_hijack = true;
+        }
+        CHECK(saw_real && !saw_hijack, "Tentative-32 scalar index hijacked real cbuf base (real=%d hijack=%d)!",
+              int(saw_real), int(saw_hijack));
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Tentative-32 rank test spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 9. SM86 partial byte-enable MOV (ins.U<72,4>() byte mask).
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x1f0u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR4, c[0][0x1f0]
+            Instruction{{0x7981u | (39u << 16) | (255u << 24), 4u | (0x00u << 8), (4u << 9) | (1u << 27), 0u}}, // LDG.E R39, [UR4+0x0]
+            Instruction{{0x7981u | (24u << 16) | (255u << 24), 4u | (0x04u << 8), (4u << 9) | (1u << 27), 0u}}, // LDG.E R24, [UR4+0x4]
+            Instruction{{0x00277202u, 0x00000018u, 0x00000100u, 0x000fe400u}}, // MOV R39, R24, 0x1
+            Instruction{{0x00277202u, 0x00000018u, 0x00000a00u, 0x000fe400u}}, // MOV R39, R24, 0xa
+            Instruction{{0x00277202u, 0x00000018u, 0x00000000u, 0x000fe400u}}, // MOV R39, R24, 0x0 (no-op)
+            Instruction{{0x7986u | (255u << 24), 39u, 4u | (4u << 9) | (1u << 27), 0u}}, // STG.E [UR4+0x0], R39
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "Partial MOV compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Partial MOV spirv-val failed: %s", err.c_str());
+            auto has_const = [&](uint32_t val) {
+                for (size_t i = 5; i < out.spirv.size();) {
+                    const uint32_t wc = out.spirv[i] >> 16;
+                    const auto op = static_cast<spv::Op>(out.spirv[i] & 0xFFFFu);
+                    if (wc == 0u || i + wc > out.spirv.size()) break;
+                    if (op == spv::Op::OpConstant && wc == 4u && out.spirv[i + 3] == val) return true;
+                    i += wc;
+                }
+                return false;
+            };
+            auto has_op = [&](spv::Op target) {
+                for (size_t i = 5; i < out.spirv.size();) {
+                    const uint32_t wc = out.spirv[i] >> 16;
+                    const auto op = static_cast<spv::Op>(out.spirv[i] & 0xFFFFu);
+                    if (wc == 0u || i + wc > out.spirv.size()) break;
+                    if (op == target) return true;
+                    i += wc;
+                }
+                return false;
+            };
+            CHECK(has_op(spv::Op::OpBitwiseAnd) && has_op(spv::Op::OpBitwiseOr),
+                  "Partial MOV missing OpBitwiseAnd/OpBitwiseOr!");
+            CHECK(has_const(0x000000ffu) && has_const(0xffffff00u),
+                  "Partial MOV missing 0x1 byte masks!");
+            CHECK(has_const(0xff00ff00u) && has_const(0x00ff00ffu),
+                  "Partial MOV missing 0xa byte masks!");
+        }
+    }
+
+    // 10. Complementary-predicate zeroing preserves tagged Indirect base.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x1f0u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR4, c[0][0x1f0]
+            Instruction{{0x3f00728cu, 0x00000004u, 0x0bf05070u, 0x000fe200u}}, // UISETP.NE.U32.AND UP0, UPT, URZ, UR4, UPT
+            Instruction{{0x0000781cu, 0x00000000u, 0x03f0f008u, 0x000fe200u}}, // PLOP3.LUT P0, PT, PT, PT, UP0, 0x80, 0x0
+            Instruction{{0xff060981u, 0x00008804u, 0x0c1ea900u, 0x000f2800u}}, // @P0 LDG.E.STRONG.SM R6, [UR4+0x88]
+            Instruction{{0xff070981u, 0x00008c04u, 0x0c1ea900u, 0x000f2200u}}, // @P0 LDG.E.STRONG.SM R7, [UR4+0x8c]
+            Instruction{{0x060a03c2u, 0x00000000u, 0x000e0000u, 0x0040b000u}}, // @P0 R2UR UR10, R6
+            Instruction{{0x070b03c2u, 0x00000000u, 0x000e0000u, 0x0040b000u}}, // @P0 R2UR UR11, R7
+            Instruction{{0x8882u | (10u << 16) | (255u << 24), 0u, 0u, 0x000fe200u}}, // @!P0 UMOV UR10, 0
+            Instruction{{0x8882u | (11u << 16) | (255u << 24), 0u, 0u, 0x000fe200u}}, // @!P0 UMOV UR11, 0
+            Instruction{{0x7802u | (1u << 16) | (255u << 24), 4u, 0xfu << 8, 0u}}, // MOV R1, 4
+            Instruction{{0x7e25u | (6u << 16) | (0u << 24), 10u, 1u | (7u << 17), 0u}}, // IMAD.WIDE R6, R0, R1, UR10
+            Instruction{{0x7981u | (8u << 16) | (6u << 24), 0u, (4u << 9), 0u}}, // LDG.E R8, [R6]
+            Instruction{{0x7986u | (255u << 24), 8u, 4u | (4u << 9) | (1u << 27), 0u}}, // STG.E [UR4+0x0], R8
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "Predicated zero-preserve indirect compile failed: %s", out.error);
+        bool saw_ind = false;
+        for (const auto& b : out.bindings) {
+            if (b.type == 1u && b.cbuf_index == 0u && b.cbuf_offset == 0x1f0u && b.indirect_offset == 0x88u)
+                saw_ind = true;
+        }
+        CHECK(saw_ind, "Predicated zero-preserve indirect binding (0, 0x1f0, 0x88) missing!");
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Predicated zero-preserve indirect spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 11. Fragment shader reading c[0x18][0x8] pointer and self-overwriting via LDG.E R0, [R0]
+    //     must NOT be misclassified as a RenderAreaLayout blit shader.
+    {
+        std::vector<uint8_t> vs_bytes(128u + 16u, 0u);
+        const uint32_t vs_sph0 = 3u | (1u << 10);
+        std::memcpy(vs_bytes.data(), &vs_sph0, 4);
+        const uint32_t vs_code[4] = {kExit.words[0], kExit.words[1], kExit.words[2], kExit.words[3]};
+        std::memcpy(vs_bytes.data() + 128u, vs_code, sizeof(vs_code));
+
+        std::vector<uint8_t> fs_bytes(128u + 4u * 16u, 0u);
+        const uint32_t fs_sph0 = 3u | (5u << 10);
+        std::memcpy(fs_bytes.data(), &fs_sph0, 4);
+        const uint32_t omap_target = 0x0000000fu;
+        std::memcpy(fs_bytes.data() + 72u, &omap_target, 4);
+        const uint32_t fs_code[16] = {
+            0x7a02u | (0u << 16) | (255u << 24), (24u << 22) | (0x8u << 6), 0x00000f00u, 0x000fe200u, // MOV R0, c[0x18][0x8]
+            0x7a02u | (1u << 16) | (255u << 24), (24u << 22) | (0xcu << 6), 0x00000f00u, 0x000fe200u, // MOV R1, c[0x18][0xc]
+            0x00007381u, 0x00000000u, 0x001e8900u, 0x000ea200u,                                       // LDG.E R0, [R0]
+            kExit.words[0], kExit.words[1], kExit.words[2], kExit.words[3],
+        };
+        std::memcpy(fs_bytes.data() + 128u, fs_code, sizeof(fs_code));
+
+        shader::ShaderEnvContext fenv{};
+        fenv.is_proprietary_driver = true;
+        shader::native::GraphicsSources srcs{};
+        srcs.vertex = {vs_bytes.data(), vs_bytes.size(), 0x100000ull, shader::ProgramIsa::Sm86,
+                       shader::ProgramStage::Vertex};
+        srcs.fragment = {fs_bytes.data(), fs_bytes.size(), 0x200000ull, shader::ProgramIsa::Sm86,
+                         shader::ProgramStage::Fragment};
+        const auto pair = shader::native::LinkGraphics(srcs, fenv);
+        CHECK(pair.ok, "Self-overwriting c[0x18] FS LinkGraphics failed: %s", pair.error);
+        CHECK(!pair.uses_render_area, "Self-overwriting c[0x18] FS misclassified as blit!");
+        bool saw_ssbo = false;
+        for (const auto& b : pair.bindings) {
+            if (b.type == 1u && b.cbuf_index == 17u && b.cbuf_offset == 8u) saw_ssbo = true;
+        }
+        CHECK(saw_ssbo, "Self-overwriting c[0x18] FS missing SSBO binding (17, 8)!");
+        if (pair.ok) {
+            std::string ferr;
+            CHECK(ValidateSpirv(pair.fs_spirv, &ferr), "Self-overwriting c[0x18] FS spirv-val failed: %s",
+                  ferr.c_str());
+        }
+    }
+
+    // 12. SEL(reg, 0xffffff80, !P0) followed by LOP3 0xc0 preserves tagged pointer base.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x180u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR4, c[0][0x180]
+            Instruction{{0x000e7c02u, 0x00000004u, 0x00000f00u, 0x000fe200u}}, // MOV R14, UR4
+            Instruction{{0x000f7c02u, 0x00000005u, 0x00000f00u, 0x000fe200u}}, // MOV R15, UR5
+            Instruction{{0x00117919u, 0x00000000u, 0x00002100u, 0x000e2200u}}, // S2R R17, SR_TID.X
+            Instruction{{0x3f00728cu, 0x00000004u, 0x0bf05070u, 0x000fe200u}}, // UISETP.NE.U32.AND UP0, UPT, URZ, UR4, UPT
+            Instruction{{0x0000781cu, 0x00000000u, 0x03f0f008u, 0x000fe200u}}, // PLOP3.LUT P0, PT, PT, PT, UP0, 0x80, 0x0
+            Instruction{{0x110d7807u, 0xffffff80u, 0x04000000u, 0x000fe200u}}, // SEL R13, R17, 0xffffff80, !P0
+            Instruction{{0x0d177212u, 0x0000000eu, 0x078ec0ffu, 0x000fe200u}}, // LOP3.LUT R23, R13, R14, RZ, 0xc0
+            Instruction{{0x7981u | (12u << 16) | (23u << 24), 0u, (5u << 9), 0u}}, // LDG.E.64 R12, [R23]
+            Instruction{{0x7986u | (255u << 24), 12u, 4u | (4u << 9) | (1u << 27), 0u}}, // STG.E [UR4+0x0], R12
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "SEL align-mask LOP3 compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "SEL align-mask LOP3 spirv-val failed: %s", err.c_str());
+        }
+    }
+
+    // 13. Cross-predicate @P0 R2UR + @!UP0 UMOV merge preserves tagged Choice base.
+    {
+        std::vector<Instruction> prog{
+            Instruction{{0x7ab9u | (4u << 16) | (63u << 24), (0x180u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR4, c[0][0x180]
+            Instruction{{0x7ab9u | (6u << 16) | (63u << 24), (0x190u << 6) | (0u << 22), (5u << 9), 0u}}, // ULDC.64 UR6, c[0][0x190]
+            Instruction{{0x000e7c02u, 0x00000004u, 0x00000f00u, 0x000fe200u}}, // MOV R14, UR4
+            Instruction{{0x000f7c02u, 0x00000005u, 0x00000f00u, 0x000fe200u}}, // MOV R15, UR5
+            Instruction{{0x00007919u, 0x00000000u, 0x00002100u, 0x000e2200u}}, // S2R R0, SR_TID.X
+            Instruction{{0x0000720cu, 0x000000ffu, 0x03f05070u, 0x000fe200u}}, // ISETP.NE.U32.AND P0, PT, R0, RZ, PT
+            Instruction{{0x3f00728cu, 0x00000004u, 0x0bf05070u, 0x000fe200u}}, // UISETP.NE.U32.AND UP0, UPT, URZ, UR4, UPT
+            Instruction{{0x0e0c03c2u, 0x00000000u, 0x000e0000u, 0x0040b000u}}, // @P0 R2UR UR12, R14
+            Instruction{{0x0f0d03c2u, 0x00000000u, 0x000e0000u, 0x0040b000u}}, // @P0 R2UR UR13, R15
+            Instruction{{0x000c8c82u, 0x00000006u, 0x08000000u, 0x004fc400u}}, // @!UP0 UMOV UR12, UR6
+            Instruction{{0x000d8c82u, 0x00000007u, 0x08000000u, 0x001fe400u}}, // @!UP0 UMOV UR13, UR7
+            Instruction{{0xff197981u, 0x0000000cu, 0x0c1ea900u, 0x000ea200u}}, // LDG.E R25, [UR12]
+            Instruction{{0x7986u | (255u << 24), 25u, 6u | (4u << 9) | (1u << 27), 0u}}, // STG.E [UR6+0x0], R25
+            kExit,
+        };
+        const auto out = compile_cs(prog);
+        CHECK(out.ok && !out.spirv.empty(), "Cross-pred R2UR/UMOV merge compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Cross-pred R2UR/UMOV merge spirv-val failed: %s", err.c_str());
+        }
+    }
+    std::printf("  PASS\n");
+}
+
+
+static void TestCancelPrefixHandshake() {
+    std::printf("Testing CancelPrefixHandshake...\n");
+    // Mirrors RenderThreadEntry + GpuThreadLoop cancel_prefix_ protocol:
+    // producer sets cancel_prefix_ during chunk 1 of 50; worker must yield after
+    // chunk 1 without exiting its loop, then resume for a subsequent Sealed frame.
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t render_cv = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
+    enum class Phase { Idle, Sealed };
+    Phase phase = Phase::Idle;
+    uint32_t pending_count = 50u;
+    bool preparing = false;
+    bool cancel = false;
+    bool stop = false;
+    uint32_t chunks_done = 0u;
+    bool sealed_seen = false;
+    bool worker_exited_early = false;
+    std::atomic<bool> in_chunk1{false};
+
+    std::thread worker([&]() {
+        pthread_mutex_lock(&mtx);
+        for (;;) {
+            while (phase != Phase::Sealed && (cancel || pending_count == 0u) && !stop) {
+                pthread_cond_wait(&render_cv, &mtx);
+            }
+            const uint32_t pfx = pending_count;
+            pending_count = 0u;
+            if (phase == Phase::Idle && !stop && !cancel && pfx != 0u) {
+                preparing = true;
+                pthread_mutex_unlock(&mtx);
+                const uint32_t cur = ++chunks_done;
+                const bool more = (cur < 50u);
+                if (cur == 1u) {
+                    in_chunk1.store(true, std::memory_order_release);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                pthread_mutex_lock(&mtx);
+                preparing = false;
+                if (more && !stop && !cancel && phase == Phase::Idle && pending_count == 0u) {
+                    pending_count = pfx;
+                }
+                pthread_cond_broadcast(&done_cv);
+                continue;
+            }
+            if (stop) break;
+            if (phase != Phase::Sealed) continue;
+            sealed_seen = true;
+            phase = Phase::Idle;
+            pthread_cond_broadcast(&done_cv);
+        }
+        if (!sealed_seen) worker_exited_early = true;
+        pthread_mutex_unlock(&mtx);
+    });
+
+    while (!in_chunk1.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    pthread_mutex_lock(&mtx);
+    cancel = true;
+    pending_count = 0u;
+    while (preparing) {
+        pthread_cond_wait(&done_cv, &mtx);
+        pending_count = 0u;
+    }
+    cancel = false;
+    const uint32_t after_cancel_chunks = chunks_done;
+    phase = Phase::Sealed;
+    pthread_cond_signal(&render_cv);
+    while (phase == Phase::Sealed) {
+        pthread_cond_wait(&done_cv, &mtx);
+    }
+    stop = true;
+    pthread_cond_signal(&render_cv);
+    pthread_mutex_unlock(&mtx);
+    worker.join();
+
+    CHECK(after_cancel_chunks == 1u, "cancel_prefix_ failed to stop worker after chunk 1 (ran %u)", after_cancel_chunks);
+    CHECK(sealed_seen, "worker exited instead of continuing to Sealed frame on cancel_prefix_");
+    CHECK(!worker_exited_early, "worker exited prematurely during cancel_prefix_");
+    pthread_mutex_destroy(&mtx);
+    pthread_cond_destroy(&render_cv);
+    pthread_cond_destroy(&done_cv);
+}
+
+
+static void TestRetiringSkipsParseBusyWait() {
+    std::printf("Testing RetiringSkipsParseBusyWait...\n");
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t render_cv = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
+    enum class Phase { Idle, Recording, Retiring };
+    Phase phase = Phase::Recording;
+    bool parse_busy = true;
+    bool stop = false;
+    bool stage1_read_during_parse = false;
+    bool parser_exited_clean = false;
+    uint32_t handed_off_prefix = 0u;
+    uint64_t overlap_gen = 0u;
+    uint64_t parallel_parse_ns = 0u;
+    std::atomic<bool> in_parse{false};
+    std::atomic<bool> release_parse{false};
+    std::atomic<bool> render_idle_before_parse_done{false};
+    const uint64_t parse_begin = 1000ull;
+
+    std::thread gpu_thr([&]() {
+        pthread_mutex_lock(&mtx);
+        while (phase != Phase::Idle) {
+            if (phase == Phase::Recording && parse_busy) {
+                const uint64_t my_gen = overlap_gen;
+                pthread_mutex_unlock(&mtx);
+                in_parse.store(true, std::memory_order_release);
+                while (!release_parse.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                pthread_mutex_lock(&mtx);
+                if (my_gen == overlap_gen) parallel_parse_ns += 500ull;
+                parse_busy = false;
+                if (phase == Phase::Retiring) pthread_cond_signal(&render_cv);
+                if (phase == Phase::Idle && !stop) {
+                    handed_off_prefix = 256u;
+                    pthread_cond_signal(&render_cv);
+                }
+                pthread_cond_broadcast(&done_cv);
+            } else {
+                pthread_cond_wait(&render_cv, &mtx);
+            }
+        }
+        parser_exited_clean = !parse_busy;
+        pthread_mutex_unlock(&mtx);
+    });
+
+    while (!in_parse.load(std::memory_order_acquire)) std::this_thread::yield();
+    // Renderer finishes Frame N while ParseSubmission is still active (need_quiesce == false).
+    pthread_mutex_lock(&mtx);
+    const bool still_parsing = parse_busy;
+    const uint64_t t_pres_done = 2500ull;
+    const uint64_t ov = still_parsing ? (t_pres_done - parse_begin) : 0ull;
+    ++overlap_gen;
+    phase = Phase::Idle;
+    // Must NOT read stage1 when parse_busy is true.
+    if (!parse_busy) stage1_read_during_parse = true;
+    render_idle_before_parse_done.store(still_parsing && phase == Phase::Idle, std::memory_order_release);
+    pthread_mutex_unlock(&mtx);
+
+    release_parse.store(true, std::memory_order_release);
+    gpu_thr.join();
+
+    CHECK(render_idle_before_parse_done.load(), "renderer blocked on parse_busy_ instead of retiring to Idle");
+    CHECK(ov == 1500ull, "unexpected partial overlap_ns=%llu", static_cast<unsigned long long>(ov));
+    CHECK(parallel_parse_ns == 0ull, "stale parse accumulated into next overlap_gen");
+    CHECK(!stage1_read_during_parse, "renderer touched stage1 while parse_busy_ was true");
+    CHECK(parser_exited_clean, "parser did not exit cleanly");
+    CHECK(handed_off_prefix == 256u, "parser did not hand off CurrentDrawPrefix on completion");
+    pthread_mutex_destroy(&mtx);
+    pthread_cond_destroy(&render_cv);
+    pthread_cond_destroy(&done_cv);
+}
+
+
+namespace mariachii::gpu {
+struct IndexedVbTest {
+    static uint64_t Call(const DrawPacket& d, const DrawResources& dr,
+                         const DrawRenderState& st, uint32_t stride, uint64_t bias_b,
+                         bool* out_exact, const std::vector<uint8_t>& vtx) {
+        return ParallelRecorder::ComputeIndexedVbBytesFromRing(
+            d, dr, st, stride, bias_b, vtx.data(), vtx.size(), out_exact);
+    }
+};
+} // namespace mariachii::gpu
+
+static void TestComputeIndexedVbBytesFastPath() {
+    std::printf("Testing ComputeIndexedVbBytesFastPath (sizeof(DrawResources)=%zu)...\n", sizeof(gpu::DrawResources));
+    static_assert(sizeof(gpu::DrawResources) == 512u, "DrawResources must remain 512 bytes");
+    using Helper = mariachii::gpu::IndexedVbTest;
+    std::vector<uint8_t> vtx(4096u, 0u);
+    // Test u16 indices with max=120, base_vertex=10 -> mv=131
+    uint16_t idx16[4] = {10u, 120u, 0xFFFFu, 50u};
+    std::memcpy(vtx.data(), idx16, sizeof(idx16));
+    gpu::DrawPacket d{};
+    d.vertex_count = 4u;
+    gpu::DrawResources dr{};
+    dr.indexed = true;
+    dr.ib_in_ssbo = false;
+    dr.ib_format = 1u;
+    dr.host_ib_off = 0u;
+    dr.base_vertex = 10;
+    dr.indexed_mv = 0u;
+    gpu::DrawRenderState st{};
+    bool ex_scan = false, ex_fast = false;
+    const uint64_t bytes_scan = Helper::Call(d, dr, st, 32u, 320u, &ex_scan, vtx);
+    dr.indexed_mv = 131u;
+    const uint64_t bytes_fast = Helper::Call(d, dr, st, 32u, 320u, &ex_fast, vtx);
+    CHECK(ex_scan && ex_fast && bytes_scan == bytes_fast && bytes_fast == (131u - 10u) * 32u,
+          "u16 indexed_mv fast path mismatch: scan=%llu fast=%llu",
+          static_cast<unsigned long long>(bytes_scan), static_cast<unsigned long long>(bytes_fast));
+
+    // Test u32 indices with max=250, base_vertex=5 -> mv=256
+    uint32_t idx32[3] = {12u, 250u, 0xFFFFFFFFu};
+    std::memcpy(vtx.data() + 256u, idx32, sizeof(idx32));
+    d.vertex_count = 3u;
+    dr.ib_format = 2u;
+    dr.host_ib_off = 256u;
+    dr.base_vertex = 5;
+    dr.indexed_mv = 0u;
+    const uint64_t u32_scan = Helper::Call(d, dr, st, 48u, 96u, &ex_scan, vtx);
+    dr.indexed_mv = 256u;
+    const uint64_t u32_fast = Helper::Call(d, dr, st, 48u, 96u, &ex_fast, vtx);
+    CHECK(ex_scan && ex_fast && u32_scan == u32_fast && u32_fast == (256u - 2u) * 48u,
+          "u32 indexed_mv fast path mismatch: scan=%llu fast=%llu",
+          static_cast<unsigned long long>(u32_scan), static_cast<unsigned long long>(u32_fast));
+
+    // Guard: ib_in_ssbo == true must ignore indexed_mv and return stride with out_exact == false.
+    dr.ib_in_ssbo = true;
+    dr.indexed_mv = 256u;
+    bool ex_ssbo = true;
+    const uint64_t ssbo_b = Helper::Call(d, dr, st, 48u, 96u, &ex_ssbo, vtx);
+    CHECK(!ex_ssbo && ssbo_b == 48u, "ib_in_ssbo failed to ignore indexed_mv (exact=%d bytes=%llu)",
+          ex_ssbo ? 1 : 0, static_cast<unsigned long long>(ssbo_b));
+}
+
+namespace mariachii::gpu {
+struct DeferredGwGrowthTest {
+    static bool Run() {
+        std::vector<uint8_t> pool(4096u, 0xCCu);
+        // Simulate entry 7 originally at off=0 (size=12 bytes, non-64B aligned, written by prev_slot).
+        for (uint32_t i = 0; i < 12u; ++i) pool[i] = static_cast<uint8_t>(0x10u + i);
+        // Simulate absorbed inner entry at off=256 (size=8 bytes, rel_off=4).
+        for (uint32_t i = 0; i < 8u; ++i) pool[256u + i] = static_cast<uint8_t>(0xA0u + i);
+
+        // 1) In-place grow with staged_tail (12->20), then chained in-place append (20->28).
+        std::vector<ParallelRecorder::DeferredGwGrowth> g;
+        g.push_back({7u, 0u, 0u, 12u, 3u, false, false, {0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x25u, 0x26u, 0x27u}});
+        const std::vector<uint8_t> tail2 = {0x30u, 0x31u, 0x32u, 0x33u, 0x34u, 0x35u, 0x36u, 0x37u};
+        g[0].staged_tail.insert(g[0].staged_tail.end(), tail2.begin(), tail2.end());
+        // Also simulate an absorbed sub-copy pointing to off=0+4 before relocation.
+        g.push_back({7u, 256u, 4u, 8u, 2u, true, true, {}});
+
+        // 2) Chained relocation from prev_off=0 -> next_off=512 (28->36):
+        // Copy intermediate [12, 28) from staged_tail, write new tail [28, 36), then chain metadata.
+        std::memcpy(pool.data() + 512u + 12u, g[0].staged_tail.data(), g[0].staged_tail.size());
+        for (uint32_t i = 0; i < 8u; ++i) pool[512u + 28u + i] = static_cast<uint8_t>(0x40u + i);
+        ParallelRecorder::ChainDeferredGwRelocation(g, 7u, 0u, 512u);
+        if (g[0].old_off != 0u || g[0].new_off != 512u || !g[0].copy_old_prefix || !g[0].staged_tail.empty()) {
+            return false;
+        }
+        if (g[1].new_off != 516u) return false;
+
+        // 3) Commit after prev_slot GPU fence: primary [0,12) copies first, absorbed [4,12) overlays cleanly.
+        size_t flushed_bytes = 0;
+        const bool ok = ParallelRecorder::ApplyDeferredGwGrowthCopies(
+            pool.data(), pool.size(), g,
+            [](size_t, size_t len, void* u) { *static_cast<size_t*>(u) += len; },
+            &flushed_bytes);
+        if (!ok || flushed_bytes != 20u) return false;
+        for (uint32_t i = 0; i < 4u; ++i) if (pool[512u + i] != static_cast<uint8_t>(0x10u + i)) return false;
+        for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 4u + i] != static_cast<uint8_t>(0xA0u + i)) return false;
+        for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 12u + i] != static_cast<uint8_t>(0x20u + i)) return false;
+        for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 20u + i] != static_cast<uint8_t>(0x30u + i)) return false;
+        for (uint32_t i = 0; i < 8u; ++i) if (pool[512u + 28u + i] != static_cast<uint8_t>(0x40u + i)) return false;
+        return true;
+    }
+};
+} // namespace mariachii::gpu
+
+static void TestDeferredGwGrowthChainingAndAbsorb() {
+    std::printf("Testing DeferredGwGrowthChainingAndAbsorb...\n");
+    CHECK(mariachii::gpu::DeferredGwGrowthTest::Run(),
+          "DeferredGwGrowth chaining + absorbed overlay mismatch");
+}
+
+
+static void TestOverlayPriorityBdaBaseMatchesFullMerge() {
+    using mariachii::gpu::BdaSpanEntry;
+    using mariachii::gpu::resolve_internal::MergePriorityBdaSpans;
+    using mariachii::gpu::resolve_internal::OverlayPriorityBdaBase;
+
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 2685821657736338717ull;
+    };
+
+    auto verify_case = [&](const char* label,
+                           std::vector<BdaSpanEntry> gw,
+                           std::vector<BdaSpanEntry> ex,
+                           size_t max_spans) {
+        std::vector<BdaSpanEntry> all;
+        all.reserve(gw.size() + ex.size());
+        all.insert(all.end(), gw.begin(), gw.end());
+        all.insert(all.end(), ex.begin(), ex.end());
+
+        std::vector<BdaSpanEntry> ref_out;
+        MergePriorityBdaSpans(all, max_spans, ref_out);
+
+        std::vector<BdaSpanEntry> gw_merged, ex_merged, fast_out;
+        MergePriorityBdaSpans(gw, SIZE_MAX, gw_merged);
+        MergePriorityBdaSpans(ex, SIZE_MAX, ex_merged);
+        OverlayPriorityBdaBase(gw_merged, ex_merged, max_spans, fast_out);
+
+        bool match = (ref_out.size() == fast_out.size());
+        if (match) {
+            for (size_t i = 0u; i < ref_out.size(); ++i) {
+                if (ref_out[i].gva != fast_out[i].gva || ref_out[i].gend != fast_out[i].gend ||
+                    ref_out[i].bda != fast_out[i].bda || ref_out[i].prio != fast_out[i].prio) {
+                    match = false;
+                    break;
+                }
+            }
+        }
+        CHECK(match, "OverlayPriorityBdaBase mismatch on %s (ref=%zu fast=%zu)",
+              label, ref_out.size(), fast_out.size());
+    };
+
+    // Deterministic corner cases: nested, touching, coalescing, double-overlap, max_spans trim.
+    verify_case("nested_and_touching",
+                {{0x2000, 0x3000, 0xA2000, 2}, {0x3000, 0x4000, 0xB3000, 2}, {0x6000, 0x7000, 0xC6000, 2}},
+                {{0x1000, 0x5000, 0x11000, 1}, {0x2200, 0x2800, 0x22200, 0}, {0x6500, 0x8000, 0x36500, 0}},
+                64u);
+    verify_case("multiple_extra_inside_one_base",
+                {{0x10000, 0x20000, 0x500000, 2}},
+                {{0x08000, 0x12000, 0x108000, 1}, {0x13000, 0x14000, 0x113000, 0},
+                 {0x15000, 0x18000, 0x115000, 1}, {0x19000, 0x25000, 0x119000, 0}},
+                64u);
+    verify_case("trim_priority_preservation",
+                {{0x1000, 0x2000, 0xA1000, 2}, {0x4000, 0x5000, 0xA4000, 2}},
+                {{0x0000, 0x1000, 0xB0000, 1}, {0x2000, 0x3000, 0xB2000, 0},
+                 {0x3000, 0x4000, 0xB3000, 1}, {0x5000, 0x6000, 0xB5000, 0}},
+                3u);
+
+    // 500 randomized dense overlapping trials across multiple max_spans caps.
+    for (uint32_t trial = 0u; trial < 500u; ++trial) {
+        const uint32_t n_gw = static_cast<uint32_t>(next_u64() % 24u);
+        const uint32_t n_ex = static_cast<uint32_t>(next_u64() % 48u);
+        std::vector<BdaSpanEntry> gw, ex;
+        gw.reserve(n_gw);
+        ex.reserve(n_ex);
+        for (uint32_t i = 0u; i < n_gw; ++i) {
+            const uint64_t gva = 0x100000ull + ((next_u64() % 64u) << 8);
+            const uint64_t len = (1ull + (next_u64() % 12u)) << 8;
+            const uint64_t bda = (next_u64() & 1u) ? (0x80000000ull + gva)
+                                                   : (0x90000000ull + ((next_u64() % 16u) << 16));
+            gw.push_back({gva, gva + len, bda, 2u});
+        }
+        for (uint32_t i = 0u; i < n_ex; ++i) {
+            const uint64_t gva = 0x100000ull + ((next_u64() % 64u) << 8);
+            const uint64_t len = (1ull + (next_u64() % 16u)) << 8;
+            const uint8_t prio = static_cast<uint8_t>(next_u64() & 1u);
+            const uint64_t bda = (next_u64() & 1u) ? (0x40000000ull + gva)
+                                                   : (0x50000000ull + ((next_u64() % 16u) << 16));
+            ex.push_back({gva, gva + len, bda, prio});
+        }
+        const size_t cap = (trial % 5u == 0u) ? static_cast<size_t>(1u + (next_u64() % 12u)) : 4096u;
+        verify_case("random_trial", std::move(gw), std::move(ex), cap);
+    }
+    std::printf("[PASS] TestOverlayPriorityBdaBaseMatchesFullMerge (503 cases)\n");
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--framegen-vk-self-test") == 0)
+        return replay::RunFrameGenVkSelfTest(false);
+    TestCompilerContract();
+    TestSpirvCacheDeterminismAndEnvProbes();
+    TestHleDrawParamsAndPackHalfRegressions();
     TestMegaBuild5PkgB();
-    TestSiritLocalAddressAndDeferredPhi();
+    TestOracle15GpuAndShaderRegressions();
+    TestNativeSpirvControlFlowAndPhi();
+    TestNativeHwFtzAndV2F16();
+    TestWaveA1NativeFixes();
+    TestMeasureShaderProgramBytesPaged();
+    TestShaderGvaSpanInvalidation();
+    TestLazyGpuOnlyReadbackEligibility();
+    TestWarmupProbeWritePolicy();
+    {
+        uint64_t bloom[gpu::ParallelRecorder::kRecGwBloomWords]{};
+        uint64_t addrs[4096];
+        uint64_t x = 0x123456789ABCDEF0ull;
+        for (size_t i = 0; i < 4096; ++i) {
+            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+            const uint64_t gva = (i < 16u) ? (0x100000ull + static_cast<uint64_t>(i) * 0x10000ull)
+                                           : (0x10000000ull + (x & 0x7FFFF0000ull));
+            addrs[i] = gva;
+            gpu::ParallelRecorder::GwBloomInsert(bloom, gva);
+        }
+        size_t misses = 0;
+        for (size_t i = 0; i < 4096; ++i) {
+            if (!gpu::ParallelRecorder::GwBloomMayContain(bloom, addrs[i])) ++misses;
+        }
+        CHECK(misses == 0, "GwBloomMayContain had %zu false negatives across 4096 64KiB pages", misses);
+        size_t fp = 0;
+        for (size_t i = 0; i < 4096; ++i) {
+            const uint64_t probe = 0xF00000000ull + static_cast<uint64_t>(i) * 0x10000ull;
+            if (gpu::ParallelRecorder::GwBloomMayContain(bloom, probe)) ++fp;
+        }
+        CHECK(gpu::ParallelRecorder::kRecGwBloomWords == 1024u && fp < 4096u,
+              "GwBloom 64k-bit filter unexpected saturation (words=%zu fp=%zu)",
+              gpu::ParallelRecorder::kRecGwBloomWords, fp);
+        std::printf("PASS: GwBloomFilter (64k-bit, 0 FN, %zu/4096 FP)\n", fp);
+    }
+    TestWave9Regressions();
+    TestWave10Regressions();
     TestTruthfulSyncClassifier();
     TestAdaptiveFrameGen();
     TestFrameStatsCollector();
@@ -5277,6 +9634,9 @@ int main(int argc, char** argv) {
     TestBatch07Invariants();
     TestPackRtBlendAndTexelBufferTic();
     TestTextureBufferTrackCachedAndIsInteger();
+    TestDynamicBindlessCbufArray();
+    TestBindlessDemand();
+    TestBindlessCbufTableAndGpuBindlessHeap();
     TestBareComputeSsbosAndDescriptorArrays();
     TestPhase3MemoryInvariants();
     TestGmmuTable();
@@ -5329,6 +9689,72 @@ int main(int argc, char** argv) {
                   sf_recent,
               "age==0 linear RT read must classify as kTierSameFrame");
     }
+    // Verify persistent shader compile-failure telemetry (dedup, >16 retention, reset).
+    {
+        gpu::DebugControlState dbg{};
+        const uint32_t wg[3]{64u, 1u, 1u};
+        for (uint32_t i = 0; i < 20u; ++i) {
+            dbg.RecordCompileFail(0u, 0x100000ull + i * 0x100ull, 0ull, wg, "unsupported_hmma_f32");
+        }
+        // Duplicate hits increment hit count without inflating unique count.
+        dbg.RecordCompileFail(0u, 0x100000ull, 0ull, wg, "unsupported_hmma_f32");
+        dbg.RecordCompileFail(1u, 0x200000ull, 0x200400ull, nullptr, "gfx_pair_fail");
+        dbg.RecordCompileFail(2u, 0x300000ull, 0x300400ull, nullptr, "mesh_fail");
+        CHECK(dbg.compile_fail_cs_unique == 20u, "expected 20 unique cs fails, got %u", dbg.compile_fail_cs_unique);
+        CHECK(dbg.compile_fail_cs_hits == 21u, "expected 21 cs fail hits, got %u", dbg.compile_fail_cs_hits);
+        CHECK(dbg.compile_fail_gfx_unique == 2u, "expected 2 unique gfx/mesh fails, got %u", dbg.compile_fail_gfx_unique);
+        CHECK(dbg.compile_fail_count == 22u, "expected 22 stored fail entries, got %u", dbg.compile_fail_count);
+        const std::string txt = dbg.FormatCompileFails();
+        CHECK(txt.find("cs_unique=20 cs_hits=21") != std::string::npos, "missing cs counts in FormatCompileFails");
+        CHECK(txt.find("unsupported_hmma_f32") != std::string::npos, "missing reason in FormatCompileFails");
+        CHECK(txt.find("MESH va=0x300000") != std::string::npos, "missing MESH row in FormatCompileFails");
+        dbg.ResetCompileFails();
+        CHECK(dbg.compile_fail_count == 0u && dbg.compile_fail_cs_unique == 0u && dbg.compile_fail_gfx_unique == 0u,
+              "ResetCompileFails must clear all counters");
+    }
+    // Verify 2D GOB-column subrect swizzle/unswizzle (dd=1, dz=0, dbd=1) matches SwizzleSubrect bit-for-bit.
+    {
+        for (bool maxwell : {false, true}) {
+            for (uint32_t bpp : {1u, 2u, 4u, 8u, 16u}) {
+                const uint32_t dw = 192u, dh = 96u, bh = 4u;
+                const uint32_t dx = 13u, dy = 11u, cw = 87u, ch = 53u;
+                const size_t dst_sz = gpu::BlockLinearSize(dw, dh, bpp, bh);
+                const uint32_t spitch = cw * bpp + 17u;
+                const size_t src_sz = static_cast<size_t>(ch) * spitch;
+                std::vector<uint8_t> base(dst_sz), ref_dst(dst_sz), col_dst(dst_sz), src(src_sz);
+                for (size_t i = 0; i < dst_sz; ++i) base[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+                for (size_t i = 0; i < src_sz; ++i) src[i] = static_cast<uint8_t>((i * 73u + 5u) & 0xFFu);
+                ref_dst = base;
+                col_dst = base;
+                gpu::SwizzleSubrect(ref_dst.data(), dst_sz, src.data(), src_sz,
+                                    bpp, dw, dh, dx, dy, cw, ch, bh, spitch, maxwell);
+                struct VecIo {
+                    std::vector<uint8_t>* buf;
+                    static void Read(size_t off, uint8_t* out, size_t n, void* u) {
+                        auto* v = static_cast<VecIo*>(u)->buf;
+                        std::memcpy(out, v->data() + off, n);
+                    }
+                    static void Write(size_t off, const uint8_t* in, size_t n, void* u) {
+                        auto* v = static_cast<VecIo*>(u)->buf;
+                        std::memcpy(v->data() + off, in, n);
+                    }
+                } io{&col_dst};
+                size_t min_off = 0, max_end = 0;
+                gpu::SwizzleSubrect3DCols(dw, dh, 1u, bpp, dx, dy, 0u, cw, ch, bh, 1u,
+                                          src.data(), src_sz, spitch,
+                                          VecIo::Read, VecIo::Write, &io, maxwell, &min_off, &max_end);
+                CHECK(ref_dst == col_dst, "2D SwizzleSubrect3DCols mismatch (bpp=%u maxwell=%d)", bpp, int(maxwell));
+                CHECK(max_end > min_off && max_end <= dst_sz, "2D SwizzleSubrect3DCols bounds invalid");
+                std::vector<uint8_t> ref_un(src_sz, 0xA5u), col_un(src_sz, 0xA5u);
+                gpu::UnswizzleSubrect(ref_un.data(), src_sz, ref_dst.data(), dst_sz,
+                                      bpp, dw, dh, dx, dy, cw, ch, bh, spitch, maxwell);
+                gpu::UnswizzleSubrect3DCols(col_un.data(), src_sz, spitch,
+                                            dw, dh, 1u, bpp, dx, dy, 0u, cw, ch, bh, 1u,
+                                            VecIo::Read, &io, maxwell);
+                CHECK(ref_un == col_un, "2D UnswizzleSubrect3DCols mismatch (bpp=%u maxwell=%d)", bpp, int(maxwell));
+            }
+        }
+    }
     TestTegraSwizzle();
     TestImageRegistryAndGob();
     TestFreeListAllocatorTopDown();
@@ -5340,6 +9766,301 @@ int main(int argc, char** argv) {
     TestPhase2ShaderRecompilerPorts();
     TestPhase2NupVdecAndNativeOrder();
     TestConfigQuitHotkey();
+    // Regression: Maxwell SM53 LDG encoding 7 (U128) is 4 x 32-bit words, never 8 (stack smash).
+    {
+        // Control word skipped every 3 instructions (indices 0, 4, 8...).
+        const uint64_t prog[8] = {
+            0ull, // sched
+            // LDC.64 R0, c[0][0x0] (bank=0, off=0, mode=0, size=5, guard=7, A=255, D=0)
+            (0xEF95ull << 48) | (7ull << 16) | (255ull << 8) | 0ull,
+            // LDG.U.128 R4, [R0] (size=7, guard=7, A=0, D=4)
+            (0xEED7ull << 48) | (7ull << 16) | (0ull << 8) | 4ull,
+            // (@P0) LDG.U.128 R8, [R0+0x10] (size=7, guard=0, disp=0x10, A=0, D=8)
+            (0xEED7ull << 48) | (0x10ull << 20) | (0ull << 16) | (0ull << 8) | 8ull,
+            0ull, // sched
+            // STG.E.128 [R0+0x20], R4 (size=6, guard=7, disp=0x20, A=0, D=4)
+            (0xEEDEull << 48) | (0x20ull << 20) | (7ull << 16) | (0ull << 8) | 4ull,
+            // (@P0) STG.E.128 [R0+0x30], R8 (size=6, guard=0, disp=0x30, A=0, D=8)
+            (0xEEDEull << 48) | (0x30ull << 20) | (0ull << 16) | (0ull << 8) | 8ull,
+            // EXIT (guard=7, flow=15)
+            (0xE300ull << 48) | (7ull << 16) | 15ull,
+        };
+        std::vector<uint8_t> bytes(sizeof(prog));
+        std::memcpy(bytes.data(), prog, sizeof(prog));
+        shader::ShaderEnvContext env{};
+        env.is_maxwell_sass = true;
+        env.workgroup_size[0] = 32u;
+        const shader::ProgramView view{bytes.data(), bytes.size(), 0x100000ull,
+                                       shader::ProgramIsa::Maxwell, shader::ProgramStage::Compute};
+        const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "Maxwell SM53 LDG.U.128 (size=7) compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Maxwell SM53 LDG.U.128 SPIR-V invalid: %s", err.c_str());
+        }
+    }
+    // Regression: Maxwell SM53 BRX indexed branch with PBK/BRK arms and 32-byte AlignPc53.
+    {
+        const auto rel24 = [](int32_t off) -> uint64_t {
+            return (uint64_t(uint32_t(off)) & 0xFFFFFFull) << 20;
+        };
+        const uint64_t prog[15] = {
+            0ull, // 0x00 sched
+            // 0x08 LDC.64 R0, c[0][0x0]
+            (0xEF95ull << 48) | (7ull << 16) | (255ull << 8) | 0ull,
+            // 0x10 LDG.U.32 R2, [R0]
+            (0xEED4ull << 48) | (7ull << 16) | (0ull << 8) | 2ull,
+            // 0x18 PBK -> 0x68 (rel = +0x48)
+            (0xE2A0ull << 48) | rel24(0x48) | (7ull << 16) | 15ull,
+            0ull, // 0x20 sched
+            // 0x28 BRX R2, -0x30 (base_pc = 0x00)
+            (0xE250ull << 48) | rel24(-0x30) | (7ull << 16) | (2ull << 8) | 15ull,
+            // 0x30 MOV_imm R4, 1
+            (0x3898ull << 48) | (1ull << 20) | (7ull << 16) | 4ull,
+            // 0x38 BRK
+            (0xE340ull << 48) | (7ull << 16) | 15ull,
+            0ull, // 0x40 sched (arm 1 aligns 0x40 -> 0x48)
+            // 0x48 MOV_imm R4, 2
+            (0x3898ull << 48) | (2ull << 20) | (7ull << 16) | 4ull,
+            // 0x50 BRK
+            (0xE340ull << 48) | (7ull << 16) | 15ull,
+            // 0x58 MOV_imm R4, 3
+            (0x3898ull << 48) | (3ull << 20) | (7ull << 16) | 4ull,
+            0ull, // 0x60 sched
+            // 0x68 STG.E.32 [R0+0x4], R4
+            (0xEEDCull << 48) | (4ull << 20) | (7ull << 16) | (0ull << 8) | 4ull,
+            // 0x70 EXIT
+            (0xE300ull << 48) | (7ull << 16) | 15ull,
+        };
+        std::vector<uint8_t> bytes(sizeof(prog));
+        std::memcpy(bytes.data(), prog, sizeof(prog));
+        shader::ShaderEnvContext env{};
+        env.is_maxwell_sass = true;
+        env.workgroup_size[0] = 32u;
+        const shader::ProgramView view{bytes.data(), bytes.size(), 0x100100ull,
+                                       shader::ProgramIsa::Maxwell, shader::ProgramStage::Compute};
+        const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "Maxwell SM53 BRX compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Maxwell SM53 BRX SPIR-V invalid: %s", err.c_str());
+            bool has_switch = false;
+            for (size_t i = 5; i < out.spirv.size();) {
+                const uint32_t wc = out.spirv[i] >> 16;
+                const uint32_t op = out.spirv[i] & 0xFFFFu;
+                if (op == 251u) { has_switch = true; break; }
+                i += wc ? wc : 1u;
+            }
+            CHECK(has_switch, "Maxwell SM53 BRX must emit OpSwitch");
+        }
+    }
+    // Regression: Maxwell SM53 VMNMX (min/max/acc with 32-bit word & 16-bit immediate operands).
+    {
+        const uint64_t prog[8] = {
+            0ull, // 0x00 sched
+            // 0x08 LDC.64 R0, c[0][0x0]
+            (0xEF95ull << 48) | (7ull << 16) | (255ull << 8) | 0ull,
+            // 0x10 LDG.U.32 R2, [R0]
+            (0xEED4ull << 48) | (7ull << 16) | (0ull << 8) | 2ull,
+            // 0x18 VMNMX.U32.MAX R3, R2, 0x60, RZ (real encoding shape 0x3b34...)
+            0x3b34006060370203ull,
+            0ull, // 0x20 sched
+            // 0x28 VMNMX.S32.MIN R4, R3, R2, R3 (reg b, signed, max then min)
+            (0x3800000000070304ull) | (1ull << 56) | (1ull << 54) | (5ull << 51) | (1ull << 50) | (1ull << 49) | (3ull << 39) | (3ull << 37) | (3ull << 29) | (2ull << 20),
+            // 0x30 STG.E.32 [R0+0x4], R4
+            (0xEEDCull << 48) | (4ull << 20) | (7ull << 16) | (0ull << 8) | 4ull,
+            // 0x38 EXIT
+            (0xE300ull << 48) | (7ull << 16) | 15ull,
+        };
+        std::vector<uint8_t> bytes(sizeof(prog));
+        std::memcpy(bytes.data(), prog, sizeof(prog));
+        shader::ShaderEnvContext env{};
+        env.is_maxwell_sass = true;
+        env.workgroup_size[0] = 32u;
+        const shader::ProgramView view{bytes.data(), bytes.size(), 0x100200ull,
+                                       shader::ProgramIsa::Maxwell, shader::ProgramStage::Compute};
+        const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "Maxwell SM53 VMNMX compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err), "Maxwell SM53 VMNMX SPIR-V invalid: %s", err.c_str());
+        }
+    }
+    // Regression: Maxwell SM53 predicated LDL/STS.U8, SULD, and SUATOM OpPhi predecessor tracking.
+    {
+        // P0 = (R0 == 0) via ISETP.EQ.AND P0, PT, R0, 0, PT
+        const uint64_t isetp_eq_p0 = (0x3B66ull << 48) | (2ull << 49) | (7ull << 39) | (7ull << 16) | (0ull << 8) | (0ull << 3) | 7ull;
+        const uint64_t prog[12] = {
+            0ull, // 0x00 sched
+            // 0x08 LDC.64 R0, c[0][0x0]
+            (0xEF95ull << 48) | (7ull << 16) | (255ull << 8) | 0ull,
+            // 0x10 ISETP.EQ.U32.AND P0, PT, R0, 0, PT
+            isetp_eq_p0,
+            // 0x18 @P0 LDL.U32 R2, [R0]
+            (0xEF44ull << 48) | (0ull << 16) | (0ull << 8) | 2ull,
+            0ull, // 0x20 sched
+            // 0x28 @P0 STS.U8 [R0], R2 (triggers nested atomic compare-exchange loop inside take)
+            (0xEF58ull << 48) | (0ull << 16) | (0ull << 8) | 2ull,
+            // 0x30 @P0 SULD.D.2D.U32.B R4, [R0], c[2][0] (is_bound=1, is_typed=1, dim=3, sz=4)
+            (0xEB18ull << 48) | (3ull << 33) | (4ull << 20) | (0ull << 16) | (0ull << 8) | 4ull,
+            // 0x38 @P0 SUATOM.D.2D.IADD.U32 R8, [R0], R2, c[2][0] (is_bound=!bit54, op=0, dim=3, sz=0)
+            (0xEA00ull << 48) | (3ull << 33) | (2ull << 20) | (0ull << 16) | (0ull << 8) | 8ull,
+            0ull, // 0x40 sched
+            // 0x48 STG.E.32 [R0+0x4], R4
+            (0xEEDCull << 48) | (4ull << 20) | (7ull << 16) | (0ull << 8) | 4ull,
+            // 0x50 STG.E.32 [R0+0x8], R8
+            (0xEEDCull << 48) | (8ull << 20) | (7ull << 16) | (0ull << 8) | 8ull,
+            // 0x58 EXIT
+            (0xE300ull << 48) | (7ull << 16) | 15ull,
+        };
+        std::vector<uint8_t> bytes(sizeof(prog));
+        std::memcpy(bytes.data(), prog, sizeof(prog));
+        shader::ShaderEnvContext env{};
+        env.is_maxwell_sass = true;
+        env.workgroup_size[0] = 32u;
+        const shader::ProgramView view{bytes.data(), bytes.size(), 0x100300ull,
+                                       shader::ProgramIsa::Maxwell, shader::ProgramStage::Compute};
+        const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "Maxwell SM53 predicated LDL/STS/SULD/SUATOM compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err),
+                  "Maxwell SM53 predicated LDL/STS/SULD/SUATOM SPIR-V invalid: %s", err.c_str());
+        }
+    }
+    // Regression: ReadGuestBytesSpan / ZeroGaps across non-contiguous 64 KiB spans & PROT_NONE guard page.
+    {
+        constexpr size_t kSpan = 65536u;
+        constexpr size_t kFakeBaseOff = 0x100000u;
+        // Map 4 x 64 KiB: [0]=spanA, [1]=PROT_NONE gap, [2]=spanB, [3]=PROT_NONE guard.
+        void* raw = mmap(nullptr, kSpan * 4u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(raw != MAP_FAILED, "mmap failed for guest_span_read test");
+        if (raw != MAP_FAILED) {
+            auto* mem = static_cast<uint8_t*>(raw);
+            CHECK(mprotect(mem + kSpan * 1u, kSpan, PROT_NONE) == 0, "mprotect gap failed");
+            CHECK(mprotect(mem + kSpan * 3u, kSpan, PROT_NONE) == 0, "mprotect guard failed");
+            for (size_t i = 0; i < 16u; ++i) {
+                mem[kSpan - 16u + i] = static_cast<uint8_t>(0xA0u + i);
+                mem[kSpan * 2u + i] = static_cast<uint8_t>(0xB0u + i);
+            }
+            const uint8_t* fake_fastmem = mem - kFakeBaseOff;
+            // Virtual range [0x200000, 0x220000) maps page0->spanA, page1->spanB; page2 unmapped.
+            auto tr_noncontig = [&](uint64_t gva, uint64_t* cg) -> uint64_t {
+                if (gva >= 0x200000ull && gva < 0x210000ull) {
+                    if (cg) *cg = 0x210000ull - gva;
+                    return kFakeBaseOff + (gva - 0x200000ull);
+                }
+                if (gva >= 0x210000ull && gva < 0x220000ull) {
+                    if (cg) *cg = 0x220000ull - gva;
+                    return kFakeBaseOff + kSpan * 2u + (gva - 0x210000ull);
+                }
+                if (cg) *cg = 0ull;
+                return 0ull;
+            };
+            uint8_t buf[32]{};
+            CHECK(gpu::ReadGuestBytesSpan(fake_fastmem, 0x20FFF0ull, buf, 32u, tr_noncontig),
+                  "ReadGuestBytesSpan failed across valid non-contiguous 64 KiB spans");
+            bool match = true;
+            for (size_t i = 0; i < 16u; ++i) {
+                if (buf[i] != static_cast<uint8_t>(0xA0u + i) || buf[16u + i] != static_cast<uint8_t>(0xB0u + i)) {
+                    match = false;
+                }
+            }
+            CHECK(match, "ReadGuestBytesSpan copied wrong bytes across 64 KiB boundary");
+            // Straddling into unmapped tail at 0x220000 must fail cleanly without SIGSEGV.
+            std::memset(buf, 0xCC, sizeof(buf));
+            CHECK(!gpu::ReadGuestBytesSpan(fake_fastmem, 0x21FFF0ull, buf, 32u, tr_noncontig),
+                  "ReadGuestBytesSpan must reject unmapped tail across 64 KiB boundary");
+            // ReadGuestBytesSpanZeroGaps copies valid prefix and zeroes unmapped tail safely.
+            CHECK(gpu::ReadGuestBytesSpanZeroGaps(fake_fastmem, 0x21FFF0ull, buf, 32u, tr_noncontig),
+                  "ReadGuestBytesSpanZeroGaps should report mapped prefix");
+            bool zero_ok = true;
+            for (size_t i = 16u; i < 32u; ++i) {
+                if (buf[i] != 0u) zero_ok = false;
+            }
+            CHECK(zero_ok, "ReadGuestBytesSpanZeroGaps did not zero unmapped tail");
+            // Direct PROT_NONE guard boundary with truncated contig must stay within contig.
+            auto tr_guard = [&](uint64_t gva, uint64_t* cg) -> uint64_t {
+                if (gva >= 0x300000ull && gva < 0x310000ull) {
+                    if (cg) *cg = 0x310000ull - gva;
+                    return kFakeBaseOff + kSpan * 2u + (gva - 0x300000ull);
+                }
+                if (cg) *cg = 0ull;
+                return 0ull;
+            };
+            CHECK(!gpu::ReadGuestBytesSpan(fake_fastmem, 0x30FFF8ull, buf, 32u, tr_guard),
+                  "ReadGuestBytesSpan must stop at PROT_NONE guard page");
+            CHECK(munmap(raw, kSpan * 4u) == 0, "munmap failed");
+        }
+    }
+    // Regression: Maxwell SM53 EXIT with FlowTest::FCSM_TR (28) must evaluate false
+    // so an observable store between EXIT.FCSM_TR and EXIT remains reachable & emitted.
+    {
+        constexpr uint32_t kMarker = 0x12345678u;
+        const uint64_t prog[6] = {
+            0ull, // 0x00 sched
+            // 0x08 @PT EXIT.FCSM_TR (FlowTest=28 in bits 0..4, guard=PT=7 in bits 16..19)
+            (0xE300ull << 48) | (7ull << 16) | 28ull,
+            // 0x10 @PT MOV32I R0, 0x12345678
+            (0x0100ull << 48) | (uint64_t{kMarker} << 20) | (7ull << 16) | 0ull,
+            // 0x18 @PT STS.U32 [RZ+0], R0 (observable Workgroup store before unconditional EXIT)
+            (0xEF5Cull << 48) | (0ull << 20) | (7ull << 16) | (255ull << 8) | 0ull,
+            0ull, // 0x20 sched
+            // 0x28 @PT EXIT
+            (0xE300ull << 48) | (7ull << 16) | 15ull,
+        };
+        std::vector<uint8_t> bytes(sizeof(prog));
+        std::memcpy(bytes.data(), prog, sizeof(prog));
+        shader::ShaderEnvContext env{};
+        env.is_maxwell_sass = true;
+        env.workgroup_size[0] = 32u;
+        env.shared_mem_size = 16u;
+        const shader::ProgramView view{bytes.data(), bytes.size(), 0x100400ull,
+                                       shader::ProgramIsa::Maxwell, shader::ProgramStage::Compute};
+        const auto out = shader::CompileComputeWith({view, {}, &env}, shader::CompilerBackend::Native);
+        CHECK(out.ok, "Maxwell SM53 EXIT.FCSM_TR compile failed: %s", out.error);
+        if (out.ok) {
+            std::string err;
+            CHECK(ValidateSpirv(out.spirv, &err),
+                  "Maxwell SM53 EXIT.FCSM_TR SPIR-V invalid: %s", err.c_str());
+            // Parse SPIR-V instructions to prove EXIT.FCSM_TR never branches on true and the
+            // observable marker store executes in a reachable block.
+            const auto& spv = out.spirv;
+            uint32_t const_true_id = 0u, const_false_id = 0u, marker_id = 0u;
+            bool saw_store_marker = false;
+            bool saw_true_branch_return = false;
+            uint32_t true_target = 0u, cur_label = 0u;
+            for (size_t i = 5u; i < spv.size(); ) {
+                const uint32_t w0 = spv[i];
+                const uint32_t op = w0 & 0xFFFFu;
+                const uint32_t wc = w0 >> 16;
+                if (wc == 0u || i + wc > spv.size()) break;
+                if (op == 41u && wc >= 3u) const_true_id = spv[i + 2u];      // OpConstantTrue
+                else if (op == 42u && wc >= 3u) const_false_id = spv[i + 2u]; // OpConstantFalse
+                else if (op == 43u && wc >= 4u && spv[i + 3u] == kMarker) marker_id = spv[i + 2u]; // OpConstant
+                else if (op == 248u && wc >= 2u) cur_label = spv[i + 1u];     // OpLabel
+                else if (op == 250u && wc >= 4u && const_true_id != 0u && spv[i + 1u] == const_true_id) {
+                    true_target = spv[i + 2u]; // OpBranchConditional true_id
+                } else if (op == 253u && true_target != 0u && cur_label == true_target) {
+                    saw_true_branch_return = true; // OpReturn directly inside a true-guarded exit branch
+                } else if (op == 62u && wc >= 3u && marker_id != 0u && spv[i + 2u] == marker_id) {
+                    saw_store_marker = true; // OpStore ptr, kMarker
+                }
+                i += wc;
+            }
+            CHECK(!saw_true_branch_return,
+                  "Maxwell SM53 EXIT.FCSM_TR unexpectedly branched to OpReturn on OpConstantTrue");
+            CHECK(marker_id != 0u && saw_store_marker,
+                  "Maxwell SM53 EXIT.FCSM_TR eliminated or dropped observable marker store (id=%u stored=%d)",
+                  marker_id, saw_store_marker ? 1 : 0);
+            (void)const_false_id;
+        }
+    }
+    TestCancelPrefixHandshake();
+    TestRetiringSkipsParseBusyWait();
+    TestComputeIndexedVbBytesFastPath();
+    TestDeferredGwGrowthChainingAndAbsorb();
+    TestOverlayPriorityBdaBaseMatchesFullMerge();
     g_failures += static_cast<int>(RunA64JitTests());
     TestTranslationPlan();
     if (argc >= 2) {

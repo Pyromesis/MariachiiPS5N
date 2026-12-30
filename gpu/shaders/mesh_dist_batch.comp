@@ -1,0 +1,117 @@
+#version 460
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Batched atomic mesh-emulation distribution compute shader.
+// Dispatches one 128-lane workgroup per task draw in a single CmdDispatch(n_task_draws, 1, 1),
+// reading the live clamped task count from args[32] for indirect draws to eliminate payload clears.
+layout(local_size_x = 128) in;
+
+struct DistJob {
+    uint64_t payload_va;
+    uint64_t offsets_va;
+    uint64_t args_va;
+    uint64_t counter_va;
+    uint tasks_flags;
+    uint payload_words;
+    uint capacity_words;
+    uint block_words;
+    uint vertices_per_group;
+    uint max_groups;
+    uint pad0;
+    uint pad1;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer DistJobs { DistJob items[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer PayloadWords { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OffsetWords { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer ArgWords { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer CounterWords { uint w[]; };
+
+layout(push_constant, std430) uniform PC {
+    DistJobs jobs;
+    uint count;
+    uint pad;
+} pc;
+
+shared uint wave_sums[16];
+
+void main() {
+    uint job_idx = gl_WorkGroupID.x;
+    if (job_idx >= pc.count) return;
+    DistJob j = pc.jobs.items[job_idx];
+    PayloadWords payload = PayloadWords(j.payload_va);
+    OffsetWords offsets = OffsetWords(j.offsets_va);
+    ArgWords args = ArgWords(j.args_va);
+    CounterWords counter = CounterWords(j.counter_va);
+
+    uint lane = gl_LocalInvocationIndex;
+    uint max_tasks = j.tasks_flags & 0x7FFFFFFFu;
+    uint tasks = ((j.tasks_flags & 0x80000000u) != 0u) ? min(max_tasks, args.w[32]) : max_tasks;
+    uint total = 0u;
+    for (uint tile = 0u; tile < tasks; tile += 512u) {
+        uint task = tile + 4u * lane;
+        uint a = (task < tasks) ? payload.w[task * j.payload_words + 1u] : 0u;
+        uint b = (task + 1u < tasks) ? payload.w[(task + 1u) * j.payload_words + 1u] : 0u;
+        uint c = (task + 2u < tasks) ? payload.w[(task + 2u) * j.payload_words + 1u] : 0u;
+        uint d = (task + 3u < tasks) ? payload.w[(task + 3u) * j.payload_words + 1u] : 0u;
+        uint block = a + b + c + d;
+        uint sg_inc = subgroupInclusiveAdd(block);
+        if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+            wave_sums[gl_SubgroupID] = sg_inc;
+        }
+        barrier();
+
+        uint wave_off = 0u;
+        for (uint w = 0u; w < gl_SubgroupID; ++w) {
+            wave_off += wave_sums[w];
+        }
+        uint tile_sum = 0u;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) {
+            tile_sum += wave_sums[w];
+        }
+        uint prefix = total + wave_off + sg_inc - block;
+        if (task < tasks) offsets.w[task] = prefix;
+        if (task + 1u < tasks) offsets.w[task + 1u] = prefix + a;
+        if (task + 2u < tasks) offsets.w[task + 2u] = prefix + a + b;
+        if (task + 3u < tasks) offsets.w[task + 3u] = prefix + a + b + c;
+        total += tile_sum;
+        if (tile + 512u < tasks) {
+            barrier();
+        }
+    }
+    if (lane != 0u) return;
+
+    uint cur = counter.w[0];
+    uint base = cur;
+    uint groups = 0u;
+    if (total > 0u && j.block_words > 0u) {
+        uint max_fit = j.capacity_words / j.block_words;
+        while (cur < j.capacity_words) {
+            uint rem_groups = (j.capacity_words - cur) / j.block_words;
+            uint want = min(min(total, min(max_fit, rem_groups)), j.max_groups);
+            if (want == 0u) break;
+            uint prev = atomicCompSwap(counter.w[0], cur, cur + want * j.block_words);
+            if (prev == cur) {
+                base = cur;
+                groups = want;
+                break;
+            }
+            cur = prev;
+            base = cur;
+        }
+    }
+    args.w[0] = groups;
+    args.w[1] = 1u;
+    args.w[2] = 1u;
+    args.w[3] = total;
+    args.w[4] = groups * j.vertices_per_group;
+    args.w[5] = 1u;
+    args.w[6] = 0u;
+    args.w[7] = 0u;
+    args.w[8] = base;
+    args.w[9] = tasks;
+}

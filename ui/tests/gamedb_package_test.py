@@ -173,9 +173,9 @@ class GameDBPackaging(unittest.TestCase):
                     key = str(entry.relative_to(release.ROOT))
                     self.assertIn(key, credit)
                     self.assertEqual(z.read(release.TITLE + "/" + key), entry.read_bytes())
-                for name in ("© 2000–2026 the FFmpeg developers", "Taohid Animation", "yuzu Emulator Project",
-                             "Eden Emulator Project", "BlackBearReloaded", "Chris Provenzano",
-                             "HD Associates, Inc and Jukka Antero Ukkonen", "hexkyz/zstd", "eden-emulator/sirit"):
+                for name in ("© 2000–2026 the FFmpeg developers", "Taohid Animation",
+                             "BlackBearReloaded", "Chris Provenzano",
+                             "HD Associates, Inc and Jukka Antero Ukkonen", "hexkyz/zstd"):
                     self.assertIn(name, credit)
                 for component, names in (
                         ("LLVM-runtimes", ("libcxxabi", "Free Standards Group", "Ulf Adams",

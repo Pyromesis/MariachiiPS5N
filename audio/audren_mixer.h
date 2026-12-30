@@ -7,6 +7,11 @@
 #include <cstdint>
 #include <vector>
 
+namespace mariachii::state {
+struct AudrenMixerSnapshot;
+struct HwOpusSnapshot;
+} // namespace mariachii::state
+
 namespace mariachii::audio {
 
 // Software Nintendo Switch / Switch 2 audren:u real-time DSP mixer (48 kHz, 240 samples/tick = 5 ms)
@@ -23,6 +28,7 @@ public:
     static constexpr uint32_t kMaxSplitterDests = 1024u;
     static constexpr uint32_t kMaxEffects = 64u;
     static constexpr uint32_t kMaxSinks = 16u;
+    static constexpr uint32_t kMaxHistoryTaps = 8u;
 
     struct UpdateStats {
         uint32_t total_voices = 0;
@@ -40,6 +46,8 @@ public:
     void Reset();
     void SetStarted(bool started) { started_ = started; }
     bool IsStarted() const { return started_; }
+    void CaptureSnapshot(state::AudrenMixerSnapshot& out) const;
+    void RestoreSnapshot(const state::AudrenMixerSnapshot& in);
 
     // Processes one RequestUpdate(a_addr, a_sz, b_addr, b_sz) IPC call:
     // - Updates voice/channel/splitter/mix/mempool state from guest input buffer
@@ -72,6 +80,8 @@ private:
     };
 
     struct BiquadState {
+        int64_t s0 = 0;
+        int64_t s1 = 0;
         double x1 = 0.0;
         double x2 = 0.0;
         double y1 = 0.0;
@@ -80,14 +90,20 @@ private:
 
     struct BiquadParam {
         bool enabled = false;
+        bool is_float = false;
+        int16_t b_q14[3]{16384, 0, 0};
+        int16_t a_q14[2]{0, 0};
         float b[3]{1.0f, 0.0f, 0.0f};
         float a[2]{0.0f, 0.0f};
     };
 
     struct VoiceSlot {
         bool in_use = false;
+        bool voice_v2 = false;
         uint8_t play_state = 1; // 0=Started, 1=Stopped, 2=Paused
         uint8_t sample_format = 0; // 1=Pcm8, 2=Pcm16, 3=Pcm24, 4=Pcm32, 5=Float32, 6=Adpcm
+        uint8_t src_quality = 0; // 0=Medium, 1=High, 2=Low
+        bool skip_src = false;
         uint32_t sample_rate = 48000u;
         uint32_t channel_count = 1u;
         float pitch = 1.0f;
@@ -98,20 +114,21 @@ private:
         int32_t splitter_id = -1;
         uint32_t channel_resource_ids[6]{};
         BiquadParam biquads[2]{};
+        bool bq_was_enabled[2]{};
         bool reset_played_on_loop = false;
 
         WaveBuf wbufs[4]{};
         bool wbuf_valid[4]{};
         uint32_t wave_buffer_index = 0;
         uint32_t offset = 0;
-        double fraction = 0.0;
+        int64_t fraction_q15 = 0;
         int32_t loop_count = 0;
         uint64_t played_sample_count = 0;
         uint32_t wave_buffers_consumed = 0;
         AdpcmContext adpcm_ctx{};
         int16_t adpcm_coefs[16]{};
         bool adpcm_coefs_loaded = false;
-        float last_sample[6]{};
+        float sample_history[6][kMaxHistoryTaps]{};
         BiquadState bq_state[6][2]{};
     };
 
@@ -161,11 +178,14 @@ private:
     struct SinkSlot {
         uint8_t type = 0;
         bool in_use = false;
+        uint64_t address = 0;
         uint32_t size = 0;
         uint32_t input_count = 0;
         uint32_t sample_count = 0;
+        int8_t inputs[6]{0, 1, 2, 3, 4, 5};
         uint32_t current_pos = 0;
         uint32_t last_pos = 0;
+        uint32_t last_pos2 = 0;
     };
 
     std::vector<VoiceSlot> voices_;
@@ -205,6 +225,8 @@ public:
                       uint32_t* out_bytes_consumed, uint32_t* out_samples_per_ch);
 
     uint64_t TotalPacketsDecoded() const { return total_packets_; }
+    bool CaptureSnapshot(state::HwOpusSnapshot& out) const;
+    bool RestoreSnapshot(const state::HwOpusSnapshot& in);
 
 private:
     struct Entry {
@@ -212,10 +234,20 @@ private:
         bool is_multistream = false;
         uint32_t sample_rate = 48000u;
         uint32_t channel_count = 2u;
+        uint32_t streams = 1u;
+        uint32_t coupled_streams = 0u;
+        uint8_t mapping[255]{};
         void* handle = nullptr;
+        bool history_valid = true;
+        bool began_with_reset = false;
+        uint32_t history_packets = 0;
+        std::vector<uint8_t> history;
     };
+    void ClearHistory(Entry& entry);
     std::vector<Entry> entries_;
     uint64_t total_packets_ = 0;
+    size_t history_bytes_ = 0;
+    uint32_t history_packets_ = 0;
 };
 
 } // namespace mariachii::audio

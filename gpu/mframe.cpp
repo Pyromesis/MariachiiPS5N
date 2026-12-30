@@ -16,6 +16,54 @@
 
 namespace mariachii::gpu {
 
+bool ValidateStage1Snapshot(const MframeStage1Snapshot& s) {
+    if ((s.version != 1 && s.version != s.kVersion) ||
+        s.channels.size() > s.kMaxChannels || s.cur_channel >= s.channels.size() ||
+        s.mme_code_ram.size() > s.kMaxMmeWords || s.compute_mme_code_ram.size() > s.kMaxMmeWords ||
+        s.msaa_surfaces.size() > s.kMaxMsaaSlots || s.recent_rts.size() > s.kMaxRecentRtSlots ||
+        s.sem_entries.size() > s.kMaxSemEntries || s.qmd_entries.size() > s.kMaxQmdEntries ||
+        (s.version == 1 && !s.qmd_entries.empty())) return false;
+    for (size_t i = 0; i < s.channels.size(); ++i) {
+        for (size_t j = 0; j < i; ++j) {
+            if (s.channels[i].id == s.channels[j].id) return false;
+        }
+    }
+    for (size_t i = 0; i < s.msaa_surfaces.size(); ++i) {
+        const auto& m = s.msaa_surfaces[i];
+        if (!m.va && !(m.log2_x | m.log2_y)) continue; // Retired ring slot
+        if (m.va < 0x100000ull || !(m.log2_x | m.log2_y) || m.log2_x >= 32 || m.log2_y >= 32)
+            return false;
+        for (size_t j = 0; j < i; ++j)
+            if (s.msaa_surfaces[j].va == m.va) return false;
+    }
+    for (size_t i = 0; i < s.recent_rts.size(); ++i) {
+        const auto& r = s.recent_rts[i];
+        if (r.va < 0x100000ull || r.end_va < r.va) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (s.recent_rts[j].va == r.va) return false;
+    }
+    // Hash slots are not serialized. Each address must have exactly one value
+    // before rebuilding either table or touching a live channel.
+    std::vector<uint64_t> addresses;
+    auto unique = [&](const auto& entries) {
+        addresses.clear();
+        addresses.reserve(entries.size());
+        for (const auto& e : entries) addresses.push_back(e.addr);
+        std::sort(addresses.begin(), addresses.end());
+        return std::adjacent_find(addresses.begin(), addresses.end()) == addresses.end();
+    };
+    for (const auto& e : s.sem_entries) {
+        if (!e.addr || (e.flags != 1 && e.flags != 2)) return false;
+    }
+    for (const auto& q : s.qmd_entries) {
+        if (q.addr < 0x100000ull || (q.addr & 255u) || q.loaded > 1 || q.scheduled != q.loaded ||
+            q.completed > q.loaded || q.waited_on_dep > 1 || q.reserved ||
+            ((!q.loaded || q.completed) ? q.deps != 0 : (q.deps < 0 || q.deferred != 0)))
+            return false;
+    }
+    return unique(s.sem_entries) && unique(s.qmd_entries);
+}
+
 namespace {
 
 // v1-v3 and early v4 stored padding at PassBatch byte 20.
@@ -23,6 +71,7 @@ constexpr uint32_t kHasRtLayerStride = 1u << 31;
 constexpr uint32_t kHasF2iMode = 1u << 30;
 constexpr uint32_t kHasTessInfo = 1u << 29;
 constexpr uint32_t kHasTicTscSnaps = 1u << 27;
+constexpr uint32_t kHasMsaaSamples = 1u << 25;
 
 struct MframeTicTscHeader {
     uint32_t tic_bytes_len = 0u;
@@ -290,6 +339,7 @@ void UnpackDrawResourcesV1(const MframeDrawResourcesV1& in, uint32_t di,
     dr.indirect_max_draws = 1u;
     dr.indirect_stride = 0u;
     dr.indirect_count_in_ssbo = 0u;
+    dr.indexed_mv = 0u;
     dr.ib_limit_bytes = in.ib_limit_bytes;
     bool any_vb_lim = false;
     for (uint32_t s = 0; s < 8u; ++s) {
@@ -665,6 +715,7 @@ void UnpackDrawResourcesV2(const MframeDrawResourcesV2& in, uint32_t di,
     dr.indirect_max_draws = 1u;
     dr.indirect_stride = 0u;
     dr.indirect_count_in_ssbo = 0u;
+    dr.indexed_mv = 0u;
     dr.ib_limit_bytes = in.ib_limit_bytes;
     bool any_vb_lim = false;
     for (uint32_t s = 0; s < kMaxVbStreams; ++s) {
@@ -837,7 +888,16 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
 
     if (in.gpu_copies) {
         for (const auto& copy : *in.gpu_copies) {
-            if (copy.kind == GpuCopyKind::DmaBufferCopy) add_gpu_range(copy.src_va, copy.copy_bytes);
+            if (copy.kind == GpuCopyKind::DmaBufferCopy) {
+                add_gpu_range(copy.src_va, copy.copy_bytes);
+            } else if (copy.skip_cpu_copy == 0u && copy.dst_va >= 0x100000ull &&
+                       copy.dst_w > 0u && copy.dst_h > 0u) {
+                const uint64_t bpp = (copy.bpp > 0u) ? copy.bpp : 4ull;
+                const uint64_t dst_bytes = static_cast<uint64_t>(copy.dst_w) * copy.dst_h * bpp;
+                if (dst_bytes > 0ull && dst_bytes <= (256ull << 10)) {
+                    add_gpu_range(copy.dst_va, dst_bytes);
+                }
+            }
         }
     }
     auto add_texture = [&](uint64_t va, uint64_t bytes) {
@@ -875,6 +935,16 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
     std::vector<uint64_t> sorted_pages(page_set.begin(), page_set.end());
     std::sort(sorted_pages.begin(), sorted_pages.end());
 
+    size_t missing_pages = 0;
+    const auto unavailable = [&](size_t first, size_t end) {
+        flags |= kMframeSnapshotReadFailed;
+        missing_pages += end - first;
+        // Force the next good snapshot to resend these pages. This also
+        // covers a failure on the second read, after selecting the delta.
+        if (in.delta_page_hashes) {
+            for (size_t p = first; p < end; ++p) in.delta_page_hashes->erase(sorted_pages[p]);
+        }
+    };
     // For multi-frame `.mseq` delta frames, emit only 4 KiB pages that are new or changed since the
     // previous frame in the sequence while recording every emitted page's hash for subsequent frames.
     if (in.delta_page_hashes != nullptr && !sorted_pages.empty()) {
@@ -888,7 +958,11 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
                    (sorted_pages[end] >> 16) == (start >> 16)) ++end;
             const uint8_t* src = in.fastmem_base + start;
             if (in.read_guest) src = in.read_guest(src, (end - i) * 4096, hscratch.data(), in.translate_user);
-            if (!src) return false;
+            if (!src) {
+                unavailable(i, end);
+                i = end;
+                continue;
+            }
             for (; i < end; ++i) {
                 const uint64_t va = sorted_pages[i];
                 const uint64_t h = MframeChecksum(src + (va - start), 4096u);
@@ -944,14 +1018,16 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
         }
     }
     if (in.extended) {
-        if (hdr.ssbo_patch_count > 327680 || flags) return false;
+        if (hdr.ssbo_patch_count > 327680 || (flags & ~kMframeSnapshotReadFailed)) return false;
         hdr.version = 4;
     }
     const bool has_tic_tsc = (in.tic_tsc_snaps != nullptr && !in.tic_tsc_snaps->Empty());
-    hdr.flags = flags | kMframeDrawResourcesV2 | (in.extended ? (kHasRtLayerStride | kHasF2iMode) : 0u) |
+    hdr.flags = flags | kMframeDrawResourcesV2 | kHasMsaaSamples | (in.extended ? (kHasRtLayerStride | kHasF2iMode) : 0u) |
                 (!tess_recs.empty() ? kHasTessInfo : 0u) |
                 (has_tic_tsc ? kHasTicTscSnaps : 0u) |
-                (in.is_delta_frame ? kMframeDeltaFrame : 0u);
+                (in.is_delta_frame ? kMframeDeltaFrame : 0u) |
+                (in.open_source_driver ? kMframeOpenSourceDriver : 0u) |
+                (in.had_midframe_flush ? kMframeMidframeSplit : 0u);
     MframeTail tail{};
     if (in.inline_data) tail.inline_bytes = static_cast<uint32_t>(in.inline_data->size());
     if (in.occ.spans) tail.span_count = static_cast<uint32_t>(in.occ.spans->size());
@@ -1051,7 +1127,18 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
                (sorted_pages[end] >> 16) == (start >> 16)) ++end;
         const uint8_t* src = in.fastmem_base + start;
         if (in.read_guest) src = in.read_guest(src, (end - i) * 4096, scratch.data(), in.translate_user);
-        if (!src) { zok = false; break; }
+        if (!src) {
+            unavailable(i, end);
+            // Keep the pledged stream size without exposing stale scratch
+            // contents or producing a valid page record for unreadable data.
+            static constexpr uint8_t padding[4096]{};
+            for (; i < end; ++i) {
+                const MframePageRecord hole{sorted_pages[i] | MframePageRecord::kUnavailable};
+                put(&hole, sizeof(hole), ZSTD_e_continue);
+                put(padding, sizeof(padding), ZSTD_e_continue);
+            }
+            continue;
+        }
         for (; i < end; ++i) {
             MframePageRecord pr{sorted_pages[i]};
             put(&pr, sizeof(pr), ZSTD_e_continue);
@@ -1106,6 +1193,7 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
         return false;
     }
     if (in.send_chunk) out_zstd->clear();
+    if (missing_pages) platform::Log("mframe: incomplete snapshot, %zu unreadable pages", missing_pages);
     const double ms = static_cast<double>(platform::NowNs() - t0) / 1e6;
     platform::Log("mframe: captured f%llu (%u passes, %u draws, %u pages, %zu KiB ubo) -> raw=%.1f MiB zstd=%.1f MiB in %.1f ms",
                   static_cast<unsigned long long>(hdr.frame_num), hdr.pass_count, hdr.draw_count,
@@ -1152,6 +1240,10 @@ static bool LoadCore(const uint8_t* data, size_t size, MframeData* out, bool ext
     if (has_dres_v2) out->hdr.flags &= ~kMframeDrawResourcesV2;
     out->is_delta_frame = (h.flags & kMframeDeltaFrame) != 0u;
     if (out->is_delta_frame) out->hdr.flags &= ~kMframeDeltaFrame;
+    out->open_source_driver = (h.flags & kMframeOpenSourceDriver) != 0u;
+    if (out->open_source_driver) out->hdr.flags &= ~kMframeOpenSourceDriver;
+    out->had_midframe_flush = (h.flags & kMframeMidframeSplit) != 0u;
+    if (out->had_midframe_flush) out->hdr.flags &= ~kMframeMidframeSplit;
     std::vector<MframeDrawResourcesV1> raw_dres_v1;
     std::vector<MframeDrawResourcesV2> raw_dres_v2;
     const bool read_dres_ok = read_array(out->passes, h.pass_count) &&
@@ -1161,10 +1253,24 @@ static bool LoadCore(const uint8_t* data, size_t size, MframeData* out, bool ext
     if (!read_dres_ok || !read_array(out->computes, h.comp_count) ||
         !read_array(out->gpu_copies, h.copy_count) || !read_array(out->gmmu_maps, h.gmmu_count) ||
         !read_array(out->ubo_slice, h.ubo_slice_bytes) || !read_array(out->pages, h.page_count)) return false;
+    const auto first_hole = std::remove_if(out->pages.begin(), out->pages.end(), [](const auto& page) {
+        return (page.cpu_va & MframePageRecord::kUnavailable) != 0;
+    });
+    if (first_hole != out->pages.end()) {
+        out->pages.erase(first_hole, out->pages.end());
+        out->hdr.page_count = static_cast<uint32_t>(out->pages.size());
+        out->hdr.flags |= kMframeSnapshotReadFailed;
+    }
     if (!extended || !(h.flags & kHasRtLayerStride)) {
         for (auto& pass : out->passes) pass.rt_layer_stride = 0;
     } else {
         out->hdr.flags &= ~kHasRtLayerStride;
+    }
+    if (!(h.flags & kHasMsaaSamples)) {
+        // Legacy captures stored uninitialized struct padding at PassBatch::msaa_samples.
+        for (auto& pass : out->passes) pass.msaa_samples = 1u;
+    } else {
+        out->hdr.flags &= ~kHasMsaaSamples;
     }
     if (!extended || !(h.flags & kHasF2iMode)) {
         if (has_dres_v2) {
@@ -1300,7 +1406,7 @@ constexpr size_t kStreamLimit = 20ull << 30; // bounded decoder for the 16 GiB g
 constexpr size_t kMaxRecord = 16u << 20;
 constexpr size_t kMaxStage1Record = 64u << 20;
 constexpr uint32_t kBindingSourceVersion = 1;
-constexpr uint32_t kStage1SectionVersion = 1;
+constexpr uint32_t kStage1SectionVersion = MframeStage1Snapshot::kVersion;
 constexpr size_t kReferencePixels = 1920u * 1080u;
 struct Stage1WireHeader {
     uint32_t version = kStage1SectionVersion;
@@ -1335,10 +1441,7 @@ bool SerializeStage1Data(const MframeStage1Data& s1, std::vector<uint8_t>& out) 
     out.clear();
     if (s1.Empty()) return true;
     const auto& snap = s1.snapshot;
-    if (snap.channels.size() > 16u || snap.mme_code_ram.size() > 0x100000u ||
-        snap.compute_mme_code_ram.size() > 0x100000u || snap.sem_entries.size() > 16384u ||
-        snap.msaa_surfaces.size() > 256u || snap.recent_rts.size() > 256u ||
-        s1.pushbufs.size() > 262144u) {
+    if (!ValidateStage1Snapshot(snap) || s1.pushbufs.size() > 262144u) {
         return false;
     }
     size_t total = sizeof(Stage1WireHeader) +
@@ -1346,14 +1449,15 @@ bool SerializeStage1Data(const MframeStage1Data& s1, std::vector<uint8_t>& out) 
                    snap.compute_mme_code_ram.size() * sizeof(uint32_t) +
                    snap.channels.size() * sizeof(MframeStage1Channel) +
                    snap.sem_entries.size() * sizeof(MframeStage1Sem) +
+                   sizeof(uint32_t) + snap.qmd_entries.size() * sizeof(MframeStage1Qmd) +
                    snap.msaa_surfaces.size() * sizeof(MframeStage1Msaa) +
                    snap.recent_rts.size() * sizeof(MframeStage1RecentRt);
+    if (total > kMaxStage1Record) return false;
     for (const auto& pb : s1.pushbufs) {
         const size_t need = sizeof(Stage1PushbufWireHeader) + pb.words.size() * sizeof(uint32_t);
         if (need > kMaxStage1Record - total) return false;
         total += need;
     }
-    if (total > kMaxStage1Record) return false;
     out.resize(total);
     size_t pos = 0;
     auto write = [&](const void* src, size_t n) {
@@ -1381,6 +1485,9 @@ bool SerializeStage1Data(const MframeStage1Data& s1, std::vector<uint8_t>& out) 
     write(snap.sem_entries.data(), snap.sem_entries.size() * sizeof(MframeStage1Sem));
     write(snap.msaa_surfaces.data(), snap.msaa_surfaces.size() * sizeof(MframeStage1Msaa));
     write(snap.recent_rts.data(), snap.recent_rts.size() * sizeof(MframeStage1RecentRt));
+    const uint32_t qmd_count = static_cast<uint32_t>(snap.qmd_entries.size());
+    write(&qmd_count, sizeof(qmd_count));
+    write(snap.qmd_entries.data(), snap.qmd_entries.size() * sizeof(MframeStage1Qmd));
     for (const auto& pb : s1.pushbufs) {
         Stage1PushbufWireHeader ph{};
         ph.channel_id = pb.channel_id;
@@ -1392,14 +1499,17 @@ bool SerializeStage1Data(const MframeStage1Data& s1, std::vector<uint8_t>& out) 
     }
     return pos == total;
 }
-bool DeserializeStage1Data(const uint8_t* raw, size_t size, MframeStage1Data* out) {
+bool DeserializeStage1Data(const uint8_t* raw, size_t size, uint32_t version, MframeStage1Data* out) {
     if (!raw || !out || size < sizeof(Stage1WireHeader)) return false;
     size_t pos = 0;
     Stage1WireHeader hdr{};
-    if (!ReadBytes(raw, size, pos, &hdr, sizeof(hdr)) || hdr.version != kStage1SectionVersion ||
-        hdr.channel_count > 16u || hdr.mme_code_words > 0x100000u ||
-        hdr.compute_mme_code_words > 0x100000u || hdr.sem_count > 16384u ||
-        hdr.msaa_count > 256u || hdr.recent_rt_count > 256u || hdr.pushbuf_count > 262144u) {
+    if (!ReadBytes(raw, size, pos, &hdr, sizeof(hdr)) || hdr.version != version ||
+        hdr.channel_count > MframeStage1Snapshot::kMaxChannels ||
+        hdr.mme_code_words > MframeStage1Snapshot::kMaxMmeWords ||
+        hdr.compute_mme_code_words > MframeStage1Snapshot::kMaxMmeWords ||
+        hdr.sem_count > MframeStage1Snapshot::kMaxSemEntries ||
+        hdr.msaa_count > MframeStage1Snapshot::kMaxMsaaSlots ||
+        hdr.recent_rt_count > MframeStage1Snapshot::kMaxRecentRtSlots || hdr.pushbuf_count > 262144u) {
         return false;
     }
     MframeStage1Data next{};
@@ -1422,6 +1532,13 @@ bool DeserializeStage1Data(const uint8_t* raw, size_t size, MframeStage1Data* ou
         !read_vec(next.snapshot.recent_rts, hdr.recent_rt_count)) {
         return false;
     }
+    if (version >= 2) {
+        uint32_t count = 0;
+        if (!ReadBytes(raw, size, pos, &count, sizeof(count)) ||
+            count > MframeStage1Snapshot::kMaxQmdEntries ||
+            !read_vec(next.snapshot.qmd_entries, count)) return false;
+    }
+    if (!ValidateStage1Snapshot(next.snapshot)) return false;
     next.pushbufs.resize(hdr.pushbuf_count);
     for (uint32_t i = 0; i < hdr.pushbuf_count; ++i) {
         Stage1PushbufWireHeader ph{};
@@ -1685,12 +1802,15 @@ bool ReadStreamAt(const uint8_t* data, size_t size, size_t* in_out_offset, Mfram
         case Stage1: {
             if ((phase != Texture && phase != Output) ||
                 h.metadata != sizeof(kStage1SectionVersion) ||
-                std::memcmp(meta, &kStage1SectionVersion, sizeof(kStage1SectionVersion)) != 0 ||
                 !frame->stage1.Empty()) {
                 return false;
             }
+            uint32_t version = 0;
+            std::memcpy(&version, meta, sizeof(version));
+            if (version != 1 && version != kStage1SectionVersion) return false;
             std::vector<uint8_t> raw_s1;
-            if (!decode(raw_s1) || !DeserializeStage1Data(raw_s1.data(), raw_s1.size(), &frame->stage1)) {
+            if (!decode(raw_s1) ||
+                !DeserializeStage1Data(raw_s1.data(), raw_s1.size(), version, &frame->stage1)) {
                 return false;
             }
             break;

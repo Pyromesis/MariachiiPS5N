@@ -304,17 +304,15 @@ inline int RunFrameGenVkSelfTest(bool sw_llvmpipe) {
         }
     }
 
-    // 1. FrameGenMode::Off must stay zero-overhead passthrough (IsEnabled() == false).
+    // 1. The default manager must stay disabled, even with a valid display.
     if (errs == 0) {
         gpu::FrameGenManager off_mgr;
         gpu::FrameGenManager::InitParams p{};
         p.ctx = &vk;
-        p.mode = ui::FrameGenMode::Off;
-        p.target_fps = 120u;
         p.width = kW;
         p.height = kH;
         std::string err;
-        if (!off_mgr.Init(p, &err) || off_mgr.IsEnabled()) {
+        if (p.mode != gpu::FrameGenMode::Off || !off_mgr.Init(p, &err) || off_mgr.IsEnabled()) {
             std::fprintf(stderr, "framegen-vk-self-test FAIL: Off mode should initialize disabled (%s)\n",
                          err.c_str());
             ++errs;
@@ -327,7 +325,7 @@ inline int RunFrameGenVkSelfTest(bool sw_llvmpipe) {
         gpu::FrameGenManager missing_mgr;
         gpu::FrameGenManager::InitParams p{};
         p.ctx = &vk;
-        p.mode = ui::FrameGenMode::Lsfg4;
+        p.mode = gpu::FrameGenMode::Lsfg4;
         p.target_fps = 120u;
         p.width = kW;
         p.height = kH;
@@ -348,12 +346,12 @@ inline int RunFrameGenVkSelfTest(bool sw_llvmpipe) {
         gpu::FrameGenManager mg;
         gpu::FrameGenManager::InitParams p{};
         p.ctx = &vk;
-        p.mode = ui::FrameGenMode::MihawkGen;
+        p.mode = gpu::FrameGenMode::MihawkGen;
         p.target_fps = 120u;
         p.width = kW;
         p.height = kH;
         std::string err;
-        if (!mg.Init(p, &err) || !mg.IsEnabled() || mg.ActiveMode() != ui::FrameGenMode::MihawkGen) {
+        if (!mg.Init(p, &err) || !mg.IsEnabled() || mg.ActiveMode() != gpu::FrameGenMode::MihawkGen) {
             std::fprintf(stderr, "framegen-vk-self-test FAIL: MihawkGen Init failed: %s\n", err.c_str());
             ++errs;
         } else {
@@ -408,13 +406,13 @@ inline int RunFrameGenVkSelfTest(bool sw_llvmpipe) {
             gpu::FrameGenManager lg;
             gpu::FrameGenManager::InitParams p{};
             p.ctx = &vk;
-            p.mode = ui::FrameGenMode::Lsfg4;
+            p.mode = gpu::FrameGenMode::Lsfg4;
             p.target_fps = 120u;
             p.width = kW;
             p.height = kH;
             p.lsfg4_dll_override = dll;
             std::string err;
-            if (!lg.Init(p, &err) || !lg.IsEnabled() || lg.ActiveMode() != ui::FrameGenMode::Lsfg4) {
+            if (!lg.Init(p, &err) || !lg.IsEnabled() || lg.ActiveMode() != gpu::FrameGenMode::Lsfg4) {
                 std::fprintf(stderr, "framegen-vk-self-test FAIL: LSFG 4 Init failed: %s\n", err.c_str());
                 ++errs;
             } else {

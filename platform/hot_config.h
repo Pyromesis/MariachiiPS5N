@@ -48,9 +48,13 @@ struct alignas(64) HotConfig {
     uint32_t pso_async_promote_ms = 0u;
     uint32_t pso_zero_omission = 1u;
     uint32_t pso_early_compile = 1u;
+    // Tier-0 fast ACO (VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT -> nir_lower_vars_to_ssa +
+    // single-pass radv_optimize_nir_cleanup + skip ACO opt/sched) -> Tier-1 background re-opt.
+    // Cuts cold 145-292 KiB FS compile hitches 3-5x with zero omitted draws (pso_zero_omission=1).
+    uint32_t pso_tier0_fast = 0u;
 
     // W3 JIT
-    uint32_t jit_tier2_enable = 0u;
+    uint32_t jit_tier2_enable = 1u;
     uint32_t jit_tier2_threshold = 256u;
     uint32_t jit_compact_marks = 1u;
     uint32_t jit_leaf_inline = 1u;
@@ -58,8 +62,9 @@ struct alignas(64) HotConfig {
     uint32_t jit_reclaim_high_mib = 320u;
     uint32_t jit_reclaim_low_mib = 192u;
 
-    // W6 Affinities (bitmasks, 0 = leave default)
-    uint64_t aff_guest_mask = 0xfddull;
+    // W6 Affinities (bitmasks, 0 = leave default). Keep CPU 11 (0x800) strictly off guest cores
+    // so Guest Core 5 never collides with prio-384 render_thread_ on CPU 11.
+    uint64_t aff_guest_mask = 0x7ddull;
     uint64_t aff_display_mask = (1ull << 5);
     uint64_t aff_render_mask = (1ull << 11);
     uint64_t aff_workers_mask = (1ull << 9) | (1ull << 7) | (1ull << 3);
@@ -88,6 +93,7 @@ struct alignas(64) HotConfig {
     uint32_t aff_guest_assist_cpu = 1u;
     uint32_t jit_warm_plan = 1u;
     uint32_t spirv_prewarm = 1u;
+    uint32_t radv_elide_l2_barriers = 1u;
 
     // Dev-only PS5 Fat/Slim hardware simulator (0 / 100 = native PS5 Pro; folds out in public builds)
     uint32_t sim_dm_ballast_mib = 0u;
@@ -139,6 +145,7 @@ public:
         return false;
     }
     bool ConsumeAffinityDirty() { return false; }
+    bool HasPending() const noexcept { return false; }
     uint64_t Generation() const { return 0ull; }
     uint64_t AppliedFrame() const { return 0ull; }
     uint32_t RollbackDepth() const { return 0u; }
@@ -216,6 +223,10 @@ public:
         return affinity_dirty_.load(std::memory_order_acquire);
     }
 
+    bool HasPending() const noexcept {
+        return pending_dirty_atomic_.load(std::memory_order_acquire);
+    }
+
     bool StageTransaction(const std::vector<std::pair<std::string, std::string>>& kvs, std::string* err = nullptr) {
         if (kvs.empty()) {
             if (err) *err = "empty transaction";
@@ -234,7 +245,9 @@ public:
             pthread_mutex_unlock(&mtx_);
             return false;
         }
-        PushHistoryLocked(pending_);
+        if (std::memcmp(&candidate, &pending_, sizeof(HotConfig)) != 0) {
+            PushHistoryLocked(pending_);
+        }
         pending_ = candidate;
         pending_dirty_ = true;
         if (aff_touched) pending_affinity_dirty_ = true;
@@ -332,6 +345,7 @@ public:
                k == "dm_pressure_low_mib" || k == "dm_pressure_high_mib" ||
                k == "prefetch_max_units" || k == "rt_retire_grace_frames" ||
                k == "pso_async_promote_ms" || k == "pso_zero_omission" || k == "pso_early_compile" ||
+               k == "pso_tier0_fast" ||
                k == "jit_tier2_enable" || k == "jit_tier2_threshold" || k == "jit_compact_marks" ||
                k == "jit_leaf_inline" || k == "jit_vector_fast" ||
                k == "jit_reclaim_high_mib" || k == "jit_reclaim_low_mib" ||
@@ -346,7 +360,7 @@ public:
                k == "handoff_spin_steps" || k == "guest_wake_yield" || k == "dm_park_under_mib" ||
                k == "scene_residency" ||
                k == "warm_run_units" ||
-               k == "jit_warm_plan" || k == "spirv_prewarm" ||
+               k == "jit_warm_plan" || k == "spirv_prewarm" || k == "radv_elide_l2_barriers" ||
                k == "rescue_slice_us" || k == "sleeper_grace_us" || k == "host_slice_us" ||
                k == "sim_dm_ballast_mib" || k == "sim_gpu_scale_pct";
     }
@@ -448,89 +462,100 @@ public:
         const uint64_t frame = AppliedFrame();
         const uint32_t rb = RollbackDepth();
         const HotRuntimeTelemetry t = TelemetrySnapshot();
+        auto fmt_into = [&](char* dst, size_t cap) -> int {
+            return std::snprintf(
+                dst, cap,
+                "{\"gen\":%llu,\"applied_frame\":%llu,\"rollback_depth\":%u,\"pending\":%u,"
+                "\"params\":{"
+                "\"sync_mode\":%u,\"vtx_static\":%u,\"hle_dp_skip\":%u,\"async_present\":%u,"
+                "\"arb_direct_wake\":%u,\"arb_spin_steps\":%u,\"handoff_spin_steps\":%u,\"guest_wake_yield\":%u,"
+                "\"proportional_sleep_budget\":%u,\"dm_park_under_mib\":%u,\"scene_residency\":%u,\"warm_run_units\":%u,"
+                "\"jit_warm_plan\":%u,\"spirv_prewarm\":%u,\"radv_elide_l2_barriers\":%u,"
+                "\"rescue_slice_us\":%u,\"sleeper_grace_us\":%u,\"host_slice_us\":%u,"
+                "\"readback_event\":%u,\"readback_parallel\":%u,\"readback_preempt\":%u,\"readback_hash_min_kib\":%u,"
+                "\"pacing_headroom_us\":%d,"
+                "\"stage2_chunk_draws\":%u,\"stage2_workers\":%u,\"stage2_spin_mode\":%u,\"probe_compute_sync\":%u,"
+                "\"binding_plan_cache\":%u,\"defer_image_views\":%u,\"stage1_early_prefix\":%u,"
+                "\"tex_vram_soft_mib\":%u,\"tex_vram_hard_mib\":%u,\"tex_vram_cap_mib\":%u,"
+                "\"tex_reap_pace\":%u,\"tex_warm_sources\":%u,\"dm_pressure_low_mib\":%u,\"dm_pressure_high_mib\":%u,"
+                "\"prefetch_max_units\":%u,\"rt_retire_grace_frames\":%u,"
+                "\"pso_async_promote_ms\":%u,\"pso_zero_omission\":%u,\"pso_early_compile\":%u,\"pso_tier0_fast\":%u,"
+                "\"jit_tier2_enable\":%u,\"jit_tier2_threshold\":%u,\"jit_compact_marks\":%u,\"jit_leaf_inline\":%u,\"jit_vector_fast\":%u,"
+                "\"jit_reclaim_high_mib\":%u,\"jit_reclaim_low_mib\":%u,"
+                "\"aff_guest_assist_cpu\":%u,\"aff_guest_mask\":\"0x%llx\",\"aff_display_mask\":\"0x%llx\","
+                "\"aff_render_mask\":\"0x%llx\",\"aff_workers_mask\":\"0x%llx\","
+                "\"aff_audio_mask\":\"0x%llx\","
+                "\"hle_log_level\":%u,\"hle_fs_readahead_kb\":%u,\"hle_audio_latency_ms\":%u,"
+                "\"sim_dm_ballast_mib\":%u,\"sim_gpu_scale_pct\":%u},"
+                "\"telemetry\":{"
+                "\"affinity_applied_gen\":%llu,"
+                "\"jit_invalidate_count\":%llu,\"jit_invalidate_last_scope\":%u,"
+                "\"jit_invalidate_last_epoch\":%llu,\"jit_invalidate_last_freed_bytes\":%llu,"
+                "\"shader_invalidate_count\":%llu,\"shader_invalidate_last_va\":\"0x%llx\","
+                "\"shader_invalidate_last_evicted\":%u,"
+                "\"fs_readahead_hits\":%llu,\"fs_readahead_misses\":%llu,"
+                "\"binding_plan_hits\":%llu,\"binding_plan_bypasses\":%llu,"
+                "\"jit_tier2_promotions\":%llu,\"hle_hook_calls\":%llu,"
+                "\"pacing_adjustments\":%llu,"
+                "\"sim_dm_ballast_actual_mib\":%u,\"sim_gpu_ballast_copies\":%u,"
+                "\"sim_gpu_ballast_actual_us\":%u,\"sim_gpu_ballast_target_us\":%u}}",
+                static_cast<unsigned long long>(gen),
+                static_cast<unsigned long long>(frame),
+                rb,
+                pending_dirty_atomic_.load(std::memory_order_relaxed) ? 1u : 0u,
+                c.sync_mode, c.vtx_static, c.hle_dp_skip, c.async_present,
+                c.arb_direct_wake, c.arb_spin_steps, c.handoff_spin_steps, c.guest_wake_yield,
+                c.proportional_sleep_budget, c.dm_park_under_mib, c.scene_residency, c.warm_run_units,
+                c.jit_warm_plan, c.spirv_prewarm, c.radv_elide_l2_barriers,
+                c.rescue_slice_us, c.sleeper_grace_us, c.host_slice_us,
+                c.readback_event, c.readback_parallel, c.readback_preempt, c.readback_hash_min_kib,
+                c.pacing_headroom_us,
+                c.stage2_chunk_draws, c.stage2_workers, c.stage2_spin_mode, c.probe_compute_sync,
+                c.binding_plan_cache, c.defer_image_views, c.stage1_early_prefix,
+                c.tex_vram_soft_mib, c.tex_vram_hard_mib, c.tex_vram_cap_mib,
+                c.tex_reap_pace, c.tex_warm_sources, c.dm_pressure_low_mib, c.dm_pressure_high_mib,
+                c.prefetch_max_units, c.rt_retire_grace_frames,
+                c.pso_async_promote_ms, c.pso_zero_omission, c.pso_early_compile, c.pso_tier0_fast,
+                c.jit_tier2_enable, c.jit_tier2_threshold, c.jit_compact_marks, c.jit_leaf_inline, c.jit_vector_fast,
+                c.jit_reclaim_high_mib, c.jit_reclaim_low_mib,
+                c.aff_guest_assist_cpu, static_cast<unsigned long long>(c.aff_guest_mask),
+                static_cast<unsigned long long>(c.aff_display_mask),
+                static_cast<unsigned long long>(c.aff_render_mask),
+                static_cast<unsigned long long>(c.aff_workers_mask),
+                static_cast<unsigned long long>(c.aff_audio_mask),
+                c.hle_log_level, c.hle_fs_readahead_kb, c.hle_audio_latency_ms,
+                c.sim_dm_ballast_mib, c.sim_gpu_scale_pct,
+                static_cast<unsigned long long>(t.affinity_applied_gen),
+                static_cast<unsigned long long>(t.jit_invalidate_count),
+                t.jit_invalidate_last_scope,
+                static_cast<unsigned long long>(t.jit_invalidate_last_epoch),
+                static_cast<unsigned long long>(t.jit_invalidate_last_freed_bytes),
+                static_cast<unsigned long long>(t.shader_invalidate_count),
+                static_cast<unsigned long long>(t.shader_invalidate_last_va),
+                t.shader_invalidate_last_evicted,
+                static_cast<unsigned long long>(t.fs_readahead_hits),
+                static_cast<unsigned long long>(t.fs_readahead_misses),
+                static_cast<unsigned long long>(t.binding_plan_hits),
+                static_cast<unsigned long long>(t.binding_plan_bypasses),
+                static_cast<unsigned long long>(t.jit_tier2_promotions),
+                static_cast<unsigned long long>(t.hle_hook_calls),
+                static_cast<unsigned long long>(t.pacing_adjustments),
+                t.sim_dm_ballast_actual_mib,
+                t.sim_gpu_ballast_copies,
+                t.sim_gpu_ballast_actual_us,
+                t.sim_gpu_ballast_target_us);
+        };
         char buf[4096];
-        std::snprintf(
-            buf, sizeof(buf),
-            "{\"gen\":%llu,\"applied_frame\":%llu,\"rollback_depth\":%u,\"pending\":%u,"
-            "\"params\":{"
-            "\"sync_mode\":%u,\"vtx_static\":%u,\"hle_dp_skip\":%u,\"async_present\":%u,"
-            "\"arb_direct_wake\":%u,\"arb_spin_steps\":%u,\"handoff_spin_steps\":%u,\"guest_wake_yield\":%u,"
-            "\"proportional_sleep_budget\":%u,\"dm_park_under_mib\":%u,\"scene_residency\":%u,\"warm_run_units\":%u,"
-            "\"jit_warm_plan\":%u,\"spirv_prewarm\":%u,"
-            "\"rescue_slice_us\":%u,\"sleeper_grace_us\":%u,\"host_slice_us\":%u,"
-            "\"readback_event\":%u,\"readback_parallel\":%u,\"readback_preempt\":%u,\"readback_hash_min_kib\":%u,"
-            "\"pacing_headroom_us\":%d,"
-            "\"stage2_chunk_draws\":%u,\"stage2_workers\":%u,\"stage2_spin_mode\":%u,\"probe_compute_sync\":%u,"
-            "\"binding_plan_cache\":%u,\"defer_image_views\":%u,\"stage1_early_prefix\":%u,"
-            "\"tex_vram_soft_mib\":%u,\"tex_vram_hard_mib\":%u,\"tex_vram_cap_mib\":%u,"
-            "\"tex_reap_pace\":%u,\"tex_warm_sources\":%u,\"dm_pressure_low_mib\":%u,\"dm_pressure_high_mib\":%u,"
-            "\"prefetch_max_units\":%u,\"rt_retire_grace_frames\":%u,"
-            "\"pso_async_promote_ms\":%u,\"pso_zero_omission\":%u,\"pso_early_compile\":%u,"
-            "\"jit_tier2_enable\":%u,\"jit_tier2_threshold\":%u,\"jit_compact_marks\":%u,\"jit_leaf_inline\":%u,\"jit_vector_fast\":%u,"
-            "\"jit_reclaim_high_mib\":%u,\"jit_reclaim_low_mib\":%u,"
-            "\"aff_guest_assist_cpu\":%u,\"aff_guest_mask\":\"0x%llx\",\"aff_display_mask\":\"0x%llx\","
-            "\"aff_render_mask\":\"0x%llx\",\"aff_workers_mask\":\"0x%llx\","
-            "\"aff_audio_mask\":\"0x%llx\","
-            "\"hle_log_level\":%u,\"hle_fs_readahead_kb\":%u,\"hle_audio_latency_ms\":%u,"
-            "\"sim_dm_ballast_mib\":%u,\"sim_gpu_scale_pct\":%u},"
-            "\"telemetry\":{"
-            "\"affinity_applied_gen\":%llu,"
-            "\"jit_invalidate_count\":%llu,\"jit_invalidate_last_scope\":%u,"
-            "\"jit_invalidate_last_epoch\":%llu,\"jit_invalidate_last_freed_bytes\":%llu,"
-            "\"shader_invalidate_count\":%llu,\"shader_invalidate_last_va\":\"0x%llx\","
-            "\"shader_invalidate_last_evicted\":%u,"
-            "\"fs_readahead_hits\":%llu,\"fs_readahead_misses\":%llu,"
-            "\"binding_plan_hits\":%llu,\"binding_plan_bypasses\":%llu,"
-            "\"jit_tier2_promotions\":%llu,\"hle_hook_calls\":%llu,"
-            "\"pacing_adjustments\":%llu,"
-            "\"sim_dm_ballast_actual_mib\":%u,\"sim_gpu_ballast_copies\":%u,"
-            "\"sim_gpu_ballast_actual_us\":%u,\"sim_gpu_ballast_target_us\":%u}}",
-            static_cast<unsigned long long>(gen),
-            static_cast<unsigned long long>(frame),
-            rb,
-            pending_dirty_atomic_.load(std::memory_order_relaxed) ? 1u : 0u,
-            c.sync_mode, c.vtx_static, c.hle_dp_skip, c.async_present,
-            c.arb_direct_wake, c.arb_spin_steps, c.handoff_spin_steps, c.guest_wake_yield,
-            c.proportional_sleep_budget, c.dm_park_under_mib, c.scene_residency, c.warm_run_units,
-            c.jit_warm_plan, c.spirv_prewarm,
-            c.rescue_slice_us, c.sleeper_grace_us, c.host_slice_us,
-            c.readback_event, c.readback_parallel, c.readback_preempt, c.readback_hash_min_kib,
-            c.pacing_headroom_us,
-            c.stage2_chunk_draws, c.stage2_workers, c.stage2_spin_mode, c.probe_compute_sync,
-            c.binding_plan_cache, c.defer_image_views, c.stage1_early_prefix,
-            c.tex_vram_soft_mib, c.tex_vram_hard_mib, c.tex_vram_cap_mib,
-            c.tex_reap_pace, c.tex_warm_sources, c.dm_pressure_low_mib, c.dm_pressure_high_mib,
-            c.prefetch_max_units, c.rt_retire_grace_frames,
-            c.pso_async_promote_ms, c.pso_zero_omission, c.pso_early_compile,
-            c.jit_tier2_enable, c.jit_tier2_threshold, c.jit_compact_marks, c.jit_leaf_inline, c.jit_vector_fast,
-            c.jit_reclaim_high_mib, c.jit_reclaim_low_mib,
-            c.aff_guest_assist_cpu, static_cast<unsigned long long>(c.aff_guest_mask),
-            static_cast<unsigned long long>(c.aff_display_mask),
-            static_cast<unsigned long long>(c.aff_render_mask),
-            static_cast<unsigned long long>(c.aff_workers_mask),
-            static_cast<unsigned long long>(c.aff_audio_mask),
-            c.hle_log_level, c.hle_fs_readahead_kb, c.hle_audio_latency_ms,
-            c.sim_dm_ballast_mib, c.sim_gpu_scale_pct,
-            static_cast<unsigned long long>(t.affinity_applied_gen),
-            static_cast<unsigned long long>(t.jit_invalidate_count),
-            t.jit_invalidate_last_scope,
-            static_cast<unsigned long long>(t.jit_invalidate_last_epoch),
-            static_cast<unsigned long long>(t.jit_invalidate_last_freed_bytes),
-            static_cast<unsigned long long>(t.shader_invalidate_count),
-            static_cast<unsigned long long>(t.shader_invalidate_last_va),
-            t.shader_invalidate_last_evicted,
-            static_cast<unsigned long long>(t.fs_readahead_hits),
-            static_cast<unsigned long long>(t.fs_readahead_misses),
-            static_cast<unsigned long long>(t.binding_plan_hits),
-            static_cast<unsigned long long>(t.binding_plan_bypasses),
-            static_cast<unsigned long long>(t.jit_tier2_promotions),
-            static_cast<unsigned long long>(t.hle_hook_calls),
-            static_cast<unsigned long long>(t.pacing_adjustments),
-            t.sim_dm_ballast_actual_mib,
-            t.sim_gpu_ballast_copies,
-            t.sim_gpu_ballast_actual_us,
-            t.sim_gpu_ballast_target_us);
-        return std::string(buf);
+        const int written = fmt_into(buf, sizeof(buf));
+        if (written < 0) return "{}";
+        if (static_cast<size_t>(written) < sizeof(buf)) {
+            return std::string(buf, static_cast<size_t>(written));
+        }
+        std::string out(static_cast<size_t>(written) + 1u, '\0');
+        const int written2 = fmt_into(out.data(), out.size());
+        if (written2 < 0) return "{}";
+        out.resize(static_cast<size_t>(written2));
+        return out;
     }
 
 private:
@@ -605,6 +630,7 @@ private:
         if (k == "warm_run_units") return ParseU32(v, 1u, 32u, &c.warm_run_units, err, k.c_str());
         if (k == "jit_warm_plan") return ParseU32(v, 0u, 1u, &c.jit_warm_plan, err, k.c_str());
         if (k == "spirv_prewarm") return ParseU32(v, 0u, 1u, &c.spirv_prewarm, err, k.c_str());
+        if (k == "radv_elide_l2_barriers") return ParseU32(v, 0u, 1u, &c.radv_elide_l2_barriers, err, k.c_str());
         if (k == "rescue_slice_us") return ParseU32(v, 0u, 2000u, &c.rescue_slice_us, err, k.c_str());
         if (k == "sleeper_grace_us") return ParseU32(v, 0u, 2000u, &c.sleeper_grace_us, err, k.c_str());
         if (k == "host_slice_us") return ParseU32(v, 0u, 16'667u, &c.host_slice_us, err, k.c_str());
@@ -639,6 +665,7 @@ private:
         if (k == "pso_async_promote_ms") return ParseU32(v, 0u, 200u, &c.pso_async_promote_ms, err, k.c_str());
         if (k == "pso_zero_omission") return ParseU32(v, 0u, 1u, &c.pso_zero_omission, err, k.c_str());
         if (k == "pso_early_compile") return ParseU32(v, 0u, 1u, &c.pso_early_compile, err, k.c_str());
+        if (k == "pso_tier0_fast") return ParseU32(v, 0u, 1u, &c.pso_tier0_fast, err, k.c_str());
 
         if (k == "jit_tier2_enable") return ParseU32(v, 0u, 1u, &c.jit_tier2_enable, err, k.c_str());
         if (k == "jit_tier2_threshold") return ParseU32(v, 16u, 65536u, &c.jit_tier2_threshold, err, k.c_str());

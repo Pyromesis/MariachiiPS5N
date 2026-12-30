@@ -16,14 +16,15 @@ When a regression (missing geometry, ground streaks, periodic flicker, stutter, 
 
 ## 2. Zero-Pollution Out-of-Tree Bisect Worktree
 
-Create a throwaway worktree under `/tmp/` with symlinks to sibling open-source companion repos (`PS5_Lichii` and `PS5_Vulkan`) so `./tools/build.sh` works out of the box with Ninja incremental builds (~5–12 s per step):
+Create a throwaway worktree under `/tmp/` with symlinks to sibling open-source companion directories (`PS5_Mariachii_deps` and `PS5_Vulkan`) so `./tools/build.sh` works out of the box with Ninja incremental builds (~5–12 s per step):
 
 ```bash
+WORKSPACE=/path/to/PS5_Homebrews
 mkdir -p /tmp/bisect_work
-ln -sfn /home/cachyos/Desktop/PS5_Homebrews/PS5_Lichii /tmp/bisect_work/PS5_Lichii
-ln -sfn /home/cachyos/Desktop/PS5_Homebrews/PS5_Vulkan /tmp/bisect_work/PS5_Vulkan
+ln -sfn "$WORKSPACE/PS5_Mariachii_deps" /tmp/bisect_work/PS5_Mariachii_deps
+ln -sfn "$WORKSPACE/PS5_Vulkan" /tmp/bisect_work/PS5_Vulkan
 
-cd /home/cachyos/Desktop/PS5_Homebrews/PS5_Mariachii
+cd "$WORKSPACE/PS5_Mariachii"
 git worktree add --detach /tmp/bisect_work/wt <GOOD_SHA>
 ```
 
@@ -32,14 +33,14 @@ Build and deploy from the worktree with `PS5_PGO=off` for fast iteration:
 ```bash
 cd /tmp/bisect_work/wt
 PS5_PGO=off ./tools/build.sh
-PS5_HOST=192.168.50.115 python3 /home/cachyos/Desktop/PS5_Homebrews/PS5_Vulkan/tools/deploy-title-folder.py \
+PS5_HOST=192.0.2.1 python3 "$WORKSPACE/PS5_Vulkan/tools/deploy-title-folder.py" \
     --always eboot.bin dist/PPSA99021
 ```
 
 When finished, always clean up both the worktree and `/tmp/bisect_work`:
 
 ```bash
-cd /home/cachyos/Desktop/PS5_Homebrews/PS5_Mariachii
+cd "$WORKSPACE/PS5_Mariachii"
 git worktree remove --force /tmp/bisect_work/wt
 git worktree prune
 rm -rf /tmp/bisect_work

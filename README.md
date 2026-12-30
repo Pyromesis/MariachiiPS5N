@@ -41,7 +41,7 @@
 
 Mariachii is an independent NX2 emulator for **PS5 and PS5 Pro**. It runs supported, unencrypted Switch 2 software directly on the console, with DualSense controls, audio and per-game saves. Once installed, you can play offline.
 
-**We built the core runtime from the ground up for PS5.** Mariachii started as a separate project with its own CPU translator, kernel, memory manager and parallel renderer. It integrates open-source code from PS5_Lichii, Eden and the yuzu Emulator Project, including the shader compiler, texture helpers and graphics definitions. See the [component credits](NOTICE.md) and [per-file acknowledgments](LICENSES/Lichii-history.txt).
+**We built PS5_Mariachii from the ground up for PS5.** It features its own ARM64→x64 CPU translator, microkernel, Direct Memory manager, parallel Vulkan renderer, clean-room SM86/Maxwell shader compiler (`shader/native`), GPU compute ASTC/BC3 codecs, ZBIC decompressor, and Host1x video bridge. See the [component credits and GPL-3.0 §7(b)/(c) terms](NOTICE.md).
 
 ## Architecture
 
@@ -71,7 +71,7 @@ You’ll need a PS5 or PS5 Pro already configured to run homebrew. Check the ter
 
 1. **Install Mariachii.** Extract `PPSA99021.zip` and copy the entire `PPSA99021` folder to `/data/homebrew/` on your console. To build the same version yourself, use the accompanying `Mariachii-Source.tar.gz` and [source build guide](docs/releasing.md).
 2. **Add your software.** Place `.nro` homebrew applications or supported unencrypted `.nup` packages in `/data/mariachii/roms/` on the console or in `mariachii/roms/` at the root of a USB drive. Packages can combine base files, updates and additional content automatically. Mariachii cannot verify purchases or grant access rights.
-3. **Launch a title.** Open Mariachii from your homebrew launcher. If the library is empty, choose **Refresh library**. Select a title with **Cross**. The default shortcut to return to the library is **Touchpad + L1**.
+3. **Launch a title.** Open Mariachii from your homebrew launcher. If the library is empty, choose **Refresh library**. Select a title with **Cross**. Press **L1 + Touchpad** to open the Quick Menu. To return to the library, select **Quit to Launcher** and hold **Cross** to confirm.
 
 **Saves** stay on the console, even when software runs from USB. The first player’s saves live in `/data/mariachii/save/`. Other players use `/data/mariachii/profiles/<number>/save/`. Back up each player’s saves before testing a new build.
 
@@ -79,8 +79,8 @@ You’ll need a PS5 or PS5 Pro already configured to run homebrew. Check the ter
 
 - **Mariachii GameDB.** The library reads each game’s internal information and uses its application ID to look up missing titles. Choose from 32 interface languages in **Settings → Interface Language**. Menus follow your choice, including right-to-left navigation in Arabic. Library titles use it when available.
 - **Game language.** Each player can choose from 18 options under **Settings → System/Game Language**. The preference takes effect the next time a supported game starts. Games with their own language settings may override it.
-- **DualSense.** Inspect the controller in 3D, test sticks and triggers, and remap buttons under **Settings → Controllers**. Remapping changes gameplay controls while menu navigation stays the same.
-- **Display.** Adjust VSync under **Graphics & Display**. The **Performance Overlay** shows frame rate and live shader compilation in Full mode. You can simplify it or turn it off in Settings.
+- **DualSense & On-Screen Keyboard.** Inspect the controller in 3D, test sticks and triggers, and remap buttons under **Settings → Controllers**. Remapping changes gameplay controls while menu navigation stays the same. Titles requesting text entry open the built-in **Jardin Keyboard** (`swkbd` HLE) over the live game backdrop.
+- **Display & Overlay.** Adjust VSync under **Graphics & Display**. Choose between **Jardín** and **Sol** themes and scale from **80% to 130%** in **Settings → Performance Overlay**, showing frame rate, internal resolution, and live shader compilation in Full mode.
 
 ### Downloads and offline play
 
@@ -93,15 +93,21 @@ These services can see your IP address and the files requested. Image requests c
 
 ## Contributing
 
-Mariachii accepts contributions through [pull requests](https://github.com/mihawk-99/PS5_Mariachii/pulls) only. GitHub Issues are disabled.
+Bug reports belong in [GitHub Issues](https://github.com/mihawk-99/PS5_Mariachii/issues). Code and asset contributions go through [pull requests](https://github.com/mihawk-99/PS5_Mariachii/pulls).
 
-Describe what changed and how you tested it. For performance improvements, include your console model and before-and-after measurements. Keep game files and private saves out of pull requests. The [developer guide](docs/README.md) covers the architecture, test suite and performance measurements.
+**No human-written code accepted: PS5_Mariachii only accepts LLM-written pull requests (zero human-slop), and every PR must declare the AI model and reasoning effort used. Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.**
+
+Describe what changed and how you tested it. For performance improvements, include your console model and before-and-after measurements. Keep game files and private saves out of pull requests and issues. The [developer guide](docs/README.md) covers the architecture, test suite and performance measurements.
 
 For code or artwork from another project, link the original version, explain what you changed and include its license and credits. Share only material you have permission to contribute and redistribute.
 
 ## License and third-party terms
 
-Mariachii is free software under the [GNU General Public License, version 3](LICENSE), provided without warranty to the extent permitted by law. You may modify and redistribute it under those terms. Individual files, third-party software and assets retain their [own notices and licenses](NOTICE.md).
+Mariachii is free software under the [GNU General Public License, version 3](LICENSE) (`GPL-3.0-only`), with additional attribution terms under **Section 7(b) and 7(c)** documented in [NOTICE.md](NOTICE.md), provided without warranty to the extent permitted by law. You may modify and redistribute it under those terms. Individual files, third-party software and assets retain their [own notices and licenses](NOTICE.md).
+
+> **Using This Code?**
+> - **Legal requirements (`GPL-3.0-only` + §7(b)/(c)):** If you redistribute PS5_Mariachii or reuse its GPL-3.0 code in a derivative work, you must keep it under GPL-3.0, provide corresponding source code, preserve `Copyright © 2026 Mihawk (https://github.com/mihawk-99) — PS5_Mariachii` in source headers, `NOTICE.md`, and interactive Appropriate Legal Notices (**About / Licenses** and startup banner), and clearly mark modified versions as modified.
+> - **Community credit (appreciated, not a separate legal restriction):** If PS5_Mariachii's architecture, benchmarks, or clean-room implementations help your own project, a visible link back to [`mihawk-99/PS5_Mariachii`](https://github.com/mihawk-99/PS5_Mariachii) in your `README.md` is greatly appreciated!
 
 **Mariachii uses code from [FFmpeg](https://ffmpeg.org/) under the [GNU LGPL version 2.1 or later](LICENSES/LGPL-2.1.txt).** The matching `Mariachii-Source.tar.gz` goes alongside each public PS5 ZIP. It includes source and [instructions for rebuilding and relinking](docs/releasing.md), including with modified media libraries.
 

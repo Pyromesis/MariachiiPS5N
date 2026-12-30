@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 layout(location=0) in vec2 uv;
+layout(set=0, binding=1) uniform sampler2D frame;
 layout(location=0) out vec4 result;
 layout(push_constant) uniform Parameters {
     vec4 ground;
@@ -14,5 +15,7 @@ void main() {
     vec2 p = (uv - pc.ground.xy) / pc.ground.zw;
     float shade = exp(-dot(p,p)*3.25);
     vec3 col = mix(lit,night,pc.tone.x);
+    if (pc.tone.y > .5)
+        col = mix(texture(frame,uv).rgb, vec3(.09,.045,.155), .57);
     result = vec4(col*(1.-shade*mix(.205,.69,pc.tone.x)),1.);
 }

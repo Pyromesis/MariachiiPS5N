@@ -11,12 +11,13 @@
 #include <ps5platform/memory.h>
 #ifndef MARIACHII_HOST_BUILD
 #include <ps5platform/libc.h>
-#include <pthread.h>
 #endif
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
+#include <type_traits>
 
 namespace mariachii::platform {
 
@@ -192,11 +193,17 @@ DmBudgetFigures ComputeFreshBudgetFigures() {
     return f;
 }
 
-void ApplyPlacedDelta(DmBudgetFigures* f, uint64_t placed_extra) {
-    if (!f || placed_extra == 0ull) return;
-    f->usage_bytes += placed_extra;
-    if (f->pool_total_bytes > 0ull && f->usage_bytes > f->pool_total_bytes) {
-        f->usage_bytes = f->pool_total_bytes;
+void ApplyTrackedDelta(DmBudgetFigures* f, uint64_t cur_tracked, uint64_t held_tracked) {
+    if (!f || cur_tracked == held_tracked) return;
+    if (cur_tracked > held_tracked) {
+        const uint64_t extra = cur_tracked - held_tracked;
+        f->usage_bytes = (extra <= UINT64_MAX - f->usage_bytes) ? (f->usage_bytes + extra) : UINT64_MAX;
+        if (f->pool_total_bytes > 0ull && f->usage_bytes > f->pool_total_bytes) {
+            f->usage_bytes = f->pool_total_bytes;
+        }
+    } else {
+        const uint64_t freed = held_tracked - cur_tracked;
+        f->usage_bytes = (f->usage_bytes > freed) ? (f->usage_bytes - freed) : 0ull;
     }
     f->free_bytes = (f->pool_total_bytes > f->usage_bytes)
                         ? (f->pool_total_bytes - f->usage_bytes)
@@ -210,22 +217,44 @@ void ApplyPlacedDelta(DmBudgetFigures* f, uint64_t placed_extra) {
         (f->usage_bytes > f->budget_bytes) ? (f->usage_bytes - f->budget_bytes) : 0ull;
 }
 
-struct ThreadSlotHolder {
-    StallSlot* slot = nullptr;
-    ~ThreadSlotHolder() {
-        if (slot) {
-            slot->kind.store(static_cast<uint32_t>(StallWaitKind::None), std::memory_order_release);
-            slot->depth.store(0u, std::memory_order_relaxed);
-            slot->arg.store(0ull, std::memory_order_relaxed);
-            slot->since_ms.store(0ull, std::memory_order_relaxed);
-            slot->name[0].store('\0', std::memory_order_relaxed);
-            slot->occupied.store(0u, std::memory_order_release);
-            slot = nullptr;
-        }
-    }
-};
+pthread_once_t g_stall_key_once = PTHREAD_ONCE_INIT;
+pthread_key_t g_stall_key{};
+std::atomic<uint32_t> g_stall_key_ready{0u};
+std::atomic<uintptr_t> g_stall_tids[kMaxStallSlots]{};
 
-thread_local ThreadSlotHolder g_tls_slot{};
+template <typename T>
+inline uintptr_t TidToUintptr(T self) noexcept {
+    if constexpr (std::is_pointer_v<T>) {
+        return reinterpret_cast<uintptr_t>(self);
+    } else {
+        return static_cast<uintptr_t>(self);
+    }
+}
+
+uintptr_t CurrentThreadTid() noexcept {
+    return TidToUintptr(pthread_self());
+}
+
+void ReleaseThreadSlot(void* arg) {
+    auto* slot = static_cast<StallSlot*>(arg);
+    if (!slot) return;
+    const ptrdiff_t idx = slot - g_stall_slots;
+    if (idx >= 0 && static_cast<uint32_t>(idx) < kMaxStallSlots) {
+        g_stall_tids[idx].store(0u, std::memory_order_release);
+    }
+    slot->kind.store(static_cast<uint32_t>(StallWaitKind::None), std::memory_order_release);
+    slot->depth.store(0u, std::memory_order_relaxed);
+    slot->arg.store(0ull, std::memory_order_relaxed);
+    slot->since_ms.store(0ull, std::memory_order_relaxed);
+    slot->name[0].store('\0', std::memory_order_relaxed);
+    slot->occupied.store(0u, std::memory_order_release);
+}
+
+void CreateStallKey() {
+    if (pthread_key_create(&g_stall_key, &ReleaseThreadSlot) == 0) {
+        g_stall_key_ready.store(1u, std::memory_order_release);
+    }
+}
 
 } // namespace
 
@@ -245,7 +274,7 @@ struct DirectSite {
 static_assert(std::atomic<uint8_t>::is_always_lock_free);
 std::atomic<uint8_t> g_owner[kDmPages]{};
 DirectSite g_direct_sites[kSites]{};
-std::atomic<uint64_t> g_direct_live{}, g_direct_peak{}, g_direct_faults{};
+std::atomic<uint64_t> g_direct_live{}, g_direct_peak{}, g_direct_faults{}, g_site_overflows{};
 std::atomic<uint64_t> g_gpu_pending{};
 std::atomic<uint64_t> g_image_queries{}, g_image_fallbacks{}, g_image_query_ns{};
 std::atomic<uint64_t> g_image_reclaims{}, g_image_denials{}, g_image_reclaim_ns{};
@@ -269,7 +298,7 @@ void RecordAllocation(int64_t base, size_t bytes, uintptr_t pc) {
     }
     if (key == kSites) {
         key = 0;
-        g_direct_faults.fetch_add(1, std::memory_order_relaxed);
+        g_site_overflows.fetch_add(1, std::memory_order_relaxed);
     }
     const size_t first = static_cast<size_t>(base) / kDmPage;
     for (size_t i = 0; i < bytes / kDmPage; ++i) g_owner[first + i].store(key, std::memory_order_relaxed);
@@ -625,7 +654,7 @@ DmBudgetFigures QueryDmBudget(uint64_t frame_id) {
             DmBudgetFigures snap = g_hold_figs;
             g_hold_lock.clear(std::memory_order_release);
             const uint64_t cur_tracked = SumTrackedDmBytes();
-            if (cur_tracked > held_tracked) ApplyPlacedDelta(&snap, cur_tracked - held_tracked);
+            if (cur_tracked != held_tracked) ApplyTrackedDelta(&snap, cur_tracked, held_tracked);
             return snap;
         }
     }
@@ -754,7 +783,14 @@ uint64_t CoarseNowMs() {
 }
 
 StallSlot* TryGetInitializedThreadSlot() noexcept {
-    return g_tls_slot.slot;
+    const uintptr_t tid = CurrentThreadTid();
+    if (tid == 0u) return nullptr;
+    for (uint32_t i = 0; i < kMaxStallSlots; ++i) {
+        if (g_stall_tids[i].load(std::memory_order_acquire) == tid) {
+            return &g_stall_slots[i];
+        }
+    }
+    return nullptr;
 }
 
 static void PublishName(StallSlot* slot, const char* name) {
@@ -765,7 +801,19 @@ static void PublishName(StallSlot* slot, const char* name) {
 }
 
 StallSlot* GetCurrentThreadSlot() {
-    if (g_tls_slot.slot != nullptr) return g_tls_slot.slot;
+    pthread_once(&g_stall_key_once, &CreateStallKey);
+    if (g_stall_key_ready.load(std::memory_order_acquire) != 0u) {
+        if (auto* existing = static_cast<StallSlot*>(pthread_getspecific(g_stall_key))) {
+            return existing;
+        }
+    }
+    const uintptr_t tid = CurrentThreadTid();
+    if (tid == 0u) return nullptr;
+    for (uint32_t i = 0; i < kMaxStallSlots; ++i) {
+        if (g_stall_tids[i].load(std::memory_order_acquire) == tid) {
+            return &g_stall_slots[i];
+        }
+    }
     for (uint32_t i = 0; i < kMaxStallSlots; ++i) {
         uint32_t expected = 0u;
         if (g_stall_slots[i].occupied.compare_exchange_strong(
@@ -780,7 +828,10 @@ StallSlot* GetCurrentThreadSlot() {
             char name[StallSlot::kNameBytes];
             std::snprintf(name, sizeof(name), "thr-%u", ltid);
             PublishName(s, name);
-            g_tls_slot.slot = s;
+            g_stall_tids[i].store(tid, std::memory_order_release);
+            if (g_stall_key_ready.load(std::memory_order_acquire) != 0u) {
+                (void)pthread_setspecific(g_stall_key, s);
+            }
             return s;
         }
     }

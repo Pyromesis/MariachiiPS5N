@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "src/live_bringup.h"
+#include "src/live_state_backend.h"
+#include "src/quick_session.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
+#include "platform/mcrash.h"
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+#include "platform/tester_client.h"
+#endif
 #include "ui/play_diary.h"
 #include "ui/save_store.h"
 
 #include "cpu/a64_jit.h"
 #include "gpu/debug_server.h"
-#include "gpu/framegen/framegen_manager.h"
 #include "gpu/parallel_recorder.h"
 #include "gpu/stage1_front.h"
 #include "gpu/vk_context.h"
@@ -35,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <immintrin.h>
 #include <memory>
 #include <pthread.h>
@@ -54,7 +60,9 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                          gpu::VkContext* shared_vk_ctx, ui::UiRenderer* ui_ren,
                          const ui::MariachiiConfig* ui_cfg, const ui::LaunchSelection* launch_sel,
                          bool* out_return_to_menu, uint64_t* out_played_id, ui::LibraryIssue* out_issue,
-                         bool* out_soft_restart) {
+                         bool* out_soft_restart, StateHandoff* handoff) {
+    const bool expect_restore = handoff && *handoff == StateHandoff::Requested;
+    if (expect_restore) *handoff = StateHandoff::Failed;
     if (out_issue) *out_issue = ui::LibraryIssue::Startup;
     if (out_played_id) *out_played_id = 0;
     if (out_return_to_menu) *out_return_to_menu = false;
@@ -69,16 +77,48 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         fallback_sel.exefs_dir = exefs_dir ? exefs_dir : "";
         active_sel = &fallback_sel;
     }
-    auto show_load = [&](const char* stage, float prog) {
+    auto show_stage = [&](const char* stage, float prog, const char* detail = nullptr) {
         if (ui_ren && ui_ren->IsReady() && active_sel) {
             const float elapsed = static_cast<float>(platform::NowNs() - load_t0) / 1e9f;
-            ui::MariachiiFrontend::PresentLoadingFrame(ui_ren, *active_sel, stage, prog, elapsed);
+            ui::MariachiiFrontend::PresentLoadingFrame(ui_ren, *active_sel, stage, prog, elapsed, nullptr, detail);
         }
+    };
+
+    auto show_load = [&](const char* stage, float progress) {
+        if (expect_restore)
+            show_stage("Restoring state", 0.15f * progress, "Preparing game");
+        else
+            show_stage(stage, progress);
     };
 
     if (ui_cfg) {
         mem.SetPackerMode(ui_cfg->packer_mode);
     }
+
+    // Arm .mcrash early before NUP/NSO/JIT/Vulkan init so early boot faults & std::terminate
+    // always produce a complete crash bundle with the active title's program_id.
+    platform::mcrash::BeginSession(active_sel ? active_sel->program_id : 0ull,
+                                   mem.FastmemBase(), memory::kFastmemSize);
+    {
+        ps5_memory_stats init_ms{};
+        if (ps5_memory_query(&init_ms)) {
+            platform::mcrash::UpdateMemoryStats(
+                static_cast<uint32_t>(init_ms.free_bytes >> 20),
+                static_cast<uint32_t>(init_ms.largest_bytes >> 20));
+        }
+    }
+#ifndef MARIACHII_PUBLIC_BUILD
+    struct ScopedTerminateGuard {
+        std::terminate_handler prev = nullptr;
+        ScopedTerminateGuard() {
+            prev = std::set_terminate([]() noexcept {
+                platform::Log("bringup: FATAL std::terminate invoked; triggering SIGABRT for .mcrash");
+                std::abort();
+            });
+        }
+        ~ScopedTerminateGuard() { std::set_terminate(prev); }
+    } terminate_guard;
+#endif
 
     const bool is_nro = loader::NroLoader::IsNroPath(exefs_dir);
     const bool is_nup = !is_nro && loader::NupArchive::IsNupPath(exefs_dir);
@@ -153,6 +193,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         platform::Log("bringup: FAIL | A64Jit::Init failed");
         return false;
     }
+    jit->StartTier2Worker();
     jit->SetDmReclaimHook(
         [](void* ctx, bool begin) {
             auto* gm = static_cast<memory::GuestMemory*>(ctx);
@@ -171,7 +212,6 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         }
     }
     auto recorder = std::make_unique<gpu::ParallelRecorder>();
-    auto framegen = std::make_unique<gpu::FrameGenManager>();
     auto stage1 = std::make_unique<gpu::Stage1FrontEnd>();
     auto perf_overlay = std::make_unique<ui::PerfOverlay>();
     auto debug_server = std::make_unique<gpu::DebugServer>();
@@ -247,7 +287,20 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             return static_cast<hot::HotLoader*>(u)->FormatStatusJson();
         };
     }
-    if (!ui_cfg || !ui_cfg->offline) debug_server->Start(6546);
+    if (!ui_cfg || !ui_cfg->offline) {
+        bool started = false;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (debug_server->Start(6546)) {
+                started = true;
+                break;
+            }
+            platform::Log("bringup: WARN debug_server->Start(6546) failed (attempt %d/20), retrying...", attempt + 1);
+            usleep(250'000);
+        }
+        if (!started) {
+            platform::Log("bringup: ERROR debug_server->Start(6546) failed after 20 attempts");
+        }
+    }
 #endif
     uint64_t pso_program_id = 0;
     if (is_nro) {
@@ -272,26 +325,6 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                 perf_overlay->Configure(ui_ren, *ui_cfg, title_name);
                 recorder->SetPerfOverlay(perf_overlay.get());
             }
-            if (vk_ctx->has_swapchain) {
-                gpu::FrameGenManager::InitParams fg_params{};
-                fg_params.ctx = vk_ctx;
-                fg_params.mode = ui_cfg ? ui_cfg->frame_gen_mode : ui::FrameGenMode::MihawkGen;
-                fg_params.target_fps = ui_cfg ? ui_cfg->frame_gen_target_fps : 120u;
-                fg_params.vsync_enabled = !ui_cfg || ui_cfg->vsync_locked_60;
-                fg_params.width = vk_ctx->swapchain_extent.width ? vk_ctx->swapchain_extent.width : 1920u;
-                fg_params.height = vk_ctx->swapchain_extent.height ? vk_ctx->swapchain_extent.height : 1080u;
-                fg_params.data_root = ui_cfg ? ui_cfg->data_root : std::string("/data/mariachii");
-                std::string fg_err;
-                if (framegen->Init(fg_params, &fg_err) && framegen->IsEnabled()) {
-                    recorder->SetFrameGenManager(framegen.get());
-                    if (perf_overlay) {
-                        perf_overlay->SetFrameGenStatus(framegen->ActiveMode(), 0.0f, 0.0f,
-                                                        framegen->TargetFps());
-                    }
-                } else if (fg_params.mode != ui::FrameGenMode::Off && !fg_err.empty()) {
-                    platform::Log("bringup: framegen disabled (%s)", fg_err.c_str());
-                }
-            }
             stage1->Init(&recorder->UboRing(), recorder->DescriptorStride());
             stage1->SetDebugState(debug_server->State());
             stage1->BeginFrame();
@@ -306,6 +339,8 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     auto kernel = std::make_unique<kernel::Microkernel>();
     kernel->Init(jit.get(), mem.FastmemBase(), nullptr, gpu_ready ? stage1.get() : nullptr,
                  gpu_ready ? recorder.get() : nullptr, &mem);
+    kernel->SetIsNro(is_nro);
+    kernel->SetCaptureExitProcessMcrash(!is_nro);
     if (!is_nro && !kernel->ConfigureBackingLayout(loaded.next_free_unit)) {
         if (out_issue) *out_issue = ui::LibraryIssue::Startup;
         platform::Log("bringup: FAIL | ConfigureBackingLayout(next_free_unit=%zu) failed",
@@ -351,12 +386,14 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         const bool is_switch2 = loaded_nro.is_ounce;
         jit->SetGuestCounterHz(is_switch2 ? cpu::A64Jit::kSwitch2CounterHz : cpu::A64Jit::kSwitch1CounterHz);
         kernel->Ipc().SetOunceHomebrewMode(loaded_nro.is_ounce);
+        recorder->SetOpenSourceDriver(loaded_nro.is_ounce);
         platform::Log("bringup: NRO program_id=%016llX counter=%llu Hz (%s)",
                       static_cast<unsigned long long>(kernel->ProgramId()),
                       static_cast<unsigned long long>(jit->GuestCounterHz()),
                       is_switch2 ? "Switch 2" : "Switch 1");
     } else {
         kernel->Ipc().SetOunceHomebrewMode(false);
+        recorder->SetOpenSourceDriver(false);
         loader::NpdmInfo npdm{};
         std::string npdm_src;
         if (is_nup && nup) {
@@ -409,12 +446,31 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     if (is_nro) kernel->Ipc().SetSupportedLanguages(loaded_nro.meta.supported_languages);
     else if (!is_nup) kernel->Ipc().SetSupportedLanguages(loader::ControlTitles::ExefsLanguages(exefs_dir));
 
+#ifndef MARIACHII_PUBLIC_BUILD
+    {
+        uint32_t mboot_presents = gpu::DebugServer::MbootArmPresents();
+        if (mboot_presents == 0u) {
+            if (FILE* mbf = std::fopen("/data/mariachii/mboot.flag", "rb")) {
+                unsigned parsed = 180u;
+                (void)std::fscanf(mbf, "%u", &parsed);
+                std::fclose(mbf);
+                mboot_presents = (parsed >= 1u && parsed <= 2000u) ? parsed : 180u;
+            }
+        }
+        if (mboot_presents > 0u) {
+            kernel->Ipc().StartMbootRecording(mboot_presents, MARIACHII_GIT_REV);
+            platform::Log("bringup: .mboot boot-choreography recorder armed (max_presents=%u)", mboot_presents);
+        }
+    }
+#endif
+
     // Resolve the player only after the loader has selected the actual application.
     const auto save_id = kernel->ProgramId();
     if (ui_cfg) {
         const ui::SaveStore saves(ui_cfg->ProfileRoot(), save_id);
-        const auto recovered = save_id ? saves.Recover() : ui::SaveStore::Result::Ok;
-        if ((recovered != ui::SaveStore::Result::Ok && recovered != ui::SaveStore::Result::Recovered) ||
+        const bool mounted = PrepareQuickStorage(kernel->Ipc(), *ui_cfg);
+        const auto recovered = mounted && save_id ? saves.Recover() : ui::SaveStore::Result::Ok;
+        if (!mounted || (recovered != ui::SaveStore::Result::Ok && recovered != ui::SaveStore::Result::Recovered) ||
             !kernel->Ipc().SetSaveDirectory(saves.LivePath().c_str())) {
             if (out_issue) *out_issue = ui::LibraryIssue::Storage;
             platform::Log("save: cannot prepare local player directory");
@@ -478,6 +534,15 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
 
     // Register exact Horizon OS segment memory map for SVC 0x06 QueryMemory
     auto align4k = [](uint64_t v) { return (v + 0xFFFull) & ~0xFFFull; };
+    platform::mcrash::UpdateProgramId(pso_program_id);
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    if (pso_program_id != 0ull) {
+        if (!platform::tester::RefreshRunningIdentity(pso_program_id, active_sel->title.c_str()))
+            platform::Log("tester: could not associate diagnostics with this session");
+        platform::tester::GlobalTesterClient().UpdatePresence(
+            "playing", active_sel->title.c_str(), pso_program_id);
+    }
+#endif
     if (is_nro) {
         const uint64_t text_sz = align4k(loaded_nro.text_size);
         const uint64_t ro_sz = align4k(loaded_nro.ro_size);
@@ -488,6 +553,10 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         kernel->RegisterMemoryRegion(loader::NroLoader::kDefaultTlsVa, memory::kUnitSize, 12, 3);
         kernel->RegisterMemoryRegion(loader::NroLoader::kDefaultEnvVa, memory::kUnitSize, 3, 5);
         kernel->RegisterMemoryRegion(loader::NroLoader::kDefaultStackVa, loader::NroLoader::kDefaultStackSize, 11, 3);
+        platform::mcrash::RegisterModule("nro_main", loaded_nro.base_va,
+                                         loaded_nro.mapped_image_size ? loaded_nro.mapped_image_size : (text_sz + ro_sz + rw_sz),
+                                         loaded_nro.text_offset, loaded_nro.text_size,
+                                         loaded_nro.ro_size, loaded_nro.data_size);
     } else {
         for (const auto& m : loaded.modules) {
             const uint64_t text_sz = align4k(m.text_size);
@@ -496,6 +565,9 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             if (text_sz > 0) kernel->RegisterMemoryRegion(m.base_va + m.text_offset, text_sz, 3, 5); // CodeStatic RX
             if (ro_sz > 0) kernel->RegisterMemoryRegion(m.base_va + m.ro_offset, ro_sz, 3, 1);       // CodeStatic R
             if (rw_sz > 0) kernel->RegisterMemoryRegion(m.base_va + m.data_offset, rw_sz, 4, 3);     // CodeMutable RW
+            const uint64_t msz = m.mapped_size ? m.mapped_size : (text_sz + ro_sz + rw_sz);
+            platform::mcrash::RegisterModule(m.name[0] ? m.name : "nso", m.base_va, msz,
+                                             m.text_offset, m.text_size, m.ro_size, m.data_size);
         }
         kernel->RegisterMemoryRegion(loader::MultiNsoLoader::kStackVa, loader::MultiNsoLoader::kStackSize, 11, 3);
         kernel->RegisterMemoryRegion(loader::MultiNsoLoader::kTlsVa, memory::kUnitSize, 12, 3);
@@ -600,29 +672,59 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             : 16'666'667ull;
     kernel->Ipc().SetHostVblankNs(guest_vsync_ns);
     kernel->Ipc().SetPresentationVsync(!ui_cfg || ui_cfg->vsync_locked_60);
+    std::unique_ptr<LiveStateSession> live_state;
+    std::unique_ptr<QuickSession> quick;
+    if (gpu_ready && vk_ctx->has_swapchain && ui_ren && ui_ren->IsReady() && ui_cfg) {
+        auto compute_storage_key = [](uint64_t id, const std::string& p) -> uint64_t {
+            if (id) return id;
+            uint64_t key = 14695981039346656037ull;
+            for (unsigned char byte : p) key = (key ^ byte) * 1099511628211ull;
+            return key | (1ull << 63);
+        };
+        const uint64_t storage_key = compute_storage_key(save_id, active_sel->exefs_dir);
+        const uint64_t profile_id = static_cast<uint64_t>(ui_cfg->profile) + 1ull;
+        quick = std::make_unique<QuickSession>(*kernel, st, *recorder, *ui_ren, *perf_overlay, *ui_cfg,
+                                               active_sel->title, active_sel->exefs_dir);
+        if (debug_server) quick->SetDebugState(debug_server->State());
+        live_state = std::make_unique<LiveStateSession>();
+        if (live_state->Init(mem, *kernel, st, recorder.get(), stage1.get(),
+                             ui_cfg->ProfileRoot(), profile_id, storage_key, save_id))
+            quick->SetStateBackend(live_state->MakeQuickBackend());
+    }
     struct TickerCtx {
         kernel::Microkernel* kern = nullptr;
         kernel::IpcHle* ipc = nullptr;
         cpu::A64Jit* jit = nullptr;
         const cpu::CpuState* main_st = nullptr;
+        QuickSession* quick = nullptr;
         uint64_t frame_ns = 16'683'350ull;
         std::atomic<bool> stop{false};
         pthread_mutex_t diag_mtx{};
         pthread_cond_t diag_cv{};
         uint64_t diag_req_pres = 0;
         bool diag_req_pending = false;
+        bool ready = false;
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+        bool record_session = false;
+#endif
     } ticker_ctx{
-        kernel.get(), &kernel->Ipc(), jit.get(), &st, guest_vsync_ns, false};
-    {
+        kernel.get(), &kernel->Ipc(), jit.get(), &st, quick.get(), guest_vsync_ns, false};
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    ticker_ctx.record_session = launch_sel && launch_sel->record_session;
+#endif
+    const bool sync_ready = [&] {
         pthread_mutexattr_t mattr;
-        pthread_mutexattr_init(&mattr);
-        pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
-        pthread_mutex_init(&ticker_ctx.diag_mtx, &mattr);
+        if (pthread_mutexattr_init(&mattr)) return false;
+        const bool mutex_ready = !pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT) &&
+                                 !pthread_mutex_init(&ticker_ctx.diag_mtx, &mattr);
         pthread_mutexattr_destroy(&mattr);
-        pthread_cond_init(&ticker_ctx.diag_cv, nullptr);
-    }
+        if (!mutex_ready) return false;
+        if (!pthread_cond_init(&ticker_ctx.diag_cv, nullptr)) return true;
+        pthread_mutex_destroy(&ticker_ctx.diag_mtx);
+        return false;
+    }();
     pthread_t mem_diag_thread{};
-    const bool mem_diag_started = (pthread_create(
+    const bool mem_diag_started = sync_ready && (pthread_create(
         &mem_diag_thread, nullptr,
         [](void* arg) -> void* {
             scePthreadSetaffinity(pthread_self(), sched::kSoloCpuMask);
@@ -645,7 +747,11 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                     const bool on_transition = (cur_tr > s_seen_transitions);
                     s_seen_transitions = cur_tr;
                     uint64_t dm_free = UINT64_MAX;
-                    if (platform::GetCachedDmStats(&dm_free)) {
+                    uint64_t dm_largest = 0;
+                    if (platform::GetCachedDmStats(&dm_free, &dm_largest)) {
+                        platform::mcrash::UpdateMemoryStats(
+                            static_cast<uint32_t>(dm_free >> 20),
+                            static_cast<uint32_t>(dm_largest >> 20));
                         (void)ctx->jit->MaybeReclaimColdCache(dm_free, on_transition);
                     }
                 }
@@ -655,25 +761,28 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             return nullptr;
         },
         &ticker_ctx) == 0);
-    if (debug_server) {
-        debug_server->State()->dump_threads_user = &ticker_ctx;
-        debug_server->State()->dump_threads = [](void* u) {
-            auto* tc = static_cast<TickerCtx*>(u);
-            if (!tc || !tc->kern || !tc->ipc) return;
-            tc->ipc->LogServiceCounts();
-            tc->kern->DumpStallState(tc->main_st);
-        };
-    }
     pthread_t ticker_thread{};
-    const bool ticker_started = (pthread_create(
+    // Reserve the mandatory ticker before a restore can replace game saves.
+    // The launcher alone owns QuickSession through the boot choice and restore.
+    const bool ticker_started = sync_ready && (pthread_create(
         &ticker_thread, nullptr,
         [](void* arg) -> void* {
             uint64_t disp_mask = sched::SanitizeAffinityMask(HOT_PARAM(aff_display_mask), sched::kDisplayCpuMask);
             scePthreadSetaffinity(pthread_self(), disp_mask);
             scePthreadSetprio(pthread_self(), sched::kPrioVsyncTicker);
             platform::StallWatchdog::SetCurrentThreadName("vsync-ticker");
-            platform::StallWatchdog::TickCoarseClock(platform::NowNs() / 1'000'000ull);
             auto* ctx = static_cast<TickerCtx*>(arg);
+            pthread_mutex_lock(&ctx->diag_mtx);
+            while (!ctx->ready && !ctx->stop.load(std::memory_order_acquire))
+                pthread_cond_wait(&ctx->diag_cv, &ctx->diag_mtx);
+            const bool run = ctx->ready;
+            pthread_mutex_unlock(&ctx->diag_mtx);
+            if (!run) return nullptr;
+            platform::StallWatchdog::TickCoarseClock(platform::NowNs() / 1'000'000ull);
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+            auto& play_clock = platform::tester::ApplicationPlayClock();
+            platform::tester::TesterPlayClock::Game game;
+#endif
             uint32_t ticks = 0;
             uint64_t last_blocks = 0;
             uint64_t last_romfs = 0;
@@ -682,9 +791,10 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
             uint32_t pres_stall_ticks = 0;
             bool dumped_boot_stall = false;
             bool dumped_play_stall = false;
-            const uint64_t kFrameNs = ctx->frame_ns;
-            uint64_t next_tick_ns = platform::NowNs() + kFrameNs;
+            uint64_t next_tick_ns = platform::NowNs() + ctx->frame_ns;
             while (!ctx->stop.load(std::memory_order_acquire)) {
+                const unsigned rate = ctx->kern->Frozen() ? 1u : ctx->kern->GuestRate();
+                const uint64_t kFrameNs = ctx->frame_ns / rate;
                 const uint64_t now = platform::NowNs();
                 if (next_tick_ns > now + 80'000ull) {
                     ctx->kern->WaitUntilSchedulerTick(next_tick_ns - 50'000ull);
@@ -694,16 +804,35 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                 }
                 next_tick_ns += kFrameNs;
                 const uint64_t after = platform::NowNs();
+                const bool in_menu = ctx->quick && ctx->quick->Tick(after);
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+                if (!ctx->record_session || in_menu || ctx->kern->Pausing() || ctx->kern->Frozen() ||
+                    ctx->kern->StopRequested() ||
+                    ctx->ipc->StepPending() || ctx->ipc->QuickRequested()) {
+                    game.Interrupt(ctx->ipc->PresentCount());
+                } else {
+                    play_clock.Observe(game, after, platform::LastShownGuestFrame());
+                }
+#endif
+                if (in_menu) {
+                    const auto done = platform::NowNs();
+                    platform::StallWatchdog::TickCoarseClock(done / 1'000'000ull);
+                    platform::StallWatchdog::OnFramePresented();
+                    pres_stall_ticks = 0;
+                    const auto next_rate = ctx->kern->Frozen() ? 1u : ctx->kern->GuestRate();
+                    if (next_rate != rate) next_tick_ns = done + ctx->frame_ns / next_rate;
+                    else if (next_tick_ns < done) next_tick_ns = done;
+                    continue;
+                }
                 if (next_tick_ns + kFrameNs < after) {
                     next_tick_ns = after + kFrameNs;
-                } else {
+                } else if (rate == 1) {
                     // Gently PLL-lock the software VSync ticker to the real PS5 hardware HDMI VBlank
                     // (targeting 2.5 ms after hardware VBlank so queued flips never straddle the HDMI
                     // vblank edge or drift against the crystal over long 60 FPS sessions).
                     uint64_t hw_vb_ns = 0, hw_per_ns = 0;
                     if (platform::GetLastHardwareVblank(&hw_vb_ns, &hw_per_ns)) {
-                        // When Adaptive FrameGen flips at 119.88 Hz (8.34 ms vblank), lock the
-                        // emulated 60 Hz Switch 2 guest ticker to every 2nd hardware vblank (16.68 ms).
+                        // On a 120 Hz display one guest tick spans two vblanks.
                         if (hw_per_ns >= 7'800'000ull && hw_per_ns <= 8'800'000ull) {
                             hw_per_ns *= 2ull;
                         }
@@ -740,7 +869,7 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                 if ((ticks % 6u) == 0u) {
                     platform::StallWatchdog::TickCoarseClock(after / 1'000'000ull);
                 }
-                if ((ticks % 120u) == 0u) {
+                if (TickerDiagnosticsDue(ticks, ctx->kern->Pausing())) {
                     const auto js = ctx->jit->GetStats();
                     const uint64_t cur_romfs = ctx->ipc->RomFsReads();
                     const uint64_t cur_gpfifo = ctx->ipc->GpfifoSubmits();
@@ -786,6 +915,95 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         },
         &ticker_ctx) == 0);
 
+    auto join_threads = [&] {
+        if (!sync_ready) return;
+        pthread_mutex_lock(&ticker_ctx.diag_mtx);
+        ticker_ctx.stop.store(true, std::memory_order_release);
+        pthread_cond_broadcast(&ticker_ctx.diag_cv);
+        pthread_mutex_unlock(&ticker_ctx.diag_mtx);
+        if (ticker_started) pthread_join(ticker_thread, nullptr);
+        if (mem_diag_started) pthread_join(mem_diag_thread, nullptr);
+        pthread_cond_destroy(&ticker_ctx.diag_cv);
+        pthread_mutex_destroy(&ticker_ctx.diag_mtx);
+    };
+    bool rejected = false;
+    std::string pending_restore;
+    if (!ticker_started) {
+        platform::Log("bringup: could not start vsync ticker, aborting before guest launch");
+        rejected = true;
+    } else if (quick && quick->ConsumePendingRestore(expect_restore, pending_restore, rejected)) {
+        show_stage("Restoring state", 0.15f, "Opening state");
+        struct BootRestoreProgress {
+            decltype(show_stage)& show;
+            uint64_t last_ns = 0;
+            float progress = 0.15f;
+        } boot_prog{show_stage};
+        live_state->SetProgress(
+            [](void* u, const char* label, uint64_t done, uint64_t total) {
+                auto& p = *static_cast<BootRestoreProgress*>(u);
+                const uint64_t now_ns = platform::NowNs();
+                if (total) {
+                    const auto fraction = std::clamp(float(done) / float(total), 0.f, 1.f);
+                    p.progress = std::max(p.progress, 0.15f + 0.83f * fraction);
+                    if (done < total && now_ns - p.last_ns < 150'000'000ull) return;
+                }
+                p.last_ns = now_ns;
+                p.show("Restoring state", p.progress, label);
+            },
+            &boot_prog);
+        std::string restore_err;
+        const auto selected = quick->ClaimedVersion(pending_restore);
+        const bool restored_ok = live_state->RestoreFromFile(pending_restore, &restore_err, &selected);
+        live_state->SetProgress(nullptr, nullptr);
+        if (!quick->FinishPendingRestore(pending_restore, restored_ok, live_state->RestoredGameMs()))
+            platform::Log("bringup: restore cleanup incomplete");
+        if (!restored_ok) {
+            platform::Log("bringup: state restore failed: %s",
+                          restore_err.empty() ? "unknown error" : restore_err.c_str());
+            rejected = true;
+        }
+    } else if (expect_restore) {
+        rejected = true;
+    } else if (!rejected && quick) {
+        (void)quick->CheckResumeOnBoot(platform::NowNs());
+    }
+    if (rejected) {
+        join_threads();
+        if (handoff && (ticker_started || expect_restore)) *handoff = StateHandoff::Failed;
+        if (out_issue && ticker_started) *out_issue = ui::LibraryIssue::Storage;
+        if (quick) quick->Close();
+        if (debug_server) debug_server->Stop();
+        platform::mcrash::EndSession();
+        jit->StopWarmup();
+        kernel->Shutdown();
+        if (recorder) {
+            recorder->SetDebugState(nullptr);
+            recorder->SetPerfOverlay(nullptr);
+            recorder->Shutdown();
+        }
+        if (perf_overlay) perf_overlay->SetKeyboard(nullptr);
+        if (owned_vk_ctx) owned_vk_ctx->Shutdown();
+        jit->Shutdown();
+        return false;
+    }
+    if (debug_server) {
+        auto* debug = debug_server->State();
+        pthread_mutex_lock(&debug->mtx);
+        debug->dump_threads_user = &ticker_ctx;
+        debug->dump_threads = [](void* u) {
+            auto* tc = static_cast<TickerCtx*>(u);
+            if (!tc || !tc->kern || !tc->ipc) return;
+            tc->ipc->LogServiceCounts();
+            tc->kern->DumpStallState(tc->main_st);
+        };
+        pthread_mutex_unlock(&debug->mtx);
+    }
+    pthread_mutex_lock(&ticker_ctx.diag_mtx);
+    ticker_ctx.ready = true;
+    pthread_cond_broadcast(&ticker_ctx.diag_cv);
+    pthread_mutex_unlock(&ticker_ctx.diag_mtx);
+    const uint64_t playing_since = platform::NowNs();
+
     cpu::HaltReason last_halt = cpu::HaltReason::None;
     uint32_t steps = 0;
     uint32_t svc_count = 0;
@@ -798,6 +1016,10 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                                                    HOT_PARAM(aff_guest_assist_cpu)));
     scePthreadSetprio(pthread_self(), sched::kPrioGuestUniform);
     platform::StallWatchdog::SetCurrentThreadName("main-core0");
+
+    if (!kernel->StopRequested()) {
+        kernel->ContinueLoadedWait(st);
+    }
 
     for (steps = 0; ; ++steps) {
         if (kernel->StopRequested()) {
@@ -871,7 +1093,16 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                     if (++fast_svcs_with_waiters >= 64u) {
                         if (!defer_for_user_critical_section()) {
                             fast_svcs_with_waiters = 0;
-                            kernel->YieldSlice(cur_core, cur_prio, st, false);
+                            kernel->CurrentThreadIdealAndMask(st, &ideal_core, &core_mask);
+                            const uint64_t alt_m = (core_mask & 0x3Fu) & ~(1ull << (cur_core % 6u));
+                            if (alt_m != 0u && !kernel->HasCoreWaiters(sched::NextCoreCcxAware(cur_core, core_mask))) {
+                                st.excl_valid = 0;
+                                kernel->UnlockCore(cur_core, cur_prio);
+                                cur_prio = kernel->CurrentThreadPriority(st);
+                                cur_core = kernel->LockCore(sched::NextCoreCcxAware(cur_core, core_mask), core_mask, cur_prio, st, &cur_prio);
+                            } else {
+                                kernel->YieldSlice(cur_core, cur_prio, st, false);
+                            }
                         }
                     }
                 } else {
@@ -909,13 +1140,14 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                     last_halt = kernel->RunGuestBatch(st);
                     continue;
                 }
-                if (evicted || (kernel->CorePreemptRequested(cur_core) && (core_mask & ~(1ull << cur_core)) != 0u)) {
+                const uint64_t alt_m = (core_mask & 0x3Fu) & ~(1ull << (cur_core % 6u));
+                if (evicted || (alt_m != 0u && (kernel->CorePreemptRequested(cur_core) || kernel->HasCoreWaiters(cur_core)))) {
                     consec_slices = 0;
                     consec_yields = 0;
                     st.excl_valid = 0;
                     kernel->UnlockCore(cur_core, cur_prio);
                     cur_prio = kernel->CurrentThreadPriority(st);
-                    cur_core = kernel->LockCore(evicted ? ideal_core : ((cur_core + 1u) % 6u), core_mask, cur_prio, st, &cur_prio);
+                    cur_core = kernel->LockCore(evicted ? ideal_core : sched::NextCoreCcxAware(cur_core, core_mask), core_mask, cur_prio, st, &cur_prio);
                 } else if (kernel->HasCoreWaiters(cur_core) || kernel->CorePreemptRequested(cur_core)) {
                     if (kernel->YieldSlice(cur_core, cur_prio, st, consec_slices >= 4u)) {
                         consec_slices = 0;
@@ -931,6 +1163,10 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         kernel->UnlockCore(cur_core, cur_prio);
         if (kernel->StopRequested()) {
             break;
+        }
+        if (last_halt == cpu::HaltReason::Park) {
+            kernel->ParkDispatcher(st);
+            continue;
         }
         if (last_halt == cpu::HaltReason::Svc) {
             ++svc_count;
@@ -980,10 +1216,18 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                       w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
     }
 
-    const bool soft_restart = kernel->Ipc().SoftRestartRequested();
+    join_threads();
+    if (quick) quick->Close();
+    const bool missing_picture = quick && quick->RestoreUnconfirmed();
+    const bool soft_restart = !missing_picture &&
+        (kernel->Ipc().SoftRestartRequested() || (quick && quick->WantsSoftRestart()));
     const bool return_to_menu =
         !soft_restart && (kernel->Ipc().ExitToMenuRequested() || (is_nro && kernel->GuestExitedProcess()));
     if (out_soft_restart) *out_soft_restart = soft_restart;
+    if (handoff) {
+        *handoff = missing_picture ? StateHandoff::NoPicture :
+                   quick && quick->WantsSoftRestart() ? StateHandoff::Requested : StateHandoff::None;
+    }
     if (out_return_to_menu) *out_return_to_menu = return_to_menu;
     if (soft_restart) {
         platform::Log("bringup: soft_restart requested (preserving VkContext + HotConfig + HotLoader)");
@@ -991,32 +1235,18 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
         platform::Log("bringup: returning to Main Menu (shortcut triggered)");
     }
 
-    const bool normal_exit = soft_restart || return_to_menu || kernel->GuestExitedProcess();
-    if (ticker_started) {
-        ticker_ctx.stop.store(true, std::memory_order_release);
-        pthread_join(ticker_thread, nullptr);
-    }
-    if (mem_diag_started) {
-        pthread_mutex_lock(&ticker_ctx.diag_mtx);
-        ticker_ctx.stop.store(true, std::memory_order_release);
-        pthread_cond_broadcast(&ticker_ctx.diag_cv);
-        pthread_mutex_unlock(&ticker_ctx.diag_mtx);
-        pthread_join(mem_diag_thread, nullptr);
-    }
-    pthread_cond_destroy(&ticker_ctx.diag_cv);
-    pthread_mutex_destroy(&ticker_ctx.diag_mtx);
+    const bool normal_exit = !missing_picture && (soft_restart || return_to_menu || kernel->GuestExitedProcess());
     if (debug_server) {
+        debug_server->Stop();
         debug_server->State()->dump_threads = nullptr;
         debug_server->State()->dump_threads_user = nullptr;
-        debug_server->Stop();
     }
+    platform::mcrash::EndSession();
     jit->StopWarmup();
     kernel->Shutdown();
     if (gpu_ready) {
         recorder->SetDebugState(nullptr);
         recorder->SetPerfOverlay(nullptr);
-        recorder->SetFrameGenManager(nullptr);
-        framegen->Shutdown();
         recorder->Shutdown();
         perf_overlay->SetKeyboard(nullptr);
         if (owned_vk_ctx) {
@@ -1035,11 +1265,11 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
 #endif
     // Persist only after all guest work and presentation have stopped.
     if (launch_sel && launch_sel->record_session && normal_exit && out_played_id) *out_played_id = save_id;
-    if (launch_sel && launch_sel->record_session && kernel->Ipc().PresentCount() &&
-        !launch_sel->id_key.empty() && r1 > r0) {
+    if (!missing_picture && launch_sel && launch_sel->record_session && kernel->Ipc().PresentCount() &&
+        !launch_sel->id_key.empty() && r1 > playing_since) {
         ui::PlayDiary diary;
         const auto key = ui::PlayDiary::Key(launch_sel->program_id, launch_sel->id_key);
-        const auto seconds = (r1 - r0) / 1'000'000'000ull;
+        const auto seconds = (r1 - playing_since) / 1'000'000'000ull;
         const std::string path = ui_cfg ? ui_cfg->DiaryPath() : ui::PlayDiary::kPath;
         if (seconds && diary.Load(path.c_str())) {
             diary.Session(key, finished, seconds);
@@ -1052,8 +1282,8 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     if (!return_to_menu) {
         sceKernelUsleep(600000);
     }
-    if (out_issue) *out_issue = ui::LibraryIssue::None;
-    return true;
+    if (!missing_picture && out_issue) *out_issue = ui::LibraryIssue::None;
+    return !missing_picture;
 }
 
 } // namespace mariachii

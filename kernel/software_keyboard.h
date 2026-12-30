@@ -9,6 +9,10 @@
 #include <pthread.h>
 #include <vector>
 
+namespace mariachii::state {
+struct IpcKeyboardRecord;
+}
+
 namespace mariachii::kernel {
 
 // One channel per library applet. Only the visible channel owns the controller.
@@ -35,6 +39,8 @@ public:
     ~SoftwareKeyboard();
     Channel Create(uint32_t mode, Events events, const ui::PadMap& buttons);
     Response Command(const Channel& channel, uint32_t command, const Storage& input, uint64_t now);
+    bool CaptureIdle(const Channel& channel, state::IpcKeyboardRecord& out) const;
+    Channel RestoreIdle(uint32_t mode, Events events, const state::IpcKeyboardRecord& saved);
     void Close(const Channel& channel);
     void Reset();
     bool Snapshot(ui::JardinKeyboard& out) const override;

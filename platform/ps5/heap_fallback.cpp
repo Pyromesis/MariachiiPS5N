@@ -31,6 +31,10 @@ constexpr size_t kMinPiecewiseBytes = 256u * 1024u;
 constexpr size_t kDirectBypassBytes = 512u * 1024u; // Route >= 512 KiB allocs outside dlmalloc mspaces (prevents 32 MiB threshold segment pinning)
 constexpr size_t kMaxPiecewiseBytes = 1024ull * 1024u * 1024u;
 constexpr size_t kMaxPwSlots = 8192u;
+constexpr size_t kPwHashCap = 16384u;
+constexpr size_t kPwHashMask = kPwHashCap - 1u;
+static_assert((kPwHashCap & kPwHashMask) == 0u, "kPwHashCap must be a power of 2");
+static_assert(kMaxPwSlots <= kPwHashCap / 2u, "Keep hash load factor <= 50%");
 constexpr int64_t kGpuDmReserve = 5632ll * 1024 * 1024;
 constexpr unsigned kMaxRadvLinearSlab = 2u * 1024u * 1024u;
 
@@ -52,16 +56,35 @@ constexpr uint32_t kMaxPieces = static_cast<uint32_t>(sizeof(PwHeader::pieces) /
 struct PwSlot {
     void* user_ptr = nullptr;
     size_t usable_bytes = 0;
-    int64_t single_phys = -1; // >= 0 for single-contiguous direct bypass (no 64 KiB header page)
+    int64_t single_phys = -1; // >= 0: single-chunk DM, -1: piecewise DM header, -2: flex anon mmap
 };
 
 std::atomic<uint32_t> g_pw_lock{0};
 std::atomic<uint32_t> g_pw_active{0};
+std::atomic<uint32_t> g_pw_dm_active{0};
+std::atomic<uint32_t> g_pw_flex_active{0};
 std::atomic<uint32_t> g_pw_log_count{0};
-std::atomic<uintptr_t> g_pw_min_addr{UINTPTR_MAX};
-std::atomic<uintptr_t> g_pw_max_addr{0};
+std::atomic<uintptr_t> g_pw_dm_min_addr{UINTPTR_MAX};
+std::atomic<uintptr_t> g_pw_dm_max_addr{0};
+std::atomic<uintptr_t> g_pw_flex_min_addr{UINTPTR_MAX};
+std::atomic<uintptr_t> g_pw_flex_max_addr{0};
 std::atomic<uintptr_t> g_pw_hint{0x9000000000ull}; // unused 64 GiB gap between backing (0x82..0x88G) and fastmem (0xa0G)
-PwSlot g_pw_slots[kMaxPwSlots]{};
+uint32_t g_pw_reserved = 0u;
+PwSlot g_pw_table[kPwHashCap]{};
+
+inline size_t MixPtrHash(uintptr_t page_idx) {
+    uint64_t x = static_cast<uint64_t>(page_idx);
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    x ^= x >> 31;
+    return static_cast<size_t>(x) & kPwHashMask;
+}
+
+inline size_t HashPwPtr(const void* ptr) {
+    return MixPtrHash(reinterpret_cast<uintptr_t>(ptr) >> 14);
+}
 
 void LockPw() {
     uint32_t spins = 0u;
@@ -77,6 +100,36 @@ void LockPw() {
 }
 
 void UnlockPw() { g_pw_lock.store(0u, std::memory_order_release); }
+
+void PublishPwSlot(void* user_ptr, size_t usable_bytes, int64_t single_phys, bool is_flex) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(user_ptr);
+    LockPw();
+    if (g_pw_reserved > 0u) --g_pw_reserved;
+    size_t idx = HashPwPtr(user_ptr);
+    while (g_pw_table[idx].user_ptr != nullptr) {
+        idx = (idx + 1u) & kPwHashMask;
+    }
+    g_pw_table[idx] = PwSlot{user_ptr, usable_bytes, single_phys};
+    if (is_flex) {
+        if (addr < g_pw_flex_min_addr.load(std::memory_order_relaxed)) {
+            g_pw_flex_min_addr.store(addr, std::memory_order_release);
+        }
+        if (addr > g_pw_flex_max_addr.load(std::memory_order_relaxed)) {
+            g_pw_flex_max_addr.store(addr, std::memory_order_release);
+        }
+        g_pw_flex_active.fetch_add(1u, std::memory_order_release);
+    } else {
+        if (addr < g_pw_dm_min_addr.load(std::memory_order_relaxed)) {
+            g_pw_dm_min_addr.store(addr, std::memory_order_release);
+        }
+        if (addr > g_pw_dm_max_addr.load(std::memory_order_relaxed)) {
+            g_pw_dm_max_addr.store(addr, std::memory_order_release);
+        }
+        g_pw_dm_active.fetch_add(1u, std::memory_order_release);
+    }
+    g_pw_active.fetch_add(1u, std::memory_order_release);
+    UnlockPw();
+}
 
 bool AllocDmChunk(int64_t dm_size, size_t len, bool upper_only, int64_t* out_phys) {
     int64_t phys = -1;
@@ -99,9 +152,14 @@ bool AllocDmChunk(int64_t dm_size, size_t len, bool upper_only, int64_t* out_phy
     return false;
 }
 
-void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
+void* PwAlloc(size_t bytes, bool zero, bool allow_small = false, size_t min_align = kOsPageSize) {
     if (bytes == 0u || bytes > kMaxPiecewiseBytes) return nullptr;
     if (!allow_small && bytes < kMinPiecewiseBytes) return nullptr;
+    size_t req_align = kOsPageSize;
+    if (min_align > kOsPageSize) {
+        if (min_align > kPageSize) return nullptr;
+        while (req_align < min_align) req_align <<= 1u;
+    }
     const bool small_oom = (bytes < kMinPiecewiseBytes);
     const size_t align_unit = small_oom ? kOsPageSize : kPageSize;
     const size_t payload_bytes = (bytes + (align_unit - 1u)) & ~(align_unit - 1u);
@@ -109,24 +167,19 @@ void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
     const size_t total_bytes = kPageSize + payload_bytes;
     if (total_bytes < payload_bytes) return nullptr;
 
-    // Reserve a tracking slot up front so we never allocate DM if the table is full.
-    size_t slot_idx = kMaxPwSlots;
+    // Reserve capacity up front so we never allocate DM if the hash table is at its 50% cap.
+    bool reserved = false;
     LockPw();
-    for (size_t i = 0; i < kMaxPwSlots; ++i) {
-        if (g_pw_slots[i].user_ptr == nullptr && g_pw_slots[i].usable_bytes == 0u) {
-            g_pw_slots[i].usable_bytes = 1u; // placeholder until user_ptr is published
-            slot_idx = i;
-            break;
-        }
+    if (static_cast<size_t>(g_pw_active.load(std::memory_order_relaxed)) + g_pw_reserved < kMaxPwSlots) {
+        ++g_pw_reserved;
+        reserved = true;
     }
     UnlockPw();
-    if (slot_idx >= kMaxPwSlots) return nullptr;
+    if (!reserved) return nullptr;
 
     auto release_placeholder = [&]() {
         LockPw();
-        g_pw_slots[slot_idx].user_ptr = nullptr;
-        g_pw_slots[slot_idx].usable_bytes = 0u;
-        g_pw_slots[slot_idx].single_phys = -1;
+        if (g_pw_reserved > 0u) --g_pw_reserved;
         UnlockPw();
     };
 
@@ -164,19 +217,7 @@ void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
                                              PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
                                              PS5_KERNEL_MAP_FIXED, single_phys, kPageSize) == 0) {
                     if (zero) std::memset(sva, 0, payload_bytes);
-                    const uintptr_t saddr = reinterpret_cast<uintptr_t>(sva);
-                    LockPw();
-                    g_pw_slots[slot_idx].user_ptr = sva;
-                    g_pw_slots[slot_idx].usable_bytes = payload_bytes;
-                    g_pw_slots[slot_idx].single_phys = single_phys;
-                    if (saddr < g_pw_min_addr.load(std::memory_order_relaxed)) {
-                        g_pw_min_addr.store(saddr, std::memory_order_release);
-                    }
-                    if (saddr > g_pw_max_addr.load(std::memory_order_relaxed)) {
-                        g_pw_max_addr.store(saddr, std::memory_order_release);
-                    }
-                    g_pw_active.fetch_add(1u, std::memory_order_release);
-                    UnlockPw();
+                    PublishPwSlot(sva, payload_bytes, single_phys, /*is_flex=*/false);
                     mariachii::platform::MemoryAccount::AddPoolBytes(
                         mariachii::platform::MemPool::HeapPw, static_cast<int64_t>(payload_bytes));
                     return sva;
@@ -188,31 +229,42 @@ void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
     }
 
     auto alloc_flex_anon = [&]() -> void* {
-        void* fva = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (fva == MAP_FAILED || fva == nullptr) {
+        // MAP_ANONYMOUS pages are already zero-filled and tracked via kFlexAnonMarker in PwSlot,
+        // eliminating the 64 KiB dummy PwHeader page.
+        if (req_align <= kOsPageSize) {
+            void* fva = mmap(nullptr, payload_bytes, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (fva == MAP_FAILED || fva == nullptr) {
+                return nullptr;
+            }
+            PublishPwSlot(fva, payload_bytes, kFlexAnonMarker, /*is_flex=*/true);
+            return fva;
+        }
+        // Over-allocate and trim leading/trailing 16 KiB pages when alignment > 16 KiB
+        // (e.g., memalign(32K/64K, ...)), preserving 16 KiB payload_bytes granularity.
+        const size_t pad = req_align - kOsPageSize;
+        if (pad > SIZE_MAX - payload_bytes) {
             return nullptr;
         }
-        auto* fhdr = static_cast<PwHeader*>(fva);
-        fhdr->hdr_phys = kFlexAnonMarker;
-        fhdr->payload_bytes = payload_bytes;
-        fhdr->count = 0u;
-        fhdr->pad = 0u;
-        void* fuser = static_cast<uint8_t*>(fva) + kPageSize;
-        const uintptr_t fuaddr = reinterpret_cast<uintptr_t>(fuser);
-        LockPw();
-        g_pw_slots[slot_idx].user_ptr = fuser;
-        g_pw_slots[slot_idx].usable_bytes = payload_bytes;
-        g_pw_slots[slot_idx].single_phys = -1;
-        if (fuaddr < g_pw_min_addr.load(std::memory_order_relaxed)) {
-            g_pw_min_addr.store(fuaddr, std::memory_order_release);
+        const size_t map_bytes = payload_bytes + pad;
+        void* raw = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw == MAP_FAILED || raw == nullptr) {
+            return nullptr;
         }
-        if (fuaddr > g_pw_max_addr.load(std::memory_order_relaxed)) {
-            g_pw_max_addr.store(fuaddr, std::memory_order_release);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+        const uintptr_t aligned = (base + (req_align - 1u)) & ~(req_align - 1u);
+        if (aligned < base || aligned - base > pad) {
+            (void)munmap(raw, map_bytes);
+            return nullptr;
         }
-        g_pw_active.fetch_add(1u, std::memory_order_release);
-        UnlockPw();
-        return fuser;
+        const size_t lead = static_cast<size_t>(aligned - base);
+        const size_t trail = pad - lead;
+        if (lead > 0u) (void)munmap(raw, lead);
+        if (trail > 0u) (void)munmap(reinterpret_cast<void*>(aligned + payload_bytes), trail);
+        void* fva = reinterpret_cast<void*>(aligned);
+        PublishPwSlot(fva, payload_bytes, kFlexAnonMarker, /*is_flex=*/true);
+        return fva;
     };
 
     if (small_oom) {
@@ -230,19 +282,7 @@ void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
                                              PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
                                              PS5_KERNEL_MAP_FIXED, single_phys, kPageSize) == 0) {
                     if (zero) std::memset(sva, 0, dm_payload);
-                    const uintptr_t saddr = reinterpret_cast<uintptr_t>(sva);
-                    LockPw();
-                    g_pw_slots[slot_idx].user_ptr = sva;
-                    g_pw_slots[slot_idx].usable_bytes = dm_payload;
-                    g_pw_slots[slot_idx].single_phys = single_phys;
-                    if (saddr < g_pw_min_addr.load(std::memory_order_relaxed)) {
-                        g_pw_min_addr.store(saddr, std::memory_order_release);
-                    }
-                    if (saddr > g_pw_max_addr.load(std::memory_order_relaxed)) {
-                        g_pw_max_addr.store(saddr, std::memory_order_release);
-                    }
-                    g_pw_active.fetch_add(1u, std::memory_order_release);
-                    UnlockPw();
+                    PublishPwSlot(sva, dm_payload, single_phys, /*is_flex=*/false);
                     mariachii::platform::MemoryAccount::AddPoolBytes(
                         mariachii::platform::MemPool::HeapPw, static_cast<int64_t>(dm_payload));
                     return sva;
@@ -382,19 +422,7 @@ void* PwAlloc(size_t bytes, bool zero, bool allow_small = false) {
     }
     const uint32_t piece_cnt = hdr->count;
 
-    const uintptr_t uaddr = reinterpret_cast<uintptr_t>(user_ptr);
-    LockPw();
-    g_pw_slots[slot_idx].user_ptr = user_ptr;
-    g_pw_slots[slot_idx].usable_bytes = payload_bytes;
-    g_pw_slots[slot_idx].single_phys = -1;
-    if (uaddr < g_pw_min_addr.load(std::memory_order_relaxed)) {
-        g_pw_min_addr.store(uaddr, std::memory_order_release);
-    }
-    if (uaddr > g_pw_max_addr.load(std::memory_order_relaxed)) {
-        g_pw_max_addr.store(uaddr, std::memory_order_release);
-    }
-    g_pw_active.fetch_add(1u, std::memory_order_release);
-    UnlockPw();
+    PublishPwSlot(user_ptr, payload_bytes, -1, /*is_flex=*/false);
     mariachii::platform::MemoryAccount::AddPoolBytes(
         mariachii::platform::MemPool::HeapPw, static_cast<int64_t>(total_bytes));
 
@@ -417,20 +445,29 @@ inline bool MightBePwPtr(const void* ptr) {
     // flexible-memory fallbacks are aligned to PS5's 16 KiB OS page size.
     if ((u & (kOsPageSize - 1u)) != 0u) return false;
     if (g_pw_active.load(std::memory_order_acquire) == 0u) return false;
-    return u >= g_pw_min_addr.load(std::memory_order_acquire) &&
-           u <= g_pw_max_addr.load(std::memory_order_acquire);
+    if ((u & (kPageSize - 1u)) == 0u &&
+        g_pw_dm_active.load(std::memory_order_acquire) != 0u &&
+        u >= g_pw_dm_min_addr.load(std::memory_order_acquire) &&
+        u <= g_pw_dm_max_addr.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return g_pw_flex_active.load(std::memory_order_acquire) != 0u &&
+           u >= g_pw_flex_min_addr.load(std::memory_order_acquire) &&
+           u <= g_pw_flex_max_addr.load(std::memory_order_acquire);
 }
 
 bool PwLookup(const void* ptr, size_t* out_usable) {
     if (!MightBePwPtr(ptr)) return false;
     bool found = false;
     LockPw();
-    for (size_t i = 0; i < kMaxPwSlots; ++i) {
-        if (g_pw_slots[i].user_ptr == ptr) {
-            if (out_usable != nullptr) *out_usable = g_pw_slots[i].usable_bytes;
+    size_t idx = HashPwPtr(ptr);
+    while (g_pw_table[idx].user_ptr != nullptr) {
+        if (g_pw_table[idx].user_ptr == ptr) {
+            if (out_usable != nullptr) *out_usable = g_pw_table[idx].usable_bytes;
             found = true;
             break;
         }
+        idx = (idx + 1u) & kPwHashMask;
     }
     UnlockPw();
     return found;
@@ -441,20 +478,48 @@ bool PwFree(void* ptr) {
     size_t payload_bytes = 0u;
     int64_t single_phys = -1;
     LockPw();
-    for (size_t i = 0; i < kMaxPwSlots; ++i) {
-        if (g_pw_slots[i].user_ptr == ptr) {
-            payload_bytes = g_pw_slots[i].usable_bytes;
-            single_phys = g_pw_slots[i].single_phys;
-            g_pw_slots[i].user_ptr = nullptr;
-            g_pw_slots[i].usable_bytes = 0u;
-            g_pw_slots[i].single_phys = -1;
+    size_t idx = HashPwPtr(ptr);
+    while (g_pw_table[idx].user_ptr != nullptr) {
+        if (g_pw_table[idx].user_ptr == ptr) {
+            payload_bytes = g_pw_table[idx].usable_bytes;
+            single_phys = g_pw_table[idx].single_phys;
+
+            // Tombstone-free backward-shift deletion to preserve O(1) probe chains.
+            size_t hole = idx;
+            size_t scan = (hole + 1u) & kPwHashMask;
+            while (g_pw_table[scan].user_ptr != nullptr) {
+                const size_t home = HashPwPtr(g_pw_table[scan].user_ptr);
+                if (((hole - home) & kPwHashMask) < ((scan - home) & kPwHashMask)) {
+                    g_pw_table[hole] = g_pw_table[scan];
+                    hole = scan;
+                }
+                scan = (scan + 1u) & kPwHashMask;
+            }
+            g_pw_table[hole] = PwSlot{};
+
+            if (single_phys == kFlexAnonMarker) {
+                if (g_pw_flex_active.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    g_pw_flex_min_addr.store(UINTPTR_MAX, std::memory_order_release);
+                    g_pw_flex_max_addr.store(0u, std::memory_order_release);
+                }
+            } else {
+                if (g_pw_dm_active.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                    g_pw_dm_min_addr.store(UINTPTR_MAX, std::memory_order_release);
+                    g_pw_dm_max_addr.store(0u, std::memory_order_release);
+                }
+            }
             g_pw_active.fetch_sub(1u, std::memory_order_acq_rel);
             break;
         }
+        idx = (idx + 1u) & kPwHashMask;
     }
     UnlockPw();
     if (payload_bytes == 0u) return false;
 
+    if (single_phys == kFlexAnonMarker) {
+        munmap(ptr, payload_bytes);
+        return true;
+    }
     if (single_phys >= 0) {
         sceKernelMunmap(ptr, payload_bytes);
         sceKernelReleaseDirectMemory(single_phys, payload_bytes);
@@ -466,10 +531,6 @@ bool PwFree(void* ptr) {
     auto* hdr_u8 = static_cast<uint8_t*>(ptr) - kPageSize;
     auto* hdr = reinterpret_cast<PwHeader*>(hdr_u8);
     const int64_t hdr_phys = hdr->hdr_phys;
-    if (hdr_phys == kFlexAnonMarker) {
-        munmap(hdr_u8, kPageSize + payload_bytes);
-        return true;
-    }
     const uint32_t cnt = hdr->count;
     // Unmap payload first while header page stays readable, release payload DM, then unmap/release header.
     sceKernelMunmap(ptr, payload_bytes);
@@ -541,7 +602,7 @@ void* __wrap_ps5_heap_calloc(size_t count, size_t bytes) {
 
 void* __wrap_ps5_heap_memalign(size_t alignment, size_t bytes) {
     if (bytes >= kDirectBypassBytes && bytes <= kMaxPiecewiseBytes && alignment <= kPageSize) {
-        void* dp = PwAlloc(bytes, false);
+        void* dp = PwAlloc(bytes, false, /*allow_small=*/false, alignment);
         if (dp != nullptr) return dp;
     }
     void* p = __real_ps5_heap_memalign(alignment, bytes);
@@ -549,7 +610,7 @@ void* __wrap_ps5_heap_memalign(size_t alignment, size_t bytes) {
     ps5_heap_trim();
     p = __real_ps5_heap_memalign(alignment, bytes);
     if (p != nullptr) return p;
-    return PwAlloc(bytes, false, /*allow_small=*/true);
+    return PwAlloc(bytes, false, /*allow_small=*/true, alignment);
 }
 
 void* __wrap_ps5_heap_realloc(void* pointer, size_t bytes) {

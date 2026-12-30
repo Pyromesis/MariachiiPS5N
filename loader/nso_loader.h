@@ -37,6 +37,7 @@ static_assert(sizeof(NsoHeader) == 0x100);
 
 struct LoadedNso {
     bool ok = false;
+    char name[32]{};
     uint64_t base_va = 0;
     uint64_t entry_pc = 0;
     uint64_t stack_top = 0;
@@ -48,6 +49,7 @@ struct LoadedNso {
     uint32_t ro_size = 0;
     uint32_t data_size = 0;
     uint32_t bss_size = 0;
+    uint64_t mapped_size = 0;
     bool was_lz4 = false;
 };
 
@@ -58,7 +60,9 @@ public:
     static constexpr uint64_t kDefaultStackVa = 0x0D000000ull;
     static constexpr size_t kDefaultStackSize = 128 * 1024;
     static constexpr uint64_t kDefaultTlsVa = 0x0D040000ull;
+    static constexpr uint64_t kMaxBssSize = 0xC0000000ull; // 3 GiB cap per module (backed lazily >= 4 MiB)
 
+    static bool ValidateHeader(const NsoHeader& hdr, uint64_t* out_total_size = nullptr);
     static bool DecompressLz4Block(const uint8_t* src, size_t src_size,
                                    uint8_t* dst, size_t dst_size);
     static bool DecompressZbicBlock(const uint8_t* src, size_t src_size,

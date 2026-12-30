@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -52,7 +54,8 @@ def main():
                 "VK_INSTANCE_LAYERS": os.environ.get("VK_INSTANCE_LAYERS"),
             }) + "\\n")
 
-    print(f"replay: loaded {mframe} | f123 passes=12 draws=240 comps=4 copies=1 gmmu=8 pages=16 ubo=64 KiB")
+    if "--seq" not in args:
+        print(f"replay: loaded {mframe} | f123 passes=12 draws=240 comps=4 copies=1 gmmu=8 pages=16 ubo=64 KiB")
     print("replay: v4 flags=0x0 buffers=3 inline=0 spans=0 queries=0")
     entry_key = Path(mframe).stem
     ecfg = cfg.get(entry_key, cfg.get("default", {}))
@@ -77,15 +80,26 @@ def main():
     img_w = int(ecfg.get("img_w", 64))
     img_h = int(ecfg.get("img_h", 48))
 
+    runs = 1
     if "--seq" in args:
         nframes = int(ecfg.get("seq_frames", 3))
         print(f"replay: loaded_seq {mframe} | frames={nframes}")
+        repeats = int(args[args.index("--repeat-live") + 1]) if "--repeat-live" in args else 1
+        runs = nframes * int(ecfg.get("seq_passes", repeats))
+        for i in range(runs):
+            fi = i % nframes
+            print(f"replay: mseq start frame {fi+1}/{nframes} f{100+fi} passes=12 draws=240")
+            if i >= nframes:
+                mae = (runs-i) / 100.0
+                peak = int(ecfg.get("seq_peak", i))
+                print(f"replay: repeat_live frame={i} mae={mae:.4f} max_ch={peak} diff_gt20_pct=0.0000 white_gt245_pct=0.0100")
+            print(f"replay: mseq frame {fi+1}/{nframes} f{100+fi} passes=12 draws=240 gpu=4.50 ms -> {out_png}")
         alt_px = int(ecfg.get("seq_alt_px", 0))
         luma_r = float(ecfg.get("seq_luma_range", 0.05))
         print(f"replay: mseq_flicker frames={nframes} luma_range={luma_r:.4f} even_odd=0.0100 tMAE=0.0200 alt_px={alt_px}")
     if "--from-stage1" in args:
         print("replay: from-stage1 parsed passes=12(rec=12) draws=240(rec=240) comps=4(rec=4) copies=1(rec=1)")
-    if "--repeat-live" in args:
+    if "--repeat-live" in args and "--seq" not in args:
         rl_mae = float(ecfg.get("repeat_live_mae", 0.0))
         print(f"replay: repeat_live frame=1 mae={rl_mae:.4f} max_ch=0 diff_gt20_pct=0.0000 white_gt245_pct=0.0000")
     if "--torture-aliasing" in args:
@@ -109,13 +123,17 @@ def main():
         if "--seq" in args:
             nframes = int(ecfg.get("seq_frames", 3))
             bad_fi = int(ecfg.get("bad_seq_frame", -1))
-            for fi in range(nframes):
+            for fi in range(runs):
+                if fi >= nframes and ecfg.get("skip_changed_images"):
+                    continue
                 f_arr = arr.copy()
+                if fi == ecfg.get("changed_step"):
+                    f_arr[0, 0, 0] += int(ecfg["seq_peak"])
                 if fi == bad_fi:
                     f_arr[:, :, :] = 255
                 Image.fromarray(f_arr, mode="RGB").save(out_png.with_name(f"{out_png.stem}_f{fi:02d}{out_png.suffix}"))
 
-    print(f"replay: rendered -> {out_png} ({img_w}x{img_h}) | total=12.3 ms (runs=1, gpu=4.50 ms, passes=12, draws=240)")
+    print(f"replay: rendered -> {out_png} ({img_w}x{img_h}) | total=12.3 ms (runs={runs}, gpu=4.50 ms, passes=12, draws=240)")
     return exit_code
 
 if __name__ == "__main__":
@@ -171,6 +189,99 @@ class TestMframeBank(unittest.TestCase):
             *extra,
             env=self.env,
         )
+
+    def test_writers_share_the_hub_directory_lock(self) -> None:
+        if __package__:
+            from . import mframe_bank as bank
+        else:
+            import mframe_bank as bank
+
+        class Probed(Exception):
+            pass
+
+        self.bank.mkdir()
+        bank.init_bank(self.bank)
+        fd = os.open(self.bank, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+
+        def check_lock(*_):
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            raise Probed
+
+        for cmd, args in [("init", []), ("tag", ["sample", "--add", "blue"]),
+                          ("add", ["sample", str(self.src_a), "--replay-bin", str(self.mock)]),
+                          ("update-golden", ["sample", "--reason", "test"])]:
+            with self.subTest(cmd=cmd):
+                method = "init_bank" if cmd == "init" else "load_manifest"
+                with mock.patch.object(bank, method, check_lock), self.assertRaises(Probed):
+                    bank.main([cmd, *args, "--bank", str(self.bank)])
+                # Even an exception releases the lock for the next writer.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def test_add_keeps_every_existing_golden(self):
+        sequence = self.root / "sample.mseq"
+        sequence.write_bytes(b"MSEQ01\x00\x00MOCK_SEQ")
+        self.assertEqual(self.add_sample("series", sequence).returncode, 0)
+        self.assertEqual(self.add_sample("single_f02", self.src_a).returncode, 0)
+
+        def snapshot():
+            return {p.relative_to(self.bank): p.read_bytes() for p in self.bank.rglob("*") if p.is_file()}
+
+        # A new key is not a guarantee of new filenames, in either direction.
+        for key, src in [("series_f01", self.src_b), ("single", sequence)]:
+            with self.subTest(key=key):
+                before = snapshot()
+                self.assertNotEqual(self.add_sample(key, src).returncode, 0)
+                self.assertEqual(snapshot(), before)
+        for i, suffix in enumerate(("frames/{}.mseq", "frames/{}.mframe", "golden/{}.meta.json",
+                                    "golden/{}.png", "golden/{}_f01.png")):
+            key = f"reserved{i}"
+            (self.bank / suffix.format(key)).write_bytes(b"preexisting")
+            with self.subTest(suffix=suffix):
+                before = snapshot()
+                self.assertNotEqual(self.add_sample(key, sequence).returncode, 0)
+                self.assertEqual(snapshot(), before)
+        self.assertEqual(self.add_sample("neighbor", self.src_b, "--symlink").returncode, 0)
+        self.assertTrue((self.bank / "frames" / "neighbor.mframe").is_symlink())
+
+    def test_add_rolls_back_only_its_own_files(self):
+        if __package__:
+            from . import mframe_bank as bank
+        else:
+            import mframe_bank as bank
+
+        bank.init_bank(self.bank)
+        before = (self.bank / "manifest.json").read_bytes()
+        preserved = self.bank / "golden" / "sample.png"
+
+        def fail_publication(*_):
+            # Another writer replaced an output between publication and rollback.
+            preserved.unlink()
+            preserved.write_bytes(b"replacement")
+            raise OSError("interrupted publication")
+
+        with mock.patch.object(bank, "save_manifest", side_effect=fail_publication):
+            rc = bank.main(["add", "sample", str(self.src_a), "--bank", str(self.bank),
+                            "--replay-bin", str(self.mock)])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(preserved.read_bytes(), b"replacement")
+        self.assertEqual((self.bank / "manifest.json").read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in self.bank.rglob("*") if p.is_file()),
+                         ["manifest.json", "sample.png"])
+
+    def test_missing_snapshot_is_not_a_golden(self):
+        if __package__:
+            from . import mframe_bank as bank
+        else:
+            import mframe_bank as bank
+
+        parsed = bank.parse_replay_output("")
+        parsed["mframe_flags"] = 8
+        self.assertIn("snapshot_read_failed", bank.check_runtime_invariants(parsed, bank.DEFAULT_THRESHOLDS))
+        parsed["mframe_flags"] = 0
+        self.assertNotIn("snapshot_read_failed", bank.check_runtime_invariants(parsed, bank.DEFAULT_THRESHOLDS))
 
     def test_init_add_env_and_status(self) -> None:
         r = run_cli("init", "--bank", str(self.bank), env=self.env)
@@ -347,6 +458,124 @@ class TestMframeBank(unittest.TestCase):
         self.assertNotEqual(r2.returncode, 0)
         self.assertIn("nan(total=3,prod=1)", r2.stderr)
         self.assertFalse((self.bank / "golden" / "bad_nan.png").exists())
+
+    def test_changed_repeats_use_original_frame_thresholds(self) -> None:
+        src = self.root / "clip.mseq"
+        src.write_bytes(b"MSEQ01\x00\x00MOCK_SEQ")
+        self.assertEqual(self.add_sample("clip", src).returncode, 0)
+        args = ["run", "--bank", str(self.bank), "--replay-bin", str(self.mock), "--repeat-live", "3"]
+        for peak, missing, reason in [(0, True, ""), (1, False, ""), (8, False, "p3_f01:max_ch(8>2)"),
+                                      (8, True, "p2_f00:missing_output")]:
+            with self.subTest(peak=peak, missing=missing):
+                self.set_cfg({"clip": {"seq_peak": peak, "changed_step": 7, "skip_changed_images": missing}})
+                result = run_cli(*args, env=self.env)
+                self.assertEqual(result.returncode, int(bool(reason)), result.stdout + result.stderr)
+                if reason:
+                    self.assertIn(reason, result.stdout)
+
+    def test_sequence_live_repeats(self) -> None:
+        src = self.root / "clip.mseq"
+        src.write_bytes(b"MSEQ01\x00\x00MOCK_SEQ")
+        self.set_cfg({"clip": {"has_stage1": True}})
+        self.assertEqual(self.add_sample("clip", src, "--max-mae", "0.15").returncode, 0)
+        args = ["run", "--bank", str(self.bank), "--replay-bin", str(self.mock), "--from-stage1-if-present"]
+        run = run_cli(*args, "--repeat-live", "3", env=self.env)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        flags = json.loads(self.env_log.read_text().splitlines()[-1])["args"]
+        self.assertIn("--from-stage1", flags)
+        self.assertIn("--repeat-live", flags)
+        self.assertEqual(flags[flags.index("--repeat-live") + 1], "3")
+        self.assertEqual(flags[flags.index("--repeat-live-max-mae") + 1], "0.15")
+        row = json.loads((self.bank / "reports/last_report.json").read_text())["results"][0]
+        self.assertEqual((row["seq_frames"], row["runs"], row["repeat_passes"]), (3, 9, 3))
+        self.assertEqual(row["repeat_live_comparisons"], 6)
+        self.assertEqual(row["repeat_live_max_mae"], 0.06)
+        maxima = row["repeat_live_frame_max"]
+        self.assertEqual([m["mae"] for m in maxima], [0.06, 0.05, 0.04])
+        self.assertEqual([m["max_channel_diff"] for m in maxima], [6, 7, 8])
+
+        # A one-pass binary can produce perfect goldens while ignoring --repeat-live.
+        self.set_cfg({"clip": {"seq_passes": 1}})
+        short = run_cli(*args, "--repeat-live", "2", env=self.env)
+        self.assertEqual(short.returncode, 1, short.stdout)
+        self.assertIn("seq_runs(", short.stdout)
+        alias = run_cli(*args, "--torture-aliasing", env=self.env)
+        self.assertEqual(alias.returncode, 1, alias.stdout)
+        self.assertIn("torture_aliasing(unsupported_mseq)", alias.stdout)
+
+        # Normal replay must also reject extra source frames with no golden.
+        self.set_cfg({"clip": {"seq_frames": 4}})
+        missing = run_cli(*args, env=self.env)
+        self.assertEqual(missing.returncode, 1, missing.stdout)
+        self.assertIn("seq_goldens(", missing.stdout)
+        row = json.loads((self.bank / "reports/last_report.json").read_text())["results"][0]
+        self.assertEqual((row["seq_frames"], row["runs"], row["repeat_passes"]), (4, 4, 1))
+
+    def test_sequence_requires_complete_replay_evidence(self) -> None:
+        if __package__:
+            from . import mframe_bank as bank
+        else:
+            import mframe_bank as bank
+
+        src = self.root / "clip.mseq"
+        src.write_bytes(b"MSEQ01\x00\x00MOCK_SEQ")
+        self.assertEqual(self.add_sample("clip", src).returncode, 0)
+        entry = bank.load_manifest(self.bank)["entries"]["clip"]
+        rc, output, _ = bank.run_replay_cmd(self.mock, [
+            str(src), "--seq", "--repeat-live", "2", "--out", str(self.root / "clip.png")])
+        self.assertEqual(rc, 0)
+
+        def evaluate(log, sample=entry):
+            with mock.patch.object(bank, "run_replay_cmd", return_value=(0, log, bank.parse_replay_output(log))):
+                return bank.eval_entry(self.bank, sample, self.mock, 1, False, False, False, self.root, repeat_live=2)
+
+        self.assertEqual(evaluate(output)["status"], "PASS")
+        # Keep every PNG and the process exit code intact while corrupting the evidence.
+        for old, new in [
+            ("loaded_seq", "ignored"), ("mseq frame 1/3", "mseq start frame 1/3"),
+            ("mseq frame 2/3", "mseq frame 1/3"), ("mseq frame 3/3", "mseq frame 3/4"),
+            ("mseq frame 2/3 f101", "mseq frame 2/3 f999"),
+            ("repeat_live frame=4", "ignored"), ("repeat_live frame=5", "repeat_live frame=4"),
+            ("mseq_flicker frames=3", "mseq_flicker frames=6"), ("runs=6", "runs=3"),
+            ("mseq_flicker", "ignored"), ("rendered ->", "ignored"),
+        ]:
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, output)
+                self.assertEqual(evaluate(output.replace(old, new, 1))["status"], "FAIL")
+        # Keep exactly the same comparison rows and indices, but move them
+        # outside the matching frame's start/completion interval.
+        rows = output.splitlines()
+        checks = [line for line in rows if "replay: repeat_live frame=" in line]
+        self.assertEqual(len(checks), 3)
+        for offset in (-1, 1):
+            with self.subTest(offset=offset):
+                moved = rows.copy()
+                index = moved.index(checks[0])
+                moved.insert(index + offset, moved.pop(index))
+                self.assertEqual(evaluate("\n".join(moved))["status"], "FAIL")
+        grouped = [line for line in rows if line not in checks]
+        end = next(i for i, line in enumerate(grouped) if "mseq_flicker" in line)
+        grouped[end:end] = checks
+        self.assertEqual(evaluate("\n".join(grouped))["status"], "FAIL")
+
+        # Corrupt all pass completions identically. Comparing them only against
+        # one another would miss the disagreement with the original requests.
+        for old, new in [
+            ("mseq frame 2/3 f101", "mseq frame 2/3 f999"),
+            ("mseq frame 2/3 f101", "mseq frame 2/3 f100"),
+            ("mseq start frame 1/3", "missing frame 1/3"),
+            ("mseq start frame 3/3", "mseq start frame 2/3"),
+        ]:
+            with self.subTest(all_passes=old, new=new):
+                self.assertEqual(output.count(old), 2)
+                self.assertEqual(evaluate(output.replace(old, new))["status"], "FAIL")
+        rows = output.splitlines()
+        index = next(i for i, line in enumerate(rows) if "mseq frame 1/3" in line)
+        rows[index], rows[index + 1] = rows[index + 1], rows[index]
+        self.assertEqual(evaluate("\n".join(rows))["status"], "FAIL")
+        for goldens in ([], entry["seq_goldens"][:-1]):
+            with self.subTest(goldens=goldens):
+                self.assertEqual(evaluate(output, dict(entry, seq_goldens=goldens))["status"], "FAIL")
 
     def test_layer3_upgrades_metrics_torture_stage1_and_mseq(self) -> None:
         # 1. Stage-1 metadata detection + --from-stage1-if-present + --repeat-live + --torture-aliasing

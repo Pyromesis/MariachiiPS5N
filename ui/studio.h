@@ -20,6 +20,7 @@ struct StudioView {
     int32_t highlight = -1;
     bool dark = false;
     bool by_joint = false;
+    int32_t backdrop = -1;
 };
 
 class StudioRenderer {

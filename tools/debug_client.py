@@ -14,6 +14,11 @@ import tempfile
 import time
 from pathlib import Path
 
+if __package__:
+    from . import ps5_lock
+else:
+    import ps5_lock
+
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     chunks = []
@@ -40,6 +45,7 @@ def recv_line(sock: socket.socket) -> str:
         buf.extend(b)
 
 
+@ps5_lock.session("debug command")
 def send_cmd(host: str, port: int, cmd: str, timeout: float = 20.0):
     if cmd.partition(" ")[0] in ("capture_mframe", "capture_mseq", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
         raise ValueError("use download() with a private output path")
@@ -58,6 +64,7 @@ def send_cmd(host: str, port: int, cmd: str, timeout: float = 20.0):
         raise RuntimeError(f"unexpected header: {hdr!r}")
 
 
+@ps5_lock.session("debug upload")
 def send_upload(host: str, port: int, header_cmd: str, payload: bytes, timeout: float = 30.0):
     """Send a command header line followed immediately by exact binary payload bytes on one TCP stream."""
     with socket.create_connection((host, port), timeout=timeout) as sock:
@@ -113,6 +120,7 @@ def receive_file(sock, out, command):
             return total
 
 
+@ps5_lock.session("debug capture")
 def fetch_binary(host: str, port: int, command: str, timeout: float = 20.0) -> bytes:
     """Download a BIN or STREAM payload directly into memory (e.g. timeline, sync_trace)."""
     buf = io.BytesIO()
@@ -123,6 +131,7 @@ def fetch_binary(host: str, port: int, command: str, timeout: float = 20.0) -> b
     return buf.getvalue()
 
 
+@ps5_lock.session("debug download")
 def download(host, port, command, destination, timeout):
     dest = Path(destination)
     # Same filesystem for atomic publication. Never truncate the previous
@@ -155,9 +164,10 @@ ROUTES = {
 # Replace the input every two seconds. Allow a late reply without a
 # neutral frame, while keeping a bounded expiry on disconnect.
 MOTION_HOLD_MS = 2500
-PAD_ACK = re.compile(r"pad btn=0x0 ms=(\d+) ls=\((-?\d+),(-?\d+)\) rs=\((-?\d+),(-?\d+)\)(?: ns=(\d+))?")
+PAD_ACK = re.compile(r"pad (?:p1 )?btn=0x0 ms=(\d+) ls=\((-?\d+),(-?\d+)\) rs=\((-?\d+),(-?\d+)\)(?: ns=(\d+))?")
 
 
+@ps5_lock.session("controller motion")
 def run_motion(host, port, cycles, route, timeout):
     steps = ROUTES[route]
     start = time.monotonic()
@@ -283,6 +293,11 @@ def main():
     sp_ms.add_argument("--trigger-pass-delta", action="store_true",
                        help="wait up to 12 seconds for a pass-count change before starting the sequence")
     sp_ms.add_argument("--out")
+    sp_mb = sub.add_parser("capture_mboot", help="export zstd-compressed .mboot boot choreography trace over TCP")
+    sp_mb.add_argument("--out", help="destination .mboot.zst path")
+    sp_mba = sub.add_parser("mboot_arm", help="arm boot-from-frame-0 .mboot recording across next soft-restart (0 disarms)")
+    sp_mba.add_argument("presents", nargs="?", type=int, default=180, help="max presents to record (0..2000, default 180)")
+    sub.add_parser("mboot_status", help="query live .mboot recorder status JSON")
     timeline = sub.add_parser("timeline", help="export recent per-present measurements after a clean interval")
     timeline.add_argument("--out", help="binary input to tools/frame_metrics.py")
     trace = sub.add_parser("cpu_trace", help="short CPU scheduling profile on a development build")
@@ -309,6 +324,10 @@ def main():
     sp_hjit.add_argument("scope", nargs="?", default="all", choices=["tier2", "all"])
     sp_hsh = sub.add_parser("hot_shader_invalidate", help="invalidate a compiled shader by guest GPU VA (hex)")
     sp_hsh.add_argument("va")
+    sp_mc = sub.add_parser("mcrash", help="pull /data/mariachii/latest.mcrash (live TCP with exact FTP RETR fallback)")
+    sp_mc.add_argument("--out", required=True, help="destination .mcrash path")
+    sp_mc.add_argument("--ftp-port", type=int, default=2121)
+    sp_mc.add_argument("--triage", action="store_true", help="run tools/mcrash_triage.py after pulling")
     sp_hload = sub.add_parser("hot_load", help="upload and atomically swap a relocatable hot module ELF (.o)")
     sp_hload.add_argument("slot")
     sp_hload.add_argument("file")
@@ -318,6 +337,7 @@ def main():
     sp_burst.add_argument("--out", help="new host directory")
 
     sub.add_parser("quit", help="end the title now so tools/run.sh returns without waiting for its timeout")
+    sub.add_parser("failed_shaders", help="list persistent SPIR-V/reflect shader compile failures")
     sub.add_parser("return_to_menu", help="trigger the in-game quit-to-main-menu path cleanly")
     sub.add_parser("dump_threads", help="dump live guest thread/core/SVC stall state immediately")
     motion = sub.add_parser("motion", help="repeat a timed walking and camera sweep using only stick input")
@@ -366,6 +386,11 @@ def main():
     if args.timeout <= 0:
         p.error("timeout must be positive")
 
+    with ps5_lock.session(f"debug_client {args.cmd}"):
+        return _dispatch(args, p)
+
+
+def _dispatch(args, p):
     if args.cmd == "motion":
         if not 1 <= args.cycles <= 150:
             p.error("cycles must be in 1..150")
@@ -404,11 +429,12 @@ def main():
               f"min={flat.min(0).round(4).tolist()} max={flat.max(0).round(4).tolist()} mean={flat.mean(0).round(5).tolist()}")
         return
 
-    if args.cmd in ("capture_mframe", "capture_mseq", "timeline", "burst") and not args.out:
+    if args.cmd in ("capture_mframe", "capture_mseq", "capture_mboot", "timeline", "burst") and not args.out:
         root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "mariachii"
         root /= "runs" if args.cmd == "timeline" else "captures"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        suffix = {"capture_mframe": ".mframe", "capture_mseq": ".mseq", "timeline": ".bin", "burst": ""}[args.cmd]
+        suffix = {"capture_mframe": ".mframe", "capture_mseq": ".mseq", "capture_mboot": ".mboot.zst",
+                  "timeline": ".bin", "burst": ""}[args.cmd]
         args.out = str(root / f"{args.cmd}-{time.time_ns()}{suffix}")
 
     if args.cmd == "burst":
@@ -449,6 +475,36 @@ def main():
         print(f"Saved frames {ids[0]}..{ids[-1]} in {dest}")
         return
 
+    if args.cmd == "mcrash":
+        import ftplib
+        import subprocess
+        dest = Path(args.out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        pulled_via = ""
+        try:
+            kind, data = send_cmd(args.host, args.port, "get_mcrash", min(args.timeout, 10.0))
+            if kind == "bin" and data:
+                dest.write_bytes(data)
+                pulled_via = f"TCP :{args.port}"
+        except (OSError, RuntimeError):
+            pass
+        if not pulled_via:
+            with ftplib.FTP() as ftp:
+                ftp.connect(args.host, args.ftp_port, timeout=min(args.timeout, 15.0))
+                ftp.login()
+                buf = io.BytesIO()
+                ftp.retrbinary("RETR /data/mariachii/latest.mcrash", buf.write)
+                data = buf.getvalue()
+                if not data:
+                    raise RuntimeError("empty /data/mariachii/latest.mcrash")
+                dest.write_bytes(data)
+                pulled_via = f"FTP :{args.ftp_port}"
+        print(f"Saved {dest} ({dest.stat().st_size} bytes via {pulled_via})")
+        if args.triage:
+            triage = Path(__file__).resolve().parent / "mcrash_triage.py"
+            subprocess.run([sys.executable, "-B", str(triage), str(dest)], check=False)
+        return
+
     if args.cmd == "hot_load":
         data = Path(args.file).read_bytes()
         if not data or len(data) > (4 << 20):
@@ -458,7 +514,7 @@ def main():
         sys.stdout.write(text)
         return
 
-    if args.cmd in ("capture_mframe", "capture_mseq", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
+    if args.cmd in ("capture_mframe", "capture_mseq", "capture_mboot", "timeline", "cpu_trace", "guest_trace", "sync_trace"):
         command = args.cmd
         if command in ("cpu_trace", "guest_trace", "sync_trace"):
             command += f" {args.ms}"
@@ -470,9 +526,23 @@ def main():
         print(f"Saved {args.out} ({total} bytes)")
         return
 
+    if args.cmd == "mboot_arm":
+        kind, text = send_cmd(args.host, args.port, f"mboot_arm {args.presents}", args.timeout)
+        assert kind == "text"
+        sys.stdout.write(text)
+        return
+
+    if args.cmd == "mboot_status":
+        kind, text = send_cmd(args.host, args.port, "mboot_status", args.timeout)
+        assert kind == "text"
+        sys.stdout.write(text)
+        return
+        return
+
     cmd_map = {
         "ping": "ping",
         "status": "status",
+        "failed_shaders": "failed_shaders",
         "frame_stats": lambda: f"frame_stats {args.action}",
         "pads": "pads",
         "pass_dump": "pass_dump",

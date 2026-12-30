@@ -11,6 +11,11 @@ import subprocess
 import sys
 from PIL import Image, ImageDraw
 
+if __package__:
+    from . import ps5_lock
+else:
+    import ps5_lock
+
 HOST = os.environ.get("PS5_HOST", "192.168.50.115")
 PORT = int(os.environ.get("PS5_FTP_PORT", "2121"))
 
@@ -33,6 +38,14 @@ def main():
         print("No saved shots found in", log_path)
         return
 
+    pngs = pull_remote(shots, out_dir)
+    print(f"Downloaded {len(pngs)} screenshots into {out_dir}")
+    if pngs:
+        make_sheet(pngs, out_dir)
+
+
+@ps5_lock.session("pull screenshots")
+def pull_remote(shots, out_dir):
     ftp = ftplib.FTP()
     ftp.connect(HOST, PORT, timeout=15)
     ftp.login()
@@ -57,11 +70,10 @@ def main():
     except Exception:
         pass
     ftp.quit()
+    return pngs
 
-    print(f"Downloaded {len(pngs)} screenshots into {out_dir}")
-    if not pngs:
-        return
 
+def make_sheet(pngs, out_dir):
     # Build a crisp contact sheet (4 columns, 320x180 tiles) for rapid visual inspection
     cols = 4
     rows = math.ceil(len(pngs) / cols)

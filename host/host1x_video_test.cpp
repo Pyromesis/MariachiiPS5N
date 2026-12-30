@@ -3,6 +3,7 @@
 
 #include "gpu/tegra_swizzle.h"
 #include "video/host1x_video.h"
+#include "video/nx2_vdec.h"
 
 #include <atomic>
 #include <cstdio>
@@ -457,6 +458,125 @@ int TestVicSwizzleAndSyncptPipeline() {
     return 0;
 }
 
+int TestDecodedPlanes() {
+    std::vector<uint8_t> ram(65536);
+    Host1xIovaTable table;
+    VideoSurfaces frames;
+    NvdecUnit nv;
+    const uint32_t base = table.MapBuffer(1, 0, ram.size());
+    const Host1xIovaTable::Access memory{table, ram.data(), table.Epoch()};
+    auto set = [&](uint32_t m, uint32_t v) { return nv.Write(m, v, memory, 9, frames); };
+    auto store = [&](unsigned i, uint32_t word) {
+        std::memcpy(ram.data()+i, &word, sizeof(word));
+    };
+    auto uniform = [&](unsigned dst, uint8_t y, uint8_t u, uint8_t v) {
+        const auto frame = frames.Lookup(dst, memory.Identity(dst));
+        if (!frame || frame->width != 16 || frame->height != 16) return false;
+        const uint8_t expected[]{y,u,v};
+        for (unsigned i = 0; i < 3; ++i)
+            for (int j = 0; j < (i ? 64 : 256); ++j)
+                if (frame->owned_planes[i][j] != expected[i]) return false;
+        return true;
+    };
+    CHECK(set(0x80, 3));
+    CHECK(set(0x101, base >> 8));
+    CHECK(set(0x102, (base+4096) >> 8));
+    CHECK(set(0x10d, (base+8192) >> 8));
+    store(0x60, 1); store(0x64, 1); store(0x68, 1);
+    store(0xb0, 0x9002); store(0xb4, 1u << 2);
+    // A single 16x16 IDR slice with PPS 3, no parameter NALs and one PCM block.
+    H264BitWriter slice;
+    slice.WriteU(0x65, 8);
+    slice.WriteUe(0); slice.WriteUe(2); slice.WriteUe(3);
+    slice.WriteU(0,4); slice.WriteUe(0); slice.WriteU(0,2); slice.WriteSe(0);
+    slice.WriteUe(25); slice.Flush();
+    for (int i = 0; i < 384; ++i) slice.WriteU(i < 256 ? 87 : i < 320 ? 54 : 201, 8);
+    slice.End();
+    store(0x48, uint32_t(slice.Bytes().size()));
+    std::memcpy(&ram[4096], slice.Bytes().data(), slice.Bytes().size());
+    CHECK(set(0xc0, 1));
+    CHECK(uniform(base+8192, 87, 54, 201));
+    store(0x48, 65536);
+    CHECK(!set(0xc0, 1));
+    CHECK(!set(0x200, 0));
+    frames.Release(9);
+    CHECK(!frames.Lookup(base+8192, memory.Identity(base+8192)));
+
+    // Lossless VP9 tile payloads for two synthetic 16x16 YUV frames.
+    // Neither buffer contains a VP9 uncompressed or compressed frame header.
+    constexpr uint8_t tile[]{0x57,0xab,0xff,0xff,0xfc,0xbf,0x20,0x37,0xff,0xff,
+                             0xff,0xf5,0xde,0xc4,0x1f,0xff,0xcb,0x66,0x30,0x00};
+    std::fill(ram.begin(), ram.end(), 0);
+    CHECK(set(0x80, 9)); CHECK(set(0x170, (base+16384) >> 8));
+    CHECK(set(0x10f, (base+8192) >> 8));
+    store(0x60, 16u | (16u<<16)); store(0x68, 1);
+    store(0x30, sizeof(tile));
+    ram[0x76] = 1;
+    std::memcpy(&ram[4096], tile, sizeof(tile));
+    CHECK(set(0xc0, 1));
+    CHECK(uniform(base+8192, 160, 70, 123));
+    store(0x68, 0x12); store(0x30, 2);
+    ram[0x78] = 1;
+    ram[4096] = 0x42; ram[4097] = 0x40;
+    for (unsigned i = 0; i < 3; ++i) CHECK(set(0x10c+i, (base+8192) >> 8));
+    CHECK(set(0x10f, (base+12288) >> 8));
+    CHECK(set(0xc0, 1));
+    CHECK(uniform(base+12288, 160, 70, 123));
+    ram[0x77] = 6; ram[0x72] = 1;
+    CHECK(!set(0xc0, 1));
+    table.FreeNvMapHandle(1);
+    CHECK(table.MapBuffer(2, 0, ram.size()) == base);
+    CHECK(!memory.Identity(base+8192));
+    const Host1xIovaTable::Access fresh{table, ram.data(), table.Epoch()};
+    CHECK(!frames.Lookup(base+8192, fresh.Identity(base+8192)));
+    return 0;
+}
+
+int TestTransactionBoundaries() {
+    Host1xIovaTable table;
+    std::vector<uint8_t> ram(4096, 0x5a);
+    const uint32_t base = table.MapBuffer(7, 0, ram.size()-1);
+    const Host1xIovaTable::Access old{table, ram.data(), table.Epoch()};
+    const uint8_t src[]{1,2};
+    Host1xIovaTable::Plane p[]{{base,src},{base+4094,src}};
+    uint64_t addrs[2]{};
+    CHECK(!old.Write(p, addrs) && ram.front() == 0x5a);
+    p[1].address = base + 1;
+    CHECK(!old.Write(p, addrs) && ram.front() == 0x5a);
+    p[1].address = base + 8;
+    table.FreeNvMapHandle(7);
+    CHECK(table.MapBuffer(8,0,4096) == base);
+    CHECK(!old.Write(p, addrs) && ram.front() == 0x5a);
+
+    Host1xCdmaParser parser;
+    Host1xCdmaParser::Sink sink{};
+    const uint32_t incomplete[]{MakeHost1xHeader(Host1xSubmissionMode::Incrementing, 4, 2), 4};
+    CHECK(!parser.ProcessWords(incomplete, 2, sink));
+    uint32_t loop[]{MakeHost1xHeader(Host1xSubmissionMode::Gather, 0, 2), base};
+    sink.ctx = loop;
+    sink.gather = [](uint32_t, void* dst, size_t n, void* opaque) {
+        if (n != 8) return false;
+        std::memcpy(dst, opaque, n);
+        return true;
+    };
+    CHECK(!parser.ProcessWords(loop, 2, sink));
+    Host1xEngine e;
+    e.Init(ram.data(), {});
+    const auto ch = e.OpenChannel(Host1xChannelKind::Vic, 18);
+    CHECK(ch != 0);
+    std::vector<uint32_t> wait;
+    AppendSetClass(wait, Host1xClassId::Control);
+    wait.push_back(MakeHost1xHeader(Host1xSubmissionMode::Incrementing, 0x4e, 1));
+    wait.push_back(15);
+    wait.push_back(MakeHost1xHeader(Host1xSubmissionMode::Incrementing, 0x50, 1));
+    wait.push_back(9);
+    CHECK(e.Submit(ch, wait.data(), wait.size()));
+    e.CloseChannel(ch);
+    e.Shutdown();
+    return 0;
+}
+
+
 int TestBitWriters() {
     // Verify H264 Exp-Golomb coding:
     // ue(0)=1, ue(1)=010, ue(2)=011, se(-1)=011, se(1)=010 -> bits: 1 010 011 011 010 + end(1) = 10100110 11010100
@@ -470,6 +590,16 @@ int TestBitWriters() {
     CHECK(h.Bytes().size() == 2u);
     CHECK(h.Bytes()[0] == 0xA6u);
     CHECK(h.Bytes()[1] == 0xD4u);
+
+    // 64-bit Exp-Golomb boundary: ue(0xFFFFFFFF) = 32 zero bits + 1 + 32 zero bits (65 bits) + RBSP stop bit.
+    H264BitWriter h64;
+    h64.WriteUe(0xFFFFFFFFu);
+    h64.End();
+    CHECK(h64.Bytes().size() == 9u);
+    CHECK(h64.Bytes()[0] == 0u && h64.Bytes()[1] == 0u && h64.Bytes()[2] == 0u && h64.Bytes()[3] == 0u);
+    CHECK(h64.Bytes()[4] == 0x80u);
+    CHECK(h64.Bytes()[5] == 0u && h64.Bytes()[6] == 0u && h64.Bytes()[7] == 0u);
+    CHECK(h64.Bytes()[8] == 0x40u);
 
     VpxBitStreamWriter v;
     v.WriteU(0x2u, 2u);
@@ -491,13 +621,62 @@ int TestBitWriters() {
     return 0;
 }
 
+int TestNx2VdecPostStopFence() {
+    std::atomic<uint32_t> cb_state[2]{};
+    Nx2VideoEngine eng;
+    eng.Init(
+        nullptr, nullptr,
+        [](uint32_t sp, bool, void* u) {
+            auto* arr = static_cast<std::atomic<uint32_t>*>(u);
+            arr[0].store(sp, std::memory_order_release);
+            arr[1].fetch_add(1u, std::memory_order_acq_rel);
+        },
+        cb_state);
+    eng.Configure("video/avc", 640u, 360u, 10u);
+    eng.Start();
+    const uint32_t r1 = eng.RegisterOrReleaseBuffer(100u, /*is_release=*/false, 1u);
+    CHECK(r1 == 11u);
+    eng.Stop();
+    CHECK(eng.CompletedSyncpt() == 11u);
+
+    // Release after Stop must complete its fence immediately without waiting on decode worker
+    // and must never double-increment syncpt_cur_ if drained later.
+    const uint32_t r2 = eng.RegisterOrReleaseBuffer(100u, /*is_release=*/true, 2u);
+    CHECK(r2 == 12u);
+    CHECK(eng.CompletedSyncpt() == 12u);
+    CHECK(cb_state[0].load(std::memory_order_acquire) == 12u);
+    CHECK(cb_state[1].load(std::memory_order_acquire) >= 2u);
+    eng.Finalize();
+    CHECK(eng.CompletedSyncpt() == 12u);
+
+    // Fix 11N: live Configure must preserve registered images & syncpt without tearing down session
+    {
+        Nx2VideoEngine eng2;
+        eng2.Init(nullptr, nullptr, nullptr, nullptr);
+        eng2.Configure("video/avc", 640u, 360u, 20u);
+        eng2.Start();
+        const uint32_t s1 = eng2.RegisterOrReleaseBuffer(200u, /*is_release=*/false, 1u);
+        CHECK(s1 == 21u);
+        eng2.Configure("video/avc", 1280u, 720u, 21u);
+        const uint32_t s2 = eng2.RegisterOrReleaseBuffer(201u, /*is_release=*/false, 1u);
+        CHECK(s2 == 22u);
+        eng2.Stop();
+        CHECK(eng2.CompletedSyncpt() == 22u);
+        eng2.Finalize();
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
     if (TestIovaDeferredUnmapAndReclaim() != 0) return 1;
     if (TestCdmaParserOpcodes() != 0) return 1;
     if (TestVicSwizzleAndSyncptPipeline() != 0) return 1;
+    if (TestDecodedPlanes() != 0) return 1;
+    if (TestTransactionBoundaries() != 0) return 1;
     if (TestBitWriters() != 0) return 1;
+    if (TestNx2VdecPostStopFence() != 0) return 1;
     std::printf("host1x_video_test: ALL PASS\n");
     return 0;
 }

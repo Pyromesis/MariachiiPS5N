@@ -13,11 +13,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <linux/falloc.h>
 #include <malloc.h>
+#include <mutex>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
@@ -283,8 +285,34 @@ int32_t sceKernelMunmap(void* address, size_t length) {
 }
 
 int32_t sceKernelQueryMemoryProtection(void* address, void** start, void** end, uint32_t* protection) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(address);
+    FILE* f = std::fopen("/proc/self/maps", "r");
+    if (f != nullptr) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            unsigned long long lo = 0, hi = 0;
+            char perms[8]{};
+            if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3) continue;
+            if (addr < static_cast<uintptr_t>(lo)) break;
+            if (addr >= static_cast<uintptr_t>(lo) && addr < static_cast<uintptr_t>(hi)) {
+                std::fclose(f);
+                if (start) *start = reinterpret_cast<void*>(static_cast<uintptr_t>(lo));
+                if (end) *end = reinterpret_cast<void*>(static_cast<uintptr_t>(hi));
+                if (protection) {
+                    uint32_t p = 0u;
+                    if (perms[0] == 'r') p |= PS5_KERNEL_PROT_CPU_READ;
+                    if (perms[1] == 'w') p |= PS5_KERNEL_PROT_CPU_WRITE;
+                    if (perms[2] == 'x') p |= PS5_KERNEL_PROT_CPU_EXEC;
+                    *protection = p;
+                }
+                return 0;
+            }
+        }
+        std::fclose(f);
+        return -1;
+    }
     const size_t page_sz = 4096u;
-    const uintptr_t page = reinterpret_cast<uintptr_t>(address) & ~(page_sz - 1u);
+    const uintptr_t page = addr & ~(page_sz - 1u);
     if (msync(reinterpret_cast<void*>(page), page_sz, MS_ASYNC) != 0) {
         return -1;
     }
@@ -336,6 +364,31 @@ int32_t sceKernelJitMapSharedMemory(int fd, int protection, void** address) {
     if (p == MAP_FAILED) return -1;
     *address = p;
     return 0;
+}
+
+uint64_t sceKernelGetTscFrequency(void) {
+    // The translated counter uses rdtsc directly. Calibrate once per process
+    // against raw Linux monotonic time, independently of platform::NowNs.
+    static const auto frequency = [] {
+        auto now = [] {
+            timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+            return uint64_t(ts.tv_sec) * 1000000000ull + ts.tv_nsec;
+        };
+        auto stamp = [&] {
+            unsigned aux = 0;
+            auto t0 = now();
+            auto cycles = __rdtscp(&aux);
+            auto t1 = now();
+            return std::pair{cycles, t0 + (t1 - t0) / 2};
+        };
+        const auto a = stamp();
+        usleep(12000);
+        const auto b = stamp();
+        return uint64_t((static_cast<unsigned __int128>(b.first - a.first) * 1000000000u) /
+                        std::max(1ull, b.second - a.second));
+    }();
+    return frequency;
 }
 
 uint64_t sceKernelReadTsc(void) {
@@ -433,10 +486,13 @@ struct HostMockPadSlot {
     uint8_t sample[120]{};
 };
 static HostMockPadSlot g_host_mock_pads[8]{};
+// The desktop event loop publishes samples while the guest HID ticker reads them.
+static std::mutex g_pad_mutex;
 static bool g_host_mock_active = false;
 static int32_t g_host_mock_init_uid = 1;
 
 void mariachii_host_reset_mock_pads(void) {
+    std::lock_guard lock(g_pad_mutex);
     for (auto& s : g_host_mock_pads) s = HostMockPadSlot{};
     g_host_mock_active = false;
     g_host_mock_init_uid = 1;
@@ -444,6 +500,7 @@ void mariachii_host_reset_mock_pads(void) {
 void mariachii_host_set_mock_pad(uint32_t slot, int32_t user_id, int32_t port_type,
                                  const void* sample120, bool enabled) {
     if (slot >= 8u) return;
+    std::lock_guard lock(g_pad_mutex);
     g_host_mock_active = true;
     auto& s = g_host_mock_pads[slot];
     s.user_id = user_id;
@@ -458,10 +515,12 @@ void mariachii_host_set_mock_pad(uint32_t slot, int32_t user_id, int32_t port_ty
 
 int sceUserServiceInitialize(const void* /*params*/) { return 0; }
 int sceUserServiceGetInitialUser(int32_t* user_id) {
+    std::lock_guard lock(g_pad_mutex);
     if (user_id) *user_id = g_host_mock_active ? g_host_mock_init_uid : 1;
     return 0;
 }
 int sceUserServiceGetLoginUserIdList(void* login_user_id_list) {
+    std::lock_guard lock(g_pad_mutex);
     if (!login_user_id_list) return -1;
     auto* ids = static_cast<int32_t*>(login_user_id_list);
     for (int i = 0; i < 8; ++i) ids[i] = -1;
@@ -482,6 +541,7 @@ int sceUserServiceGetLoginUserIdList(void* login_user_id_list) {
 }
 int scePadInit(void) { return 0; }
 int scePadOpen(int32_t user_id, int32_t port_type, int32_t index, const void* /*params*/) {
+    std::lock_guard lock(g_pad_mutex);
     if (!g_host_mock_active) return -1;
     for (int i = 0; i < 8; ++i) {
         auto& s = g_host_mock_pads[i];
@@ -494,6 +554,7 @@ int scePadOpen(int32_t user_id, int32_t port_type, int32_t index, const void* /*
     return -1;
 }
 int scePadGetHandle(int32_t user_id, int32_t port_type, int32_t index) {
+    std::lock_guard lock(g_pad_mutex);
     if (!g_host_mock_active) return -1;
     for (int i = 0; i < 8; ++i) {
         const auto& s = g_host_mock_pads[i];
@@ -504,6 +565,7 @@ int scePadGetHandle(int32_t user_id, int32_t port_type, int32_t index) {
     return -1;
 }
 int scePadReadState(int32_t handle, void* sample) {
+    std::lock_guard lock(g_pad_mutex);
     if (!g_host_mock_active || !sample) return -1;
     const int idx = handle - 100;
     if (idx < 0 || idx >= 8) return -1;
@@ -517,6 +579,7 @@ int scePadRead(int32_t handle, void* samples, int32_t capacity) {
     return (scePadReadState(handle, samples) == 0) ? 1 : -1;
 }
 int scePadClose(int32_t handle) {
+    std::lock_guard lock(g_pad_mutex);
     const int idx = handle - 100;
     if (g_host_mock_active && idx >= 0 && idx < 8) {
         g_host_mock_pads[idx].open = false;

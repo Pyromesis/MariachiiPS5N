@@ -360,15 +360,19 @@ void StudioRenderer::Record(UiRenderer& ui, VkCommandBuffer cb, uint32_t slot, V
     vk.CmdSetViewport(cb, 0, 1, &vp);
     vk.CmdSetScissor(cb, 0, 1, &ri.renderArea);
     const float scale = view_.height * view_.zoom / header_.height;
+    const auto bg = view_.backdrop;
+    const bool textured = bg >= UiRenderer::kFirstArt && bg < UiRenderer::kBackdrop && ui.textures_[bg].view;
     const float ground[8] = {view_.center_x / 1920.f,
                              (view_.center_y + .544f * view_.height * view_.zoom) / 1080.f,
                              (view_.model == 1 ? 53.f : 75.f) * scale / 1920.f,
                              .052f,
                              view_.dark ? 1.f : 0.f,
-                             0,
+                             textured ? 1.f : 0.f,
                              0,
                              0};
     vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, backdrop_);
+    vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1,
+                             &ui.desc_sets_[slot][textured ? uint32_t(bg) : kAtlas], 0, nullptr);
     vk.CmdPushConstants(cb, layout_, kStages, 0, sizeof(ground), ground);
     vk.CmdDraw(cb, 3, 1, 0, 0);
     vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, studio_);

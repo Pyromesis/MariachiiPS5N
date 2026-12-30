@@ -1,0 +1,48 @@
+#version 460
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Batched indirect mesh-draw argument prep compute shader.
+// Replaces N per-draw 1-thread dispatches and N 4-byte feedback CmdCopyBuffer calls
+// with a single BDA workgroup sweep per pass.
+layout(local_size_x = 64) in;
+
+struct PrepJob {
+    uint64_t in_va;
+    uint64_t out_va;
+    uint64_t fb_va;
+    uint max_groups;
+    uint verts_per_group;
+};
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer PrepJobs { PrepJob items[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer InWords { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer OutWords { uint w[]; };
+
+layout(push_constant, std430) uniform PC {
+    PrepJobs jobs;
+    uint count;
+    uint pad;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    PrepJob j = pc.jobs.items[i];
+    uint cnt = InWords(j.in_va).w[0];
+    uint g = min(cnt, j.max_groups);
+    OutWords dst = OutWords(j.out_va);
+    dst.w[0] = g;
+    dst.w[1] = 1u;
+    dst.w[2] = 1u;
+    dst.w[3] = cnt;
+    dst.w[4] = g * j.verts_per_group;
+    dst.w[5] = 1u;
+    dst.w[6] = 0u;
+    dst.w[7] = 0u;
+    if (j.fb_va != 0ul) {
+        OutWords(j.fb_va).w[0] = cnt;
+    }
+}

@@ -279,14 +279,21 @@ bool TestRealLoadAndStateHandoff(const std::vector<uint8_t>& obj) {
     const HotHostApi api = MakeInstrumentedHostApi();
     loader.Init(&api);
 
-    // Slot parsing checks for all 7 slots.
+    // Slot parsing checks for all 8 slots (0..7).
     HotSlot parsed = HotSlot::Count;
-    CHECK(ParseHotSlot("sync_policy", &parsed) && parsed == HotSlot::SyncPolicy);
+    static constexpr const char* kSlotNames[kHotSlotCount] = {
+        "sync_policy", "stage1_prep", "stage2_sched", "residency_policy",
+        "hle_service_hook", "jit_tier2_emit", "shader_policy", "resolve_policy"};
+    for (uint32_t si = 0; si < kHotSlotCount; ++si) {
+        const auto expected_slot = static_cast<HotSlot>(si);
+        CHECK(std::strcmp(HotSlotName(expected_slot), kSlotNames[si]) == 0);
+        CHECK(ParseHotSlot(kSlotNames[si], &parsed) && parsed == expected_slot);
+        char num_buf[4];
+        std::snprintf(num_buf, sizeof(num_buf), "%u", si);
+        CHECK(ParseHotSlot(num_buf, &parsed) && parsed == expected_slot);
+    }
     CHECK(ParseHotSlot("JitTier2Emit", &parsed) && parsed == HotSlot::JitTier2Emit);
-    CHECK(ParseHotSlot("shader_policy", &parsed) && parsed == HotSlot::ShaderPolicy);
-    CHECK(ParseHotSlot("6", &parsed) && parsed == HotSlot::ShaderPolicy);
-    CHECK(ParseHotSlot("resolve_policy", &parsed) && parsed == HotSlot::ResolvePolicy);
-    CHECK(ParseHotSlot("7", &parsed) && parsed == HotSlot::ResolvePolicy);
+    CHECK(!ParseHotSlot("8", &parsed));
     CHECK(!ParseHotSlot("bogus_slot", &parsed));
     CHECK(loader.HostApi().abi_version == 2u);
     CHECK(loader.HostApi().current_frame != nullptr && loader.HostApi().current_frame() == 42ull);
@@ -428,6 +435,7 @@ bool TestValidationAndConfigTelemetry(const std::vector<uint8_t>& valid_obj) {
     CHECK(!snap.readback_event && !snap.readback_parallel && snap.readback_hash_min_kib == 64u);
     CHECK(!snap.readback_preempt && kDefaultHotConfig.readback_preempt);
     CHECK(snap.pso_zero_omission);
+    CHECK(HotConfigManager::IsKnownKey("pso_tier0_fast") && snap.pso_tier0_fast == 0u);
 
     cfg.RecordAffinityApplied();
     cfg.RecordJitInvalidate(2u, 77ull, 4096ull);
@@ -450,11 +458,31 @@ bool TestValidationAndConfigTelemetry(const std::vector<uint8_t>& valid_obj) {
     CHECK(tel.binding_plan_hits == 1ull && tel.binding_plan_bypasses == 1ull);
     CHECK(tel.jit_tier2_promotions == 1ull && tel.hle_hook_calls == 1ull && tel.pacing_adjustments == 1ull);
 
+    cfg.RecordSimDmBallast(2048u);
+    cfg.RecordSimGpuBallast(12u, 450u, 500u);
+
     const std::string cjson = cfg.FormatJson();
+    CHECK(cjson.size() > 1024u && cjson.size() < 4096u);
+    CHECK(cjson.front() == '{' && cjson.size() >= 2u &&
+          cjson[cjson.size() - 2u] == '}' && cjson.back() == '}');
+    CHECK(cjson.find("\"params\":{") != std::string::npos);
     CHECK(cjson.find("\"telemetry\":{") != std::string::npos);
     CHECK(cjson.find("\"jit_invalidate_last_epoch\":77") != std::string::npos);
     CHECK(cjson.find("\"shader_invalidate_last_va\":\"0x80001000\"") != std::string::npos);
     CHECK(cjson.find("\"pacing_adjustments\":1") != std::string::npos);
+    CHECK(cjson.find("\"sim_dm_ballast_mib\":") != std::string::npos);
+    CHECK(cjson.find("\"sim_gpu_scale_pct\":") != std::string::npos);
+    CHECK(cjson.find("\"sim_dm_ballast_actual_mib\":2048") != std::string::npos);
+    CHECK(cjson.find("\"sim_gpu_ballast_target_us\":500}}") != std::string::npos);
+
+    // Stress FormatJson() with large telemetry counters to ensure zero truncation.
+    cfg.RecordJitInvalidate(3u, UINT64_MAX, UINT64_MAX);
+    cfg.RecordShaderInvalidate(UINT64_MAX, UINT32_MAX);
+    const std::string cjson_big = cfg.FormatJson();
+    CHECK(cjson_big.front() == '{' && cjson_big.size() >= 2u &&
+          cjson_big[cjson_big.size() - 2u] == '}' && cjson_big.back() == '}');
+    CHECK(cjson_big.find("\"shader_invalidate_last_va\":\"0xffffffffffffffff\"") != std::string::npos);
+    CHECK(cjson_big.find("\"sim_gpu_ballast_target_us\":500}}") != std::string::npos);
 
     CHECK(cfg.StageRestoreBaseline());
     CHECK(cfg.CommitAtFrameBoundary(51u, &aff));

@@ -194,6 +194,86 @@ void ProbeDisplayImages(const NupSuperblock& sb, const NupTocHeader& th,
     }
 }
 
+constexpr uint16_t kMetaNpdm = 0x0001u;
+constexpr uint16_t kMetaNacp = 0x0002u;
+constexpr uint16_t kMetaIcon = 0x0003u;
+constexpr uint16_t kMetaDisplayVersion = 0x0004u;
+constexpr uint16_t kMetaTitleName = 0x0005u;
+constexpr uint16_t kMetaPublisher = 0x0006u;
+constexpr uint16_t kMetaBuildId = 0x0007u;
+constexpr uint16_t kMetaLocalizedTitles = 0x0009u;
+constexpr uint16_t kMetaLocalizedIcons = 0x000Au;
+constexpr size_t kRawNacpSize = 0x4000u;
+
+bool IsIconPayload(const uint8_t* data, size_t len) {
+    if (!data) return false;
+    if (len >= 2u && data[0] == 0xFFu && data[1] == 0xD8u) return true; // JPEG
+    if (len >= 4u && data[0] == 0x89u && data[1] == 'P' && data[2] == 'N' && data[3] == 'G') return true; // PNG
+    if (len >= 12u && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) return true; // WEBP
+    return false;
+}
+
+bool IsNpdmPayload(const uint8_t* data, size_t len) {
+    if (!data || len < 0x80u || std::memcmp(data, "META", 4) != 0) return false;
+    uint32_t aci_off = 0;
+    std::memcpy(&aci_off, data + 0x70, sizeof(aci_off));
+    return aci_off <= len - 4u && std::memcmp(data + aci_off, "ACI0", 4) == 0;
+}
+
+bool IsNacpPayload(const uint8_t* data, size_t len) {
+    return data != nullptr && len == kRawNacpSize && !IsIconPayload(data, len) && !IsNpdmPayload(data, len);
+}
+
+bool IsValidUtf8(const uint8_t* data, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        const uint8_t b = data[i];
+        if (b < 0x80u) {
+            ++i;
+            continue;
+        }
+        size_t cont = 0;
+        uint32_t cp = 0;
+        uint32_t min_cp = 0;
+        if ((b & 0xE0u) == 0xC0u) {
+            cont = 1u;
+            cp = b & 0x1Fu;
+            min_cp = 0x80u;
+        } else if ((b & 0xF0u) == 0xE0u) {
+            cont = 2u;
+            cp = b & 0x0Fu;
+            min_cp = 0x800u;
+        } else if ((b & 0xF8u) == 0xF0u) {
+            cont = 3u;
+            cp = b & 0x07u;
+            min_cp = 0x10000u;
+        } else {
+            return false;
+        }
+        if (i + cont >= len) return false;
+        for (size_t k = 1; k <= cont; ++k) {
+            const uint8_t cb = data[i + k];
+            if ((cb & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6) | (cb & 0x3Fu);
+        }
+        if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        i += cont + 1u;
+    }
+    return true;
+}
+
+std::string ParseDisplayVersionString(const uint8_t* data, size_t len) {
+    if (!data || len == 0u) return {};
+    size_t actual = 0;
+    while (actual < len && data[actual] != '\0') ++actual;
+    if (actual == 0u || actual > 64u) return {};
+    for (size_t i = 0; i < actual; ++i) {
+        if (data[i] < 0x20u || data[i] == 0x7Fu) return {};
+    }
+    if (!IsValidUtf8(data, actual)) return {};
+    return std::string(reinterpret_cast<const char*>(data), actual);
+}
+
 void InitPiMutex(pthread_mutex_t* mtx) {
     pthread_mutexattr_t attr{};
     pthread_mutexattr_init(&attr);
@@ -209,6 +289,7 @@ void InitPiMutex(pthread_mutex_t* mtx) {
 NupArchive::NupArchive() {
     InitPiMutex(&cache_mtx_);
     pthread_cond_init(&cache_cv_, nullptr);
+    InitPiMutex(&lz4b_mtx_);
     InitPiMutex(&dctx_mtx_);
     InitPiMutex(&spill_mtx_);
     pthread_cond_init(&spill_cv_, nullptr);
@@ -219,6 +300,7 @@ NupArchive::~NupArchive() {
     pthread_cond_destroy(&spill_cv_);
     pthread_mutex_destroy(&spill_mtx_);
     pthread_mutex_destroy(&dctx_mtx_);
+    pthread_mutex_destroy(&lz4b_mtx_);
     pthread_cond_destroy(&cache_cv_);
     pthread_mutex_destroy(&cache_mtx_);
 }
@@ -264,6 +346,72 @@ void NupArchive::ClearDctxPool() const {
     for (void* p : to_free) {
         ZSTD_freeDCtx(static_cast<ZSTD_DCtx*>(p));
     }
+}
+
+NupArchive::MetadataLayout NupArchive::DetectMetadataLayout(const uint8_t* data, size_t size) {
+    if (!data || size < 8u) return MetadataLayout::Standard;
+    struct Slice {
+        const uint8_t* ptr = nullptr;
+        size_t len = 0;
+        bool present = false;
+    };
+    Slice fields[kMetaBuildId + 1u]{};
+    bool standard_control = false;
+    size_t pos = 0;
+    while (pos + 8u <= size) {
+        uint16_t tlv_type = 0;
+        uint32_t tlv_sz = 0;
+        std::memcpy(&tlv_type, data + pos, 2);
+        std::memcpy(&tlv_sz, data + pos + 4, 4);
+        pos += 8u;
+        if (tlv_sz > size - pos) {
+            return MetadataLayout::Standard;
+        }
+        const uint8_t* payload = data + pos;
+        if (tlv_type <= kMetaBuildId) {
+            fields[tlv_type] = {payload, tlv_sz, true};
+        }
+        if (tlv_type == kMetaNacp && IsNacpPayload(payload, tlv_sz)) {
+            standard_control = true;
+        }
+        pos += tlv_sz;
+    }
+
+    const bool shifted_npdm = fields[0].present && fields[0].len >= 4u &&
+                              std::memcmp(fields[0].ptr, "META", 4) == 0;
+    const auto& src = fields[kMetaBuildId];
+    const bool shifted_source = src.present && src.len != 32u && src.len > 0u &&
+                                std::memchr(src.ptr, '\0', src.len) == nullptr &&
+                                IsValidUtf8(src.ptr, src.len);
+    if (fields[kMetaNpdm].present && IsNacpPayload(fields[kMetaNpdm].ptr, fields[kMetaNpdm].len)) {
+        return MetadataLayout::Shifted;
+    }
+    if (standard_control) {
+        if (shifted_npdm && fields[0].len >= 0x80u &&
+            (shifted_source || IsNpdmPayload(fields[0].ptr, fields[0].len)) &&
+            fields[kMetaPublisher].present && fields[kMetaPublisher].len == 32u &&
+            !fields[kMetaNpdm].present &&
+            !(fields[kMetaIcon].present && IsIconPayload(fields[kMetaIcon].ptr, fields[kMetaIcon].len))) {
+            return MetadataLayout::ShiftedWithStandardControl;
+        }
+        return MetadataLayout::Standard;
+    }
+    const bool icon_at_2 = fields[kMetaNacp].present && IsIconPayload(fields[kMetaNacp].ptr, fields[kMetaNacp].len);
+    const bool icon_at_3 = fields[kMetaIcon].present && IsIconPayload(fields[kMetaIcon].ptr, fields[kMetaIcon].len);
+    if (icon_at_2 != icon_at_3) {
+        return icon_at_2 ? MetadataLayout::Shifted : MetadataLayout::Standard;
+    }
+    return (shifted_npdm || shifted_source) ? MetadataLayout::Shifted : MetadataLayout::Standard;
+}
+
+uint16_t NupArchive::MapMetadataTag(uint16_t stored_tag, const uint8_t* payload, size_t payload_size,
+                                    MetadataLayout layout) {
+    if (layout == MetadataLayout::Standard || stored_tag >= kMetaLocalizedIcons ||
+        (layout == MetadataLayout::ShiftedWithStandardControl && stored_tag == kMetaNacp &&
+         IsNacpPayload(payload, payload_size))) {
+        return stored_tag;
+    }
+    return static_cast<uint16_t>(stored_tag + 1u);
 }
 
 bool NupArchive::IsNupPath(const char* path) {
@@ -404,13 +552,6 @@ bool NupArchive::ProbeMetadata(const char* path, NupMetadata& out, DisplayImages
     // Check Base packages first, then Update packages, then Addons so base icon/title wins
     // while standalone update NUPs (kind == kPkgUpdate) also resolve cleanly.
     const uint8_t kind_order[3] = {kPkgBase, kPkgUpdate, kPkgAddon};
-    constexpr uint16_t kMetaNpdm = 0x0001u;
-    constexpr uint16_t kMetaNacp = 0x0002u;
-    constexpr uint16_t kMetaIcon = 0x0003u;
-    constexpr uint16_t kMetaTitleName = 0x0005u;
-    constexpr uint16_t kMetaPublisher = 0x0006u;
-    constexpr uint16_t kMetaLocalizedTitles = 0x0009u;
-    constexpr uint16_t kMetaLocalizedIcons = 0x000Au;
     constexpr uint32_t kMaxMetaBytes = 4u * 1024u * 1024u;
 
     for (uint8_t want_kind : kind_order) {
@@ -431,30 +572,35 @@ bool NupArchive::ProbeMetadata(const char* path, NupMetadata& out, DisplayImages
             std::vector<uint8_t> meta(pr.meta_size);
             if (!pread_all(pr.meta_offset, meta.data(), meta.size())) continue;
 
+            const MetadataLayout layout = DetectMetadataLayout(meta.data(), meta.size());
             std::vector<uint8_t> fallback_icon;
             ControlTitles localized;
+            std::string nacp_ver;
+            std::string meta_ver;
             size_t pos = 0;
             while (pos + 8u <= meta.size()) {
-                uint16_t tlv_type = 0;
+                uint16_t raw_type = 0;
                 uint32_t tlv_sz = 0;
-                std::memcpy(&tlv_type, meta.data() + pos, 2);
+                std::memcpy(&raw_type, meta.data() + pos, 2);
                 std::memcpy(&tlv_sz, meta.data() + pos + 4, 4);
                 pos += 8u;
                 if (tlv_sz > meta.size() - pos) break;
                 const uint8_t* payload = meta.data() + pos;
                 pos += tlv_sz;
+                const uint16_t tlv_type = MapMetadataTag(raw_type, payload, tlv_sz, layout);
 
                 if (tlv_type == kMetaNpdm && !out.program_id) {
                     out.program_id = ParseNpdmBuffer(payload, tlv_sz).program_id;
                 } else if (tlv_type == kMetaNacp) {
                     localized.Read(payload, tlv_sz);
-                    if (want_kind != kPkgAddon && pr.version >= display_revision) {
+                    if (want_kind != kPkgAddon) {
                         auto version = ControlTitles::DisplayVersion(payload, tlv_sz);
                         if (!version.empty()) {
-                            out.display_version = std::move(version);
-                            display_revision = pr.version;
+                            nacp_ver = std::move(version);
                         }
                     }
+                } else if (tlv_type == kMetaDisplayVersion && want_kind != kPkgAddon && meta_ver.empty()) {
+                    meta_ver = ParseDisplayVersionString(payload, tlv_sz);
                 } else if (tlv_type == kMetaIcon && out.icon_bytes.empty() && tlv_sz > 0) {
                     out.icon_bytes.assign(payload, payload + tlv_sz);
                 } else if (tlv_type == kMetaTitleName && out.title.empty() && tlv_sz > 0 && tlv_sz <= 512) {
@@ -505,6 +651,16 @@ bool NupArchive::ProbeMetadata(const char* path, NupMetadata& out, DisplayImages
             if (out.icon_bytes.empty() && !fallback_icon.empty()) {
                 out.icon_bytes = std::move(fallback_icon);
             }
+            if (want_kind != kPkgAddon) {
+                std::string effective_ver =
+                    (!nacp_ver.empty() && (nacp_ver != "1.0.0" || meta_ver.empty()))
+                        ? std::move(nacp_ver)
+                        : std::move(meta_ver);
+                if (!effective_ver.empty() && (out.display_version.empty() || pr.version >= display_revision)) {
+                    out.display_version = std::move(effective_ver);
+                    display_revision = pr.version;
+                }
+            }
             // An update can fill missing language slots without replacing the
             // base application's names. Do not mix add-on or unrelated labels.
             if (!localized.title.empty() && want_kind != kPkgAddon) {
@@ -526,11 +682,29 @@ bool NupArchive::ProbeMetadata(const char* path, NupMetadata& out, DisplayImages
 }
 
 void NupArchive::Close() {
+#ifdef MARIACHII_HOST_BUILD
+    host_read_cache = nullptr;
+#endif
     backing_generation_ = 0;
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
     }
+    std::vector<std::shared_ptr<ZstdSeekIndex>> pending_zidx_flush;
+    pthread_mutex_lock(&spill_mtx_);
+    for (auto& kv : spills_) {
+        if (kv.second.zidx && kv.second.zidx->HasPendingPersist()) {
+            pending_zidx_flush.push_back(kv.second.zidx);
+        }
+    }
+    pthread_mutex_unlock(&spill_mtx_);
+    if (!pending_zidx_flush.empty() && !spill_dir_.empty()) {
+        ::mkdir(spill_dir_.c_str(), 0777);
+        for (auto& z : pending_zidx_flush) {
+            (void)z->FlushToDisk();
+        }
+    }
+
     pthread_mutex_lock(&spill_mtx_);
     for (auto& kv : spills_) {
         for (int fd : kv.second.fds) {
@@ -538,6 +712,8 @@ void NupArchive::Close() {
         }
     }
     spills_.clear();
+    spill_bytes_reserved_ = 0;
+    ram_zidx_bytes_.store(0u, std::memory_order_relaxed);
     pthread_mutex_unlock(&spill_mtx_);
     archive_path_.clear();
 
@@ -553,6 +729,12 @@ void NupArchive::Close() {
     prefix_bytes_ = 0;
     lz4b_tables_.clear();
     pthread_mutex_unlock(&cache_mtx_);
+    pthread_mutex_lock(&lz4b_mtx_);
+    lz4b_lru_.clear();
+    lz4b_map_.clear();
+    lz4b_bytes_ = 0;
+    pthread_mutex_unlock(&lz4b_mtx_);
+    lz4b_cache_hits_.store(0u, std::memory_order_relaxed);
     singleflight_waits_.store(0u, std::memory_order_relaxed);
     ClearDctxPool();
 
@@ -567,6 +749,10 @@ void NupArchive::Close() {
 }
 
 size_t NupArchive::PreadExact(int fd, uint64_t offset, uint8_t* dst, size_t size) const {
+#ifdef MARIACHII_HOST_BUILD
+    auto* cache = fd == fd_ ? host_read_cache : nullptr;
+    if (cache && cache->Lookup(offset, dst, size)) return size;
+#endif
     size_t got = 0;
     while (got < size) {
         const ssize_t r = ::pread(fd, dst + got, size - got, static_cast<off_t>(offset + got));
@@ -578,6 +764,9 @@ size_t NupArchive::PreadExact(int fd, uint64_t offset, uint8_t* dst, size_t size
             break;
         }
     }
+#ifdef MARIACHII_HOST_BUILD
+    if (cache && got == size) cache->Store(offset, dst, size);
+#endif
     return got;
 }
 
@@ -633,20 +822,27 @@ bool NupArchive::Open(const char* path, const char* spill_dir) {
 
     NupTocHeader th{};
     std::memcpy(&th, toc.data(), sizeof(th));
-    if (th.magic != kTocMagic || th.package_count == 0 || th.package_count != sb.package_count) {
+    if (th.magic != kTocMagic || th.package_count == 0 || th.package_count > 4096u ||
+        th.package_count != sb.package_count) {
         platform::Log("nup: FAIL | bad TOC header magic=0x%08x pkgs=%u", th.magic, th.package_count);
         Close();
         return false;
     }
-    if (th.dir_count > toc.size() / kDirRecordSize ||
-        th.file_count > toc.size() / kFileRecordSize) {
+    const uint64_t pkg_bytes = static_cast<uint64_t>(th.package_count) * kPkgRecordSize;
+    if (kTocHeaderSize + pkg_bytes > toc.size() ||
+        th.dir_count == 0 || th.dir_count > UINT32_MAX ||
+        th.file_count > UINT32_MAX ||
+        th.dir_count > (toc.size() - kTocHeaderSize - pkg_bytes) / kDirRecordSize) {
         Close();
         return false;
     }
-    const uint64_t needed = kTocHeaderSize +
-                            static_cast<uint64_t>(th.package_count) * kPkgRecordSize +
-                            th.dir_count * kDirRecordSize +
-                            th.file_count * kFileRecordSize;
+    const uint64_t dir_bytes = th.dir_count * kDirRecordSize;
+    if (th.file_count > (toc.size() - kTocHeaderSize - pkg_bytes - dir_bytes) / kFileRecordSize) {
+        Close();
+        return false;
+    }
+    const uint64_t file_bytes = th.file_count * kFileRecordSize;
+    const uint64_t needed = kTocHeaderSize + pkg_bytes + dir_bytes + file_bytes;
     if (needed > toc.size() || th.pool_offset < needed || th.pool_offset > toc.size() ||
         th.pool_size > toc.size() - th.pool_offset || ((th.pool_offset - needed) % sizeof(uint32_t)) != 0) {
         Close();
@@ -724,7 +920,8 @@ bool NupArchive::Open(const char* path, const char* spill_dir) {
             (r.size == 0 && (r.extent_offset != 0 || r.extent_size != 0)) ||
             (r.size != 0 && (r.extent_size == 0 || r.extent_offset < blob_offset_ ||
                              (r.extent_offset % 16u) != 0 || r.extent_offset > file_size_ ||
-                             r.extent_size > file_size_ - r.extent_offset)) ||
+                             r.extent_size > file_size_ - r.extent_offset ||
+                             (r.codec == kCodecRaw && r.size > r.extent_size))) ||
             static_cast<uint64_t>(r.name_offset) + r.name_length > th.pool_size) {
             Close();
             return false;
@@ -754,6 +951,52 @@ bool NupArchive::Open(const char* path, const char* spill_dir) {
             if (c >= limit) {
                 Close();
                 return false;
+            }
+        }
+    }
+
+    // Reject directory cycles and excessive nesting depth so recursive traversal stays bounded.
+    {
+        constexpr size_t kMaxDirDepth = 256u;
+        const size_t n_dirs = dirs_.size();
+        std::vector<uint8_t> visit_state(n_dirs, 0u);
+        std::vector<uint32_t> height(n_dirs, 0u);
+        struct StackFrame {
+            uint32_t dir;
+            uint32_t next_child;
+        };
+        std::vector<StackFrame> stack;
+        stack.reserve(32u);
+        for (size_t root = 0; root < n_dirs; ++root) {
+            if (visit_state[root] != 0u) continue;
+            visit_state[root] = 1u;
+            stack.push_back({static_cast<uint32_t>(root), 0u});
+            while (!stack.empty()) {
+                auto& frame = stack.back();
+                const DirNode& dn = dirs_[frame.dir];
+                if (frame.next_child >= dn.child_count) {
+                    visit_state[frame.dir] = 2u;
+                    const uint32_t h = height[frame.dir];
+                    stack.pop_back();
+                    if (!stack.empty() && h + 1u > height[stack.back().dir]) {
+                        height[stack.back().dir] = h + 1u;
+                    }
+                    continue;
+                }
+                const uint32_t c = children_[dn.first_child + frame.next_child++];
+                if (c >= n_dirs) continue;
+                if (visit_state[c] == 1u || stack.size() + height[c] + 1u > kMaxDirDepth) {
+                    Close();
+                    return false;
+                }
+                if (visit_state[c] == 2u) {
+                    if (height[c] + 1u > height[frame.dir]) {
+                        height[frame.dir] = height[c] + 1u;
+                    }
+                } else {
+                    visit_state[c] = 1u;
+                    stack.push_back({c, 0u});
+                }
             }
         }
     }
@@ -858,7 +1101,26 @@ std::vector<uint32_t> NupArchive::FindProgramRomFsLayers(uint8_t program_index) 
             break;
         }
     }
-    if (sib_base == SIZE_MAX) return layers;
+    if (sib_base == SIZE_MAX) {
+        // Switch 2 Edition containers (0400...001 layered over a 0100...000 base) serve
+        // OpenDataStorageWithProgramIndex(0) from their merged selected_.romfs_layers, and
+        // single-program / upgrade containers whose boot_base_package carries program_index
+        // should likewise resolve cleanly instead of returning PathNotFound.
+        const bool is_sw2_edition = selected_.is_switch2 &&
+                                    selected_.program_id == GetEditionProgramId(sw1_base);
+        if (is_sw2_edition && program_index == 0u) {
+            return selected_.romfs_layers;
+        }
+        if (selected_.boot_base_package != SIZE_MAX &&
+            selected_.boot_base_package < packages_.size()) {
+            const uint64_t btid = packages_[selected_.boot_base_package].title_id;
+            const uint64_t bbase = GetBaseTitleId(btid);
+            if ((bbase == app_base || bbase == sw1_base) && (btid - bbase == program_index)) {
+                return selected_.romfs_layers;
+            }
+        }
+        return layers;
+    }
     if (packages_[sib_base].romfs_dir != kNoDir) {
         layers.push_back(packages_[sib_base].romfs_dir);
     }
@@ -1157,70 +1419,105 @@ bool NupArchive::SelectBestProgram() {
     // Extract NACP display_version (e.g. "3.0.0") and supported_languages mask for AM HLE.
     selected_.display_version.clear();
     selected_.supported_languages = 0u;
-    auto apply_nacp = [&](const uint8_t* data, size_t sz) -> bool {
-        bool got = false;
-        if (selected_.display_version.empty()) {
-            auto v = ControlTitles::DisplayVersion(data, sz);
-            if (!v.empty()) {
-                selected_.display_version = std::move(v);
-                got = true;
-            }
+    auto parse_nacp_fields = [&](const uint8_t* data, size_t sz, std::string& ver_out, uint32_t& lang_out) {
+        if (ver_out.empty()) {
+            ver_out = ControlTitles::DisplayVersion(data, sz);
         }
-        if (selected_.supported_languages == 0u) {
-            const uint32_t sl = ControlTitles::SupportedLanguages(data, sz);
-            if (sl != 0u) {
-                selected_.supported_languages = sl;
-                got = true;
-            }
+        if (lang_out == 0u) {
+            lang_out = ControlTitles::SupportedLanguages(data, sz);
         }
-        return got;
     };
-    auto try_nacp_dir = [&](size_t pidx, const char* subdir) -> bool {
-        if (pidx == SIZE_MAX || pidx >= packages_.size()) return false;
+    auto extract_pkg_nacp_dir = [&](size_t pidx, const char* subdir, std::string& ver_out, uint32_t& lang_out) {
+        if (pidx == SIZE_MAX || pidx >= packages_.size()) return;
         const uint32_t cdir = FindPackageSubdirectory(pidx, subdir);
-        if (cdir == kNoDir) return false;
+        if (cdir == kNoDir) return;
         const uint32_t fi = FindChildFile(cdir, "control.nacp");
-        if (fi == UINT32_MAX) return false;
+        if (fi == UINT32_MAX) return;
         std::vector<uint8_t> nacp;
-        if (!ReadFileAll(fi, nacp)) return false;
-        return apply_nacp(nacp.data(), nacp.size());
+        if (!ReadFileAll(fi, nacp)) return;
+        parse_nacp_fields(nacp.data(), nacp.size(), ver_out, lang_out);
     };
-    auto try_meta_nacp = [&](size_t pidx) -> bool {
-        if (pidx == SIZE_MAX || pidx >= packages_.size()) return false;
+    auto extract_pkg_meta = [&](size_t pidx, std::string& ver_out, uint32_t& lang_out) {
+        if (pidx == SIZE_MAX || pidx >= packages_.size()) return;
         const auto& pr = packages_[pidx];
-        if (pr.meta_size == 0u || pr.meta_size > 2u * 1024u * 1024u ||
+        constexpr uint32_t kMaxSelectMetaBytes = 4u * 1024u * 1024u;
+        if (pr.meta_size == 0u || pr.meta_size > kMaxSelectMetaBytes ||
             pr.meta_offset == 0ull || pr.meta_offset >= file_size_ ||
-            pr.meta_size > file_size_ - pr.meta_offset) return false;
+            pr.meta_size > file_size_ - pr.meta_offset) return;
         std::vector<uint8_t> meta(pr.meta_size);
-        if (PreadExact(fd_, pr.meta_offset, meta.data(), meta.size()) != meta.size()) return false;
+        if (PreadExact(fd_, pr.meta_offset, meta.data(), meta.size()) != meta.size()) return;
+        const MetadataLayout layout = DetectMetadataLayout(meta.data(), meta.size());
+        std::string nacp_ver;
+        std::string meta_display_ver;
         size_t pos = 0;
         while (pos + 8u <= meta.size()) {
-            uint16_t tlv_type = 0;
+            uint16_t raw_type = 0;
             uint32_t tlv_sz = 0;
-            std::memcpy(&tlv_type, meta.data() + pos, 2);
+            std::memcpy(&raw_type, meta.data() + pos, 2);
             std::memcpy(&tlv_sz, meta.data() + pos + 4, 4);
             pos += 8u;
             if (tlv_sz > meta.size() - pos) break;
-            if (tlv_type == 0x0002u) { // kMetaNacp
-                if (apply_nacp(meta.data() + pos, tlv_sz) &&
-                    !selected_.display_version.empty() && selected_.supported_languages != 0u) {
-                    return true;
-                }
+            const uint8_t* payload = meta.data() + pos;
+            const uint16_t tlv_type = MapMetadataTag(raw_type, payload, tlv_sz, layout);
+            if (tlv_type == kMetaNacp) {
+                parse_nacp_fields(payload, tlv_sz, nacp_ver, lang_out);
+            } else if (tlv_type == kMetaDisplayVersion && meta_display_ver.empty()) {
+                meta_display_ver = ParseDisplayVersionString(payload, tlv_sz);
             }
             pos += tlv_sz;
         }
-        return !selected_.display_version.empty() && selected_.supported_languages != 0u;
+        // Prefer kMetaNacp when non-default; allow kMetaDisplayVersion (packer override) when NACP is missing or stale "1.0.0".
+        if (!nacp_ver.empty() && (nacp_ver != "1.0.0" || meta_display_ver.empty())) {
+            ver_out = std::move(nacp_ver);
+        } else if (!meta_display_ver.empty()) {
+            ver_out = std::move(meta_display_ver);
+        }
     };
-    if (!embedded_path.empty()) {
-        char csub[64]{};
-        std::snprintf(csub, sizeof(csub), "%s/control", embedded_path.c_str());
-        (void)try_nacp_dir(prog_idx, csub);
+    auto extract_pkg_version_and_lang = [&](size_t pidx, bool allow_embedded) -> std::pair<std::string, uint32_t> {
+        std::string ver;
+        uint32_t lang = 0u;
+        if (pidx == SIZE_MAX || pidx >= packages_.size()) return {ver, lang};
+        if (allow_embedded && !embedded_path.empty()) {
+            char csub[64]{};
+            std::snprintf(csub, sizeof(csub), "%s/control", embedded_path.c_str());
+            extract_pkg_nacp_dir(pidx, csub, ver, lang);
+        }
+        extract_pkg_nacp_dir(pidx, "control", ver, lang);
+        std::string meta_ver;
+        extract_pkg_meta(pidx, meta_ver, lang);
+        if (!meta_ver.empty() && (ver.empty() || ver == "1.0.0")) {
+            ver = std::move(meta_ver);
+        }
+        return {std::move(ver), lang};
+    };
+
+    // Score all non-addon packages deterministically so higher-revision updates always win
+    // display_version over stale base "1.0.0", while keeping supported_languages independent.
+    std::vector<size_t> ver_candidates;
+    ver_candidates.reserve(packages_.size());
+    for (size_t i = 0; i < packages_.size(); ++i) {
+        if (packages_[i].kind == kPkgAddon) continue;
+        ver_candidates.push_back(i);
     }
-    if (selected_.display_version.empty() || selected_.supported_languages == 0u) (void)try_nacp_dir(prog_idx, "control");
-    if (selected_.display_version.empty() || selected_.supported_languages == 0u) (void)try_meta_nacp(prog_idx);
-    if ((selected_.display_version.empty() || selected_.supported_languages == 0u) && boot_base_pkg != prog_idx) {
-        (void)try_nacp_dir(boot_base_pkg, "control");
-        if (selected_.display_version.empty() || selected_.supported_languages == 0u) (void)try_meta_nacp(boot_base_pkg);
+    auto pkg_priority = [&](size_t i) -> std::tuple<uint32_t, int, int, int> {
+        const auto& pr = packages_[i];
+        const int is_upd_kind = (pr.kind == kPkgUpdate) ? 1 : 0;
+        const int is_romfs_upd = (i == romfs_upd_idx) ? 1 : 0;
+        const int is_prog = (i == prog_idx) ? 1 : 0;
+        return {pr.version, is_upd_kind, is_romfs_upd, is_prog};
+    };
+    std::stable_sort(ver_candidates.begin(), ver_candidates.end(), [&](size_t a, size_t b) {
+        return pkg_priority(a) > pkg_priority(b);
+    });
+    for (size_t pidx : ver_candidates) {
+        auto [ver, lang] = extract_pkg_version_and_lang(pidx, pidx == prog_idx);
+        if (selected_.display_version.empty() && !ver.empty()) {
+            selected_.display_version = std::move(ver);
+        }
+        if (selected_.supported_languages == 0u && lang != 0u) {
+            selected_.supported_languages = lang;
+        }
+        if (!selected_.display_version.empty() && selected_.supported_languages != 0u) break;
     }
 
     selected_.base_romfs_dir = selected_.romfs_layers.empty() ? kNoDir : selected_.romfs_layers.front();
@@ -1243,13 +1540,22 @@ uint32_t NupArchive::FindChildFile(uint32_t dir_idx, const char* name) const {
 }
 
 bool NupArchive::DecompressZstdToVector(const FileNode& fn, std::vector<uint8_t>& out) const {
-    out.resize(static_cast<size_t>(fn.size));
+    out.clear();
     if (fn.size == 0) return true;
+    if (fn.size > kMaxInMemoryFileSize || fn.size > SIZE_MAX) {
+        platform::Log("nup: zstd output size %llu exceeds in-memory cap",
+                      static_cast<unsigned long long>(fn.size));
+        return false;
+    }
+    out.resize(static_cast<size_t>(fn.size));
 
     ZSTD_DCtx* dctx = static_cast<ZSTD_DCtx*>(AcquireDctx());
-    if (!dctx) return false;
+    if (!dctx) {
+        out.clear();
+        return false;
+    }
 
-    constexpr size_t kChunk = 256u * 1024u;
+    constexpr size_t kChunk = 1024u * 1024u;
     std::vector<uint8_t> in_buf(std::min<size_t>(kChunk, static_cast<size_t>(fn.extent_size)));
     uint64_t in_done = 0;
     size_t out_pos = 0;
@@ -1265,8 +1571,18 @@ bool NupArchive::DecompressZstdToVector(const FileNode& fn, std::vector<uint8_t>
         in_done += take;
         ZSTD_inBuffer zin{in_buf.data(), take, 0};
         while (zin.pos < zin.size) {
-            ZSTD_outBuffer zout{out.data(), out.size(), out_pos};
             const size_t before_in = zin.pos;
+            if (out_pos >= out.size()) {
+                uint8_t extra[16]{};
+                ZSTD_outBuffer zout{extra, sizeof(extra), 0};
+                last_res = ZSTD_decompressStream(dctx, &zout, &zin);
+                if (ZSTD_isError(last_res) || zout.pos != 0u || zin.pos == before_in) {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            ZSTD_outBuffer zout{out.data(), out.size(), out_pos};
             const size_t before_out = zout.pos;
             last_res = ZSTD_decompressStream(dctx, &zout, &zin);
             if (ZSTD_isError(last_res)) {
@@ -1412,16 +1728,78 @@ size_t NupArchive::ReadLz4BlockRange(uint32_t file_idx, const FileNode& fn, uint
     const uint32_t last_b = static_cast<uint32_t>((offset + take - 1ull) >> shift);
     if (last_b >= bcnt) return 0u;
 
+    const auto make_key = [file_idx](uint32_t b) -> uint64_t {
+        return (static_cast<uint64_t>(file_idx) << 32) | static_cast<uint64_t>(b);
+    };
+    const auto lookup_cached = [&](uint32_t b) -> std::shared_ptr<const std::vector<uint8_t>> {
+        const uint64_t key = make_key(b);
+        pthread_mutex_lock(&lz4b_mtx_);
+        auto it = lz4b_map_.find(key);
+        if (it != lz4b_map_.end()) {
+            lz4b_lru_.splice(lz4b_lru_.begin(), lz4b_lru_, it->second);
+            auto data = it->second->data;
+            pthread_mutex_unlock(&lz4b_mtx_);
+            lz4b_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+            return data;
+        }
+        pthread_mutex_unlock(&lz4b_mtx_);
+        return nullptr;
+    };
+    const auto insert_cached = [&](uint32_t b, std::shared_ptr<const std::vector<uint8_t>> data) {
+        if (!data || data->size() > kLz4BlockCacheMaxBlock) return;
+        const uint64_t key = make_key(b);
+        pthread_mutex_lock(&lz4b_mtx_);
+        auto it = lz4b_map_.find(key);
+        if (it != lz4b_map_.end()) {
+            lz4b_lru_.splice(lz4b_lru_.begin(), lz4b_lru_, it->second);
+            pthread_mutex_unlock(&lz4b_mtx_);
+            return;
+        }
+        const size_t blk_bytes = data->size();
+        lz4b_lru_.push_front(Lz4BlockCacheEntry{key, std::move(data)});
+        lz4b_map_[key] = lz4b_lru_.begin();
+        lz4b_bytes_ += blk_bytes;
+        while (lz4b_bytes_ > kLz4BlockCacheCap && lz4b_lru_.size() > 1u) {
+            const auto& victim = lz4b_lru_.back();
+            lz4b_bytes_ -= victim.data ? victim.data->size() : 0u;
+            lz4b_map_.erase(victim.key);
+            lz4b_lru_.pop_back();
+        }
+        pthread_mutex_unlock(&lz4b_mtx_);
+    };
+
+    // Bypass LRU population for giant contiguous multi-MiB streaming reads so
+    // they do not evict hot small-asset blocks.
+    const bool large_stream = (last_b - first_b) >= 64u;
+
     std::vector<uint8_t> comp_buf;
-    std::vector<uint8_t> dec_scratch;
     size_t done = 0u;
     uint32_t bi = first_b;
     while (bi <= last_b) {
-        // Batch contiguous compressed blocks up to 4 MiB per pread for high throughput + bounded RAM.
+        if (auto cached = lookup_cached(bi)) {
+            const uint64_t blk_file_off = static_cast<uint64_t>(bi) << shift;
+            const size_t raw_len = static_cast<size_t>(
+                (bi + 1u < bcnt) ? bsize : (fn.size - blk_file_off));
+            const size_t sub_off = (bi == first_b) ? static_cast<size_t>(offset - blk_file_off) : 0u;
+            const size_t sub_len = std::min<size_t>(raw_len - sub_off, take - done);
+            if (cached->size() >= sub_off + sub_len) {
+                std::memcpy(dst + done, cached->data() + sub_off, sub_len);
+                done += sub_len;
+                ++bi;
+                continue;
+            }
+        }
+
+        // Batch contiguous uncached compressed blocks up to 4 MiB per pread.
         constexpr uint64_t kMaxBatchComp = 4ull * 1024ull * 1024ull;
         const uint64_t batch_start = tbl->offsets[bi];
         uint32_t batch_end = bi;
         while (batch_end < last_b && (tbl->offsets[batch_end + 2u] - batch_start) <= kMaxBatchComp) {
+            // Stop the batch before a block that is already cached in RAM.
+            pthread_mutex_lock(&lz4b_mtx_);
+            const bool next_cached = lz4b_map_.find(make_key(batch_end + 1u)) != lz4b_map_.end();
+            pthread_mutex_unlock(&lz4b_mtx_);
+            if (next_cached) break;
             ++batch_end;
         }
         const uint64_t batch_bytes = tbl->offsets[batch_end + 1u] - batch_start;
@@ -1439,18 +1817,31 @@ size_t NupArchive::ReadLz4BlockRange(uint32_t file_idx, const FileNode& fn, uint
             const size_t sub_off = (b == first_b) ? static_cast<size_t>(offset - blk_file_off) : 0u;
             const size_t sub_len = std::min<size_t>(raw_len - sub_off, take - done);
 
-            if (comp_len == raw_len) {
-                std::memcpy(dst + done, comp_buf.data() + comp_off + sub_off, sub_len);
-            } else if (sub_off == 0u && sub_len == raw_len) {
-                if (!DecompressLz4BlockSafe(comp_buf.data() + comp_off, comp_len, dst + done, raw_len)) {
-                    return 0u;
+            const bool should_cache = !large_stream && raw_len <= kLz4BlockCacheMaxBlock &&
+                                      (sub_len < raw_len || (last_b - first_b) < 16u);
+            if (!should_cache) {
+                if (comp_len == raw_len) {
+                    std::memcpy(dst + done, comp_buf.data() + comp_off + sub_off, sub_len);
+                } else if (sub_off == 0u && sub_len == raw_len) {
+                    if (!DecompressLz4BlockSafe(comp_buf.data() + comp_off, comp_len, dst + done, raw_len)) {
+                        return 0u;
+                    }
+                } else {
+                    std::vector<uint8_t> dec_scratch(raw_len);
+                    if (!DecompressLz4BlockSafe(comp_buf.data() + comp_off, comp_len, dec_scratch.data(), raw_len)) {
+                        return 0u;
+                    }
+                    std::memcpy(dst + done, dec_scratch.data() + sub_off, sub_len);
                 }
             } else {
-                dec_scratch.resize(raw_len);
-                if (!DecompressLz4BlockSafe(comp_buf.data() + comp_off, comp_len, dec_scratch.data(), raw_len)) {
+                auto blk = std::make_shared<std::vector<uint8_t>>(raw_len);
+                if (comp_len == raw_len) {
+                    std::memcpy(blk->data(), comp_buf.data() + comp_off, raw_len);
+                } else if (!DecompressLz4BlockSafe(comp_buf.data() + comp_off, comp_len, blk->data(), raw_len)) {
                     return 0u;
                 }
-                std::memcpy(dst + done, dec_scratch.data() + sub_off, sub_len);
+                std::memcpy(dst + done, blk->data() + sub_off, sub_len);
+                insert_cached(b, std::move(blk));
             }
             done += sub_len;
         }
@@ -1464,6 +1855,11 @@ bool NupArchive::ReadFileAll(uint32_t file_idx, std::vector<uint8_t>& out) const
     if (fd_ < 0 || file_idx >= files_.size()) return false;
     const FileNode& fn = files_[file_idx];
     if (fn.size == 0) return true;
+    if (fn.size > kMaxInMemoryFileSize || fn.size > SIZE_MAX) {
+        platform::Log("nup: ReadFileAll size %llu exceeds in-memory cap",
+                      static_cast<unsigned long long>(fn.size));
+        return false;
+    }
     if (fn.codec == kCodecRaw) {
         out.resize(static_cast<size_t>(fn.size));
         if (PreadExact(fd_, fn.extent_offset, out.data(), out.size()) != out.size()) {
@@ -1683,8 +2079,17 @@ struct SpillOutRing {
 } // namespace
 
 bool NupArchive::EnsureSpillEntry(uint32_t file_idx, const FileNode& fn, SpillEntry& out_entry,
-                                  std::atomic<uint64_t>* shared_done_bytes) const {
+                                  std::atomic<uint64_t>* shared_done_bytes,
+                                  uint64_t zidx_budget_bytes) const {
     static_assert((kSpillShardSize % SpillOutRing::kChunk) == 0u);
+    if (fn.size == 0u || fn.size > kMaxSpillFileSize || fn.size > UINT64_MAX - kSpillShardSize) {
+        platform::Log("nup: FAIL | spill size %llu out of bounds", static_cast<unsigned long long>(fn.size));
+        return false;
+    }
+    const uint64_t spill_budget =
+        (file_size_ > (UINT64_MAX - kSpillBudgetFloor) / kSpillBudgetRatio)
+            ? UINT64_MAX
+            : (file_size_ * kSpillBudgetRatio + kSpillBudgetFloor);
 
     pthread_mutex_lock(&spill_mtx_);
     for (;;) {
@@ -1696,6 +2101,15 @@ bool NupArchive::EnsureSpillEntry(uint32_t file_idx, const FileNode& fn, SpillEn
             return true;
         }
         if (spilling_.find(file_idx) == spilling_.end()) {
+            if (fn.size > spill_budget || spill_bytes_reserved_ > spill_budget - fn.size) {
+                pthread_mutex_unlock(&spill_mtx_);
+                platform::Log("nup: FAIL | spill budget exceeded (req=%llu used=%llu cap=%llu)",
+                              static_cast<unsigned long long>(fn.size),
+                              static_cast<unsigned long long>(spill_bytes_reserved_),
+                              static_cast<unsigned long long>(spill_budget));
+                return false;
+            }
+            spill_bytes_reserved_ += fn.size;
             spilling_.insert(file_idx);
             break;
         }
@@ -1708,6 +2122,8 @@ bool NupArchive::EnsureSpillEntry(uint32_t file_idx, const FileNode& fn, SpillEn
         if (ok_res) {
             spills_[file_idx] = entry;
             out_entry = entry;
+        } else if (spill_bytes_reserved_ >= fn.size) {
+            spill_bytes_reserved_ -= fn.size;
         }
         spilling_.erase(file_idx);
         pthread_cond_broadcast(&spill_cv_);
@@ -1812,8 +2228,16 @@ bool NupArchive::EnsureSpillEntry(uint32_t file_idx, const FileNode& fn, SpillEn
             return release_claim(true, SpillEntry{{}, {}, std::move(zidx), fn.size, fn.size});
         }
         if (ZstdSeekIndex::ProbeIndexable(fd_, fn.extent_offset, fn.extent_size, fn.size)) {
-            if (zidx->BuildAndOpen(zidx_path, fn_name.c_str(), fd_, fn.extent_offset,
-                                   fn.extent_size, fn.size, shared_done_bytes)) {
+            const uint64_t eff_budget =
+                (zidx_budget_bytes > 0u) ? zidx_budget_bytes : ZstdSeekIndex::kDefaultTargetIndexBytes;
+            if (ram_zidx_bytes_.load(std::memory_order_relaxed) < ZstdSeekIndex::kRamTitleTargetIndexBytes) {
+                if (zidx->BuildInMemory(zidx_path, fn_name.c_str(), fd_, fn.extent_offset,
+                                        fn.extent_size, fn.size, shared_done_bytes, 0u, eff_budget)) {
+                    ram_zidx_bytes_.fetch_add(zidx->RamBytes(), std::memory_order_relaxed);
+                    return release_claim(true, SpillEntry{{}, {}, std::move(zidx), fn.size, fn.size});
+                }
+            } else if (zidx->BuildAndOpen(zidx_path, fn_name.c_str(), fd_, fn.extent_offset,
+                                          fn.extent_size, fn.size, shared_done_bytes, 0u, eff_budget)) {
                 return release_claim(true, SpillEntry{{}, {}, std::move(zidx), fn.size, fn.size});
             }
         }
@@ -2224,12 +2648,29 @@ bool NupArchive::PrewarmLargeZstd(SpillProgressFn cb, void* cb_user) const {
 
     // Pre-warm all large non-seekable zstd archives (> kSpillThreshold) in parallel at boot
     // so active loading/gameplay never stalls on synchronous on-demand .zidx builds or
-    // /data write+rename stalls.
+    // /data write+rename stalls. Budget checkpoint writes across the entire title's large
+    // zstd footprint so multi-hundred-archive titles stay well inside PS5 UFS's fast-write burst.
+    uint64_t title_large_bytes = 0;
+    for (uint32_t fidx : active_files) {
+        const FileNode& fn = files_[fidx];
+        if (fn.codec == kCodecZstd && fn.size > kPrewarmThreshold) {
+            if (fn.size > kMaxSpillFileSize || fn.size > UINT64_MAX - kSpillShardSize ||
+                title_large_bytes > UINT64_MAX - fn.size) {
+                return false;
+            }
+            title_large_bytes += fn.size;
+        }
+    }
+
     std::vector<uint32_t> pending;
+    std::unordered_set<uint64_t> seen_extents;
     uint64_t total_bytes = 0;
     for (uint32_t fidx : active_files) {
         const FileNode& fn = files_[fidx];
         if (fn.codec != kCodecZstd || fn.size <= kPrewarmThreshold) continue;
+        // Deduplicate identical physical zstd extents so shared archives are not indexed twice in parallel.
+        const uint64_t ext_key = fn.extent_offset ^ (fn.extent_size * 0x9E3779B97F4A7C15ull) ^ (fn.size * 0xBF58476D1CE4E5B9ull);
+        if (!seen_extents.insert(ext_key).second) continue;
 
         char zidx_path[512]{};
         std::snprintf(zidx_path, sizeof(zidx_path), "%s/nup_%016llX_%u_%llu.zidx",
@@ -2283,7 +2724,7 @@ bool NupArchive::PrewarmLargeZstd(SpillProgressFn cb, void* cb_user) const {
     });
 
     ::mkdir(spill_dir_.c_str(), 0777);
-    const size_t num_workers = std::min<size_t>(3u, pending.size());
+    const size_t num_workers = std::min<size_t>(4u, pending.size());
     struct statvfs vfs{};
     if (::statvfs(spill_dir_.c_str(), &vfs) == 0) {
         const double free_gib = static_cast<double>(vfs.f_bavail) * static_cast<double>(vfs.f_frsize) /
@@ -2300,19 +2741,30 @@ bool NupArchive::PrewarmLargeZstd(SpillProgressFn cb, void* cb_user) const {
                       num_workers, num_workers == 1u ? "" : "s");
     }
 
+    auto compute_file_budget = [&](uint64_t file_size) -> uint64_t {
+        if (title_large_bytes == 0u) return ZstdSeekIndex::kDefaultTargetIndexBytes;
+        const unsigned __int128 scaled =
+            (static_cast<unsigned __int128>(ZstdSeekIndex::kRamTitleTargetIndexBytes) * file_size) /
+            title_large_bytes;
+        const uint64_t share = (scaled == 0u) ? 1ull : static_cast<uint64_t>(scaled);
+        return std::min<uint64_t>(ZstdSeekIndex::kDefaultTargetIndexBytes, share);
+    };
+
     if (!cb && num_workers == 1u) {
         SpillEntry entry{};
-        return EnsureSpillEntry(pending[0], files_[pending[0]], entry);
+        const FileNode& fn0 = files_[pending[0]];
+        return EnsureSpillEntry(pending[0], fn0, entry, nullptr, compute_file_budget(fn0.size));
     }
 
     struct PrewarmCtx {
         const NupArchive* self;
         const std::vector<uint32_t>* pending;
+        uint64_t title_large_bytes;
         std::atomic<size_t> next_idx{0};
         std::atomic<uint64_t> done_bytes{0};
         std::atomic<size_t> active_workers{0};
         std::atomic<bool> all_ok{true};
-    } ctx{this, &pending};
+    } ctx{this, &pending, title_large_bytes};
     ctx.active_workers.store(num_workers, std::memory_order_release);
 
     auto worker_fn = [](void* arg) -> void* {
@@ -2323,8 +2775,16 @@ bool NupArchive::PrewarmLargeZstd(SpillProgressFn cb, void* cb_user) const {
             if (idx >= c->pending->size()) break;
             const uint32_t fidx = (*c->pending)[idx];
             const FileNode& fn = c->self->files_[fidx];
+            uint64_t budget = ZstdSeekIndex::kDefaultTargetIndexBytes;
+            if (c->title_large_bytes > 0u) {
+                const unsigned __int128 scaled =
+                    (static_cast<unsigned __int128>(ZstdSeekIndex::kRamTitleTargetIndexBytes) * fn.size) /
+                    c->title_large_bytes;
+                const uint64_t share = (scaled == 0u) ? 1ull : static_cast<uint64_t>(scaled);
+                budget = std::min<uint64_t>(ZstdSeekIndex::kDefaultTargetIndexBytes, share);
+            }
             SpillEntry entry{};
-            if (!c->self->EnsureSpillEntry(fidx, fn, entry, &c->done_bytes)) {
+            if (!c->self->EnsureSpillEntry(fidx, fn, entry, &c->done_bytes, budget)) {
                 c->all_ok.store(false, std::memory_order_release);
                 break;
             }
@@ -2465,7 +2925,7 @@ size_t NupArchive::ReadFileRange(uint32_t file_idx, uint64_t offset, uint8_t* ds
             size_t out_pos = 0;
             if (dctx) {
                 out_buf = std::make_shared<std::vector<uint8_t>>(cache_need);
-                std::vector<uint8_t> in_buf(128u * 1024u);
+                std::vector<uint8_t> in_buf(std::min<size_t>(1024u * 1024u, static_cast<size_t>(fn.extent_size)));
                 uint64_t in_done = 0;
                 bool ok = true;
                 while (out_pos < cache_need && in_done < fn.extent_size && ok) {

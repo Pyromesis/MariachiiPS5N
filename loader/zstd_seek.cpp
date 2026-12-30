@@ -578,11 +578,40 @@ void ZstdSeekIndex::Close() {
     window_size_ = 0;
     stride_est_ = 0;
     entries_.clear();
+    ram_checkpoints_.clear();
+    persist_path_.clear();
+    ram_bytes_ = 0;
+    persist_pending_ = false;
+}
+
+uint64_t ZstdSeekIndex::ComputeAdaptiveStride(uint64_t raw_size, uint64_t max_window,
+                                              uint64_t target_index_bytes) {
+    const uint64_t eff_window = std::max<uint64_t>(max_window, 64ull * 1024ull);
+    const uint64_t kMinStride = (eff_window <= (1ull << 20))
+                                    ? (2ull * 1024ull * 1024ull)
+                                    : (4ull * 1024ull * 1024ull);
+    const uint64_t min_win_stride = (raw_size <= 512ull * 1024ull * 1024ull)
+                                        ? eff_window
+                                        : (eff_window * 2ull);
+    const uint64_t floor_stride = std::max<uint64_t>(kMinStride, min_win_stride);
+
+    // Budget against the full window + entropy state because pre-compressed game archives
+    // contain high-entropy blocks that barely shrink under fast zstd L1 window compression.
+    // Checkpoint #0 (offset 0) stores zero window bytes, so N non-zero checkpoints split the
+    // archive into (N + 1) intervals.
+    const uint64_t est_cp_bytes = sizeof(ZidxEntropyState) + eff_window;
+    const uint64_t non_zero_cps = target_index_bytes / est_cp_bytes;
+    const uint64_t intervals = non_zero_cps + 1ull;
+    uint64_t computed = (raw_size + intervals - 1ull) / intervals;
+    computed = (computed + (1ull << 20) - 1ull) & ~((1ull << 20) - 1ull);
+    return std::clamp<uint64_t>(computed, floor_stride, kMaxStride);
 }
 
 bool ZstdSeekIndex::ProbeIndexable(int nup_fd, uint64_t extent_offset, uint64_t extent_size,
-                                   uint64_t raw_size, uint64_t* out_window_size) {
+                                   uint64_t raw_size, uint64_t* out_window_size,
+                                   bool* out_single_frame_exact) {
     if (out_window_size) *out_window_size = 0;
+    if (out_single_frame_exact) *out_single_frame_exact = false;
     if (nup_fd < 0 || raw_size < kMinIndexableSize || extent_size < 18u) return false;
     uint8_t head[ZSTD_FRAMEHEADERSIZE_MAX]{};
     const size_t take = static_cast<size_t>(std::min<uint64_t>(sizeof(head), extent_size));
@@ -593,6 +622,11 @@ bool ZstdSeekIndex::ProbeIndexable(int nup_fd, uint64_t extent_offset, uint64_t 
     if (fh.windowSize == 0u || fh.windowSize > kMaxIndexableWindow) return false;
     if (raw_size < fh.windowSize * 2ull) return false;
     if (out_window_size) *out_window_size = fh.windowSize;
+    if (out_single_frame_exact) {
+        *out_single_frame_exact = (fh.frameContentSize != ZSTD_CONTENTSIZE_UNKNOWN &&
+                                   fh.frameContentSize != ZSTD_CONTENTSIZE_ERROR &&
+                                   fh.frameContentSize == raw_size);
+    }
     return true;
 }
 
@@ -678,36 +712,19 @@ bool ZstdSeekIndex::OpenExisting(const char* zidx_path, int nup_fd, uint64_t ext
 bool ZstdSeekIndex::BuildAndOpen(const char* zidx_path, const char* member_name,
                                  int nup_fd, uint64_t extent_offset, uint64_t extent_size,
                                  uint64_t raw_size, std::atomic<uint64_t>* shared_done_bytes,
-                                 uint64_t stride_override) {
+                                 uint64_t stride_override, uint64_t target_index_bytes) {
     Close();
     if (!zidx_path || !zidx_path[0]) return false;
 
     uint64_t max_window = 0;
-    if (!ProbeIndexable(nup_fd, extent_offset, extent_size, raw_size, &max_window)) {
+    bool single_frame_exact = false;
+    if (!ProbeIndexable(nup_fd, extent_offset, extent_size, raw_size, &max_window, &single_frame_exact)) {
         return false;
     }
 
-    // Choose adaptive stride targeting <= 256 MiB index size per archive (keeps total writes
-    // for even 6-15 GiB multi-archive titles well under PS5's ~1.5 GiB write burst ceiling!).
-    // With Zstd-L1 compressed checkpoint windows (~2-4x smaller on disk), round stride to 1 MiB
-    // and allow 2 MiB stride for <= 1 MiB windows.
-    uint64_t stride = stride_override;
-    if (stride == 0u) {
-        constexpr uint64_t kTargetIndexBytes = 256ull * 1024ull * 1024ull;
-        const uint64_t kMinStride = (max_window <= (1ull << 20))
-                                        ? (2ull * 1024ull * 1024ull)
-                                        : (4ull * 1024ull * 1024ull);
-        constexpr uint64_t kMaxStride = 64ull * 1024ull * 1024ull;
-        const uint64_t est_cp_bytes =
-            sizeof(ZidxEntropyState) + std::max<uint64_t>(max_window / 2ull, 64ull * 1024ull);
-        const uint64_t max_cps = std::max<uint64_t>(1ull, kTargetIndexBytes / est_cp_bytes);
-        uint64_t computed = (raw_size + max_cps - 1ull) / max_cps;
-        computed = (computed + (1ull << 20) - 1ull) & ~((1ull << 20) - 1ull);
-        const uint64_t min_win_stride = (raw_size <= 512ull * 1024ull * 1024ull)
-                                            ? max_window
-                                            : (max_window * 2ull);
-        stride = std::clamp<uint64_t>(computed, std::max<uint64_t>(kMinStride, min_win_stride), kMaxStride);
-    }
+    const uint64_t stride = (stride_override != 0u)
+                                ? stride_override
+                                : ComputeAdaptiveStride(raw_size, max_window, target_index_bytes);
 
     const uint64_t t0 = platform::NowNs();
     const char* name = (member_name && member_name[0]) ? member_name : "zstd";
@@ -716,6 +733,41 @@ bool ZstdSeekIndex::BuildAndOpen(const char* zidx_path, const char* member_name,
     if (wfd < 0) {
         platform::Log("nup: FAIL | zidx open(%s) errno=%d", part_path.c_str(), errno);
         return false;
+    }
+
+    // Fast path for exact single-frame archives whose stride covers the entire stream:
+    // only checkpoint #0 (offset 0, 0 window bytes) is emitted, so we commit the 96-byte
+    // .zidx directly without decompressing the entire member into /dev/null.
+    if (single_frame_exact && stride >= raw_size) {
+        const DirEntry cp0{0ull, 0ull, sizeof(ZidxFileHeader), 0u, 1u, 0u, 0u};
+        ZidxFileHeader hdr{};
+        std::memcpy(hdr.magic, kZidxMagic, sizeof(kZidxMagic));
+        hdr.raw_size = raw_size;
+        hdr.extent_size = extent_size;
+        hdr.window_size = max_window;
+        hdr.dir_offset = sizeof(ZidxFileHeader);
+        hdr.checkpoint_count = 1u;
+        hdr.zstd_ver = ZSTD_VERSION_NUMBER;
+        hdr.entropy_bytes = static_cast<uint32_t>(sizeof(ZidxEntropyState));
+        hdr.flags = 1u;
+        hdr.reserved = 0ull;
+        int write_errno = 0;
+        const bool ok_fast = WriteExact(wfd, &hdr, sizeof(hdr), &write_errno) &&
+                             WriteExact(wfd, &cp0, sizeof(cp0), &write_errno);
+        ::close(wfd);
+        if (!ok_fast || ::rename(part_path.c_str(), zidx_path) != 0) {
+            ::unlink(part_path.c_str());
+            platform::Log("nup: FAIL | zidx fast commit %s errno=%d", name, write_errno ? write_errno : errno);
+            return false;
+        }
+        if (shared_done_bytes) {
+            shared_done_bytes->fetch_add(raw_size, std::memory_order_relaxed);
+        }
+        const double ms = static_cast<double>(platform::NowNs() - t0) / 1e6;
+        platform::Log("nup: zidx ready %s (%.1f MiB -> 0.0 MiB index, 1 cp fast, stride=%.1f MiB) in %.1f ms",
+                      name, static_cast<double>(raw_size) / (1024.0 * 1024.0),
+                      static_cast<double>(stride) / (1024.0 * 1024.0), ms);
+        return OpenExisting(zidx_path, nup_fd, extent_offset, extent_size, raw_size);
     }
 
     ZidxFileHeader zero_hdr{};
@@ -794,6 +846,8 @@ bool ZstdSeekIndex::BuildAndOpen(const char* zidx_path, const char* member_name,
         auto* a = static_cast<WriterArgs*>(arg);
         ZSTD_CCtx* cp_cctx = ZSTD_createCCtx();
         std::vector<uint8_t> comp_buf;
+        int incomp_streak = 0;
+        bool skip_cp_compress = false;
         size_t slot = 0;
         while (a->cp_ring->AcquireRead(slot)) {
             int err = 0;
@@ -805,13 +859,18 @@ bool ZstdSeekIndex::BuildAndOpen(const char* zidx_path, const char* member_name,
             bool wok = true;
             if (!item.bytes.empty()) {
                 bool wrote_comp = false;
-                if (cp_cctx != nullptr && win_len > 0u &&
+                if (!skip_cp_compress && cp_cctx != nullptr && win_len > 0u &&
                     item.bytes.size() == sizeof(ZidxEntropyState) + win_len) {
                     const size_t bound = ZSTD_compressBound(win_len);
                     if (comp_buf.size() < bound) comp_buf.resize(bound);
                     const size_t csz = ZSTD_compressCCtx(
                         cp_cctx, comp_buf.data(), comp_buf.size(),
                         item.bytes.data() + sizeof(ZidxEntropyState), win_len, 1);
+                    if (!ZSTD_isError(csz) && csz > 0u && csz * 100u >= size_t(win_len) * 92u) {
+                        if (++incomp_streak >= 2) skip_cp_compress = true;
+                    } else if (!ZSTD_isError(csz) && csz > 0u) {
+                        incomp_streak = 0;
+                    }
                     if (!ZSTD_isError(csz) && csz > 0u && csz < win_len) {
                         wok = WriteExact(a->wfd, item.bytes.data(), sizeof(ZidxEntropyState), &err) &&
                               WriteExact(a->wfd, comp_buf.data(), csz, &err);
@@ -1078,6 +1137,353 @@ bool ZstdSeekIndex::BuildAndOpen(const char* zidx_path, const char* member_name,
     return OpenExisting(zidx_path, nup_fd, extent_offset, extent_size, raw_size);
 }
 
+bool ZstdSeekIndex::BuildInMemory(const char* persist_path, const char* member_name,
+                                  int nup_fd, uint64_t extent_offset, uint64_t extent_size,
+                                  uint64_t raw_size, std::atomic<uint64_t>* shared_done_bytes,
+                                  uint64_t stride_override, uint64_t target_index_bytes) {
+    Close();
+    uint64_t max_window = 0;
+    bool single_frame_exact = false;
+    if (!ProbeIndexable(nup_fd, extent_offset, extent_size, raw_size, &max_window, &single_frame_exact)) {
+        return false;
+    }
+    const uint64_t stride = (stride_override != 0u)
+                                ? stride_override
+                                : ComputeAdaptiveStride(raw_size, max_window, target_index_bytes);
+    const uint64_t t0 = platform::NowNs();
+    const char* name = (member_name && member_name[0]) ? member_name : "zstd";
+
+    if (single_frame_exact && stride >= raw_size) {
+        entries_.push_back({0ull, 0ull, sizeof(ZidxFileHeader), 0u, 1u, 0u, 0u});
+        ram_checkpoints_.emplace_back();
+        nup_fd_ = nup_fd;
+        extent_offset_ = extent_offset;
+        extent_size_ = extent_size;
+        raw_size_ = raw_size;
+        window_size_ = max_window;
+        stride_est_ = stride;
+        ram_bytes_ = sizeof(DirEntry);
+        if (persist_path && persist_path[0]) {
+            persist_path_ = persist_path;
+            persist_pending_ = true;
+        }
+        if (shared_done_bytes) {
+            shared_done_bytes->fetch_add(raw_size, std::memory_order_relaxed);
+        }
+        const double ms = static_cast<double>(platform::NowNs() - t0) / 1e6;
+        platform::Log("nup: zidx ram-ready %s (%.1f MiB -> 0.0 MiB RAM, 1 cp fast, stride=%.1f MiB) in %.1f ms",
+                      name, static_cast<double>(raw_size) / (1024.0 * 1024.0),
+                      static_cast<double>(stride) / (1024.0 * 1024.0), ms);
+        return true;
+    }
+
+    ZSTD_DCtx* dctx = ZSTD_createDCtx();
+    if (!dctx) return false;
+    ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 30);
+    ZSTD_decompressBegin(dctx);
+
+    BuildInRing in_ring;
+    std::atomic<bool> io_failed{false};
+
+    struct ReaderArgs {
+        int nup_fd;
+        uint64_t extent_offset;
+        uint64_t extent_size;
+        BuildInRing* in_ring;
+        std::atomic<bool>* failed;
+    } rargs{nup_fd, extent_offset, extent_size, &in_ring, &io_failed};
+
+    auto reader_fn = [](void* arg) -> void* {
+        auto* a = static_cast<ReaderArgs*>(arg);
+        uint64_t done = 0;
+        while (done < a->extent_size && !a->failed->load(std::memory_order_relaxed)) {
+            size_t slot = 0;
+            if (!a->in_ring->AcquireWrite(slot)) break;
+            const size_t take = static_cast<size_t>(
+                std::min<uint64_t>(BuildInRing::kChunk, a->extent_size - done));
+            if (PreadExact(a->nup_fd, a->extent_offset + done, a->in_ring->SlotPtr(slot), take) != take) {
+                a->failed->store(true, std::memory_order_release);
+                a->in_ring->Abort();
+                return nullptr;
+            }
+#if defined(POSIX_FADV_DONTNEED) && defined(MARIACHII_HOST_BUILD)
+            (void)::posix_fadvise(a->nup_fd, static_cast<off_t>(a->extent_offset + done),
+                                  static_cast<off_t>(take), POSIX_FADV_DONTNEED);
+#endif
+            done += take;
+            a->in_ring->CommitWrite(take);
+        }
+        a->in_ring->FinishWrite();
+        return nullptr;
+    };
+
+    pthread_t rtid{};
+    if (pthread_create(&rtid, nullptr, reader_fn, &rargs) != 0) {
+        ZSTD_freeDCtx(dctx);
+        return false;
+    }
+
+    platform::Log("nup: zidx ram-build start %s (%.1f MiB, win=%.2f MiB, stride=%.1f MiB)",
+                  name, static_cast<double>(raw_size) / (1024.0 * 1024.0),
+                  static_cast<double>(max_window) / (1024.0 * 1024.0),
+                  static_cast<double>(stride) / (1024.0 * 1024.0));
+
+    size_t ring_win = static_cast<size_t>(std::max<uint64_t>(max_window, kZstdBlockMax));
+    size_t ring_cap = ComputeRingCap(ring_win);
+    std::vector<uint8_t> ring(ring_cap);
+    size_t buf_pos = 0;
+    uint64_t decomp_off = 0;
+    uint64_t last_cp_decomp = 0;
+    uint64_t reported_decomp = 0;
+    bool ok = true;
+
+    ZSTD_CCtx* cp_cctx = ZSTD_createCCtx();
+    std::vector<uint8_t> comp_buf;
+    int incomp_streak = 0;
+    bool skip_cp_compress = false;
+
+    std::vector<DirEntry> entries;
+    std::vector<std::vector<uint8_t>> ram_cps;
+    const size_t est_cps = static_cast<size_t>(raw_size / stride) + 4u;
+    entries.reserve(est_cps);
+    ram_cps.reserve(est_cps);
+    entries.push_back({0ull, 0ull, 0ull, 0u, 1u, 0u, 0u});
+    ram_cps.emplace_back();
+    uint64_t total_ram = 0;
+
+    {
+        RingByteSource src{};
+        src.ring = &in_ring;
+
+        while (ok && !io_failed.load(std::memory_order_acquire)) {
+            size_t need = ZSTD_nextSrcSizeToDecompress(dctx);
+            if (need == 0u) {
+                if (src.total_consumed >= extent_size) break;
+                if (decomp_off > last_cp_decomp && decomp_off - last_cp_decomp >= stride / 2u &&
+                    decomp_off < raw_size) {
+                    entries.push_back({decomp_off, src.total_consumed, 0ull, 0u, 1u, 0u, 0u});
+                    ram_cps.emplace_back();
+                    last_cp_decomp = decomp_off;
+                }
+                ZSTD_decompressBegin(dctx);
+                buf_pos = 0;
+                need = ZSTD_nextSrcSizeToDecompress(dctx);
+                if (need == 0u) {
+                    ok = false;
+                    break;
+                }
+            }
+
+            if (dctx->stage == ZSTDds_decodeBlockHeader &&
+                decomp_off >= last_cp_decomp + stride && decomp_off < raw_size) {
+                const uint64_t fw = dctx->fParams.windowSize;
+                if (fw > max_window) {
+                    if (fw > kMaxIndexableWindow) {
+                        ok = false;
+                        break;
+                    }
+                    max_window = fw;
+                    ring_win = static_cast<size_t>(max_window);
+                }
+                const uint32_t win_len = static_cast<uint32_t>(
+                    std::min<uint64_t>(buf_pos, std::min<uint64_t>(fw, raw_size)));
+                ZidxEntropyState est{};
+                CaptureEntropy(dctx, est);
+                const uint8_t* win_ptr = (win_len > 0u) ? (ring.data() + (buf_pos - win_len)) : nullptr;
+                uint32_t comp_win_len = 0u;
+                std::vector<uint8_t> pkt;
+                bool stored_comp = false;
+                if (!skip_cp_compress && cp_cctx != nullptr && win_len > 0u && win_ptr != nullptr) {
+                    const size_t bound = ZSTD_compressBound(win_len);
+                    if (comp_buf.size() < bound) comp_buf.resize(bound);
+                    const size_t csz = ZSTD_compressCCtx(cp_cctx, comp_buf.data(), comp_buf.size(),
+                                                         win_ptr, win_len, 1);
+                    if (!ZSTD_isError(csz) && csz > 0u && csz * 100u >= size_t(win_len) * 92u) {
+                        if (++incomp_streak >= 2) skip_cp_compress = true;
+                    } else if (!ZSTD_isError(csz) && csz > 0u) {
+                        incomp_streak = 0;
+                    }
+                    if (!ZSTD_isError(csz) && csz > 0u && csz < win_len) {
+                        pkt.resize(sizeof(est) + csz);
+                        std::memcpy(pkt.data(), &est, sizeof(est));
+                        std::memcpy(pkt.data() + sizeof(est), comp_buf.data(), csz);
+                        comp_win_len = static_cast<uint32_t>(csz);
+                        stored_comp = true;
+                    }
+                }
+                if (!stored_comp) {
+                    pkt.resize(sizeof(est) + win_len);
+                    std::memcpy(pkt.data(), &est, sizeof(est));
+                    if (win_len > 0u && win_ptr != nullptr) {
+                        std::memcpy(pkt.data() + sizeof(est), win_ptr, win_len);
+                    }
+                }
+                total_ram += pkt.size();
+                entries.push_back({decomp_off, src.total_consumed, 0ull, win_len, 0u, comp_win_len, 0u});
+                ram_cps.push_back(std::move(pkt));
+                last_cp_decomp = decomp_off;
+            }
+
+            if (dctx->stage == ZSTDds_skipFrame) {
+                if (!src.Skip(need)) { ok = false; break; }
+                if (ZSTD_isError(ZSTD_decompressContinue(dctx, nullptr, 0u, nullptr, need))) {
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+
+            const uint8_t* in_ptr = src.Consume(need);
+            if (!in_ptr) { ok = false; break; }
+
+            if (dctx->stage == ZSTDds_decompressBlock || dctx->stage == ZSTDds_decompressLastBlock) {
+                const uint64_t fw = dctx->fParams.windowSize;
+                if (fw > max_window) {
+                    if (fw > kMaxIndexableWindow) { ok = false; break; }
+                    max_window = fw;
+                    ring_win = static_cast<size_t>(max_window);
+                    const size_t need_cap = ComputeRingCap(ring_win);
+                    if (need_cap > ring_cap) {
+                        const size_t keep = std::min<size_t>(buf_pos, ring_win);
+                        std::vector<uint8_t> grown(need_cap);
+                        if (keep > 0u) std::memcpy(grown.data(), ring.data() + (buf_pos - keep), keep);
+                        ring.swap(grown);
+                        ring_cap = need_cap;
+                        buf_pos = keep;
+                        ResetWindowContiguous(dctx, ring.data(), buf_pos);
+                    }
+                }
+                if (buf_pos + kZstdBlockMax > ring_cap) {
+                    const size_t keep = std::min<size_t>(buf_pos, ring_win);
+                    if (keep > 0u) std::memmove(ring.data(), ring.data() + (buf_pos - keep), keep);
+                    buf_pos = keep;
+                    ResetWindowContiguous(dctx, ring.data(), buf_pos);
+                }
+            }
+
+            const size_t out_cap = (buf_pos < ring_cap) ? std::min<size_t>(kZstdBlockMax, ring_cap - buf_pos) : 0u;
+            const size_t produced = ZSTD_decompressContinue(dctx, ring.data() + buf_pos, out_cap, in_ptr, need);
+            if (ZSTD_isError(produced)) {
+                platform::Log("nup: zidx ram decode err on %s at comp=%llu dec=%llu: %s",
+                              name, static_cast<unsigned long long>(src.total_consumed),
+                              static_cast<unsigned long long>(decomp_off), ZSTD_getErrorName(produced));
+                ok = false;
+                break;
+            }
+            if (produced > 0u) {
+                buf_pos += produced;
+                decomp_off += produced;
+                if (shared_done_bytes && decomp_off - reported_decomp >= (2ull << 20)) {
+                    shared_done_bytes->fetch_add(decomp_off - reported_decomp, std::memory_order_relaxed);
+                    reported_decomp = decomp_off;
+                }
+            }
+        }
+        if (ok && src.total_consumed != extent_size) ok = false;
+    }
+
+    if (cp_cctx) ZSTD_freeCCtx(cp_cctx);
+    if (shared_done_bytes && ok && decomp_off > reported_decomp) {
+        shared_done_bytes->fetch_add(decomp_off - reported_decomp, std::memory_order_relaxed);
+    }
+    if (!ok || io_failed.load(std::memory_order_acquire) || decomp_off != raw_size) {
+        io_failed.store(true, std::memory_order_release);
+        in_ring.Abort();
+    }
+    pthread_join(rtid, nullptr);
+    ZSTD_freeDCtx(dctx);
+
+    if (!ok || io_failed.load(std::memory_order_acquire) || decomp_off != raw_size) {
+        platform::Log("nup: FAIL | zidx ram-build %s got=%llu exp=%llu",
+                      name, static_cast<unsigned long long>(decomp_off),
+                      static_cast<unsigned long long>(raw_size));
+        return false;
+    }
+
+    nup_fd_ = nup_fd;
+    extent_offset_ = extent_offset;
+    extent_size_ = extent_size;
+    raw_size_ = raw_size;
+    window_size_ = max_window;
+    stride_est_ = stride;
+    entries_ = std::move(entries);
+    ram_checkpoints_ = std::move(ram_cps);
+    ram_bytes_ = total_ram + entries_.size() * sizeof(DirEntry);
+    if (persist_path && persist_path[0]) {
+        persist_path_ = persist_path;
+        persist_pending_ = true;
+    }
+
+    const double ms = static_cast<double>(platform::NowNs() - t0) / 1e6;
+    const double raw_mib = static_cast<double>(raw_size) / (1024.0 * 1024.0);
+    const double idx_mib = static_cast<double>(ram_bytes_) / (1024.0 * 1024.0);
+    platform::Log("nup: zidx ram-ready %s (%.1f MiB -> %.1f MiB RAM, %zu cps) in %.1f ms (%.1f MiB/s)",
+                  name, raw_mib, idx_mib, entries_.size(),
+                  ms, (ms > 0.1) ? (raw_mib / (ms / 1000.0)) : 0.0);
+    return true;
+}
+
+bool ZstdSeekIndex::FlushToDisk() {
+    if (!persist_pending_ || persist_path_.empty() || entries_.empty() || ram_checkpoints_.empty()) {
+        return true;
+    }
+    const std::string part_path = persist_path_ + ".part";
+    const int wfd = ::open(part_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (wfd < 0) {
+        platform::Log("nup: WARN | zidx flush open(%s) errno=%d", part_path.c_str(), errno);
+        return false;
+    }
+    ZidxFileHeader zero_hdr{};
+    int write_errno = 0;
+    if (!WriteExact(wfd, &zero_hdr, sizeof(zero_hdr), &write_errno)) {
+        ::close(wfd);
+        ::unlink(part_path.c_str());
+        return false;
+    }
+    uint64_t file_pos = sizeof(ZidxFileHeader);
+    std::vector<DirEntry> disk_entries = entries_;
+    bool ok = true;
+    for (size_t i = 0; i < disk_entries.size() && ok; ++i) {
+        if (i < ram_checkpoints_.size() && !ram_checkpoints_[i].empty()) {
+            disk_entries[i].payload_off = file_pos;
+            const auto& pkt = ram_checkpoints_[i];
+            if (!WriteExact(wfd, pkt.data(), pkt.size(), &write_errno)) {
+                ok = false;
+                break;
+            }
+            file_pos += pkt.size();
+        } else {
+            disk_entries[i].payload_off = file_pos;
+        }
+    }
+    const uint64_t dir_off = file_pos;
+    const size_t dir_bytes = disk_entries.size() * sizeof(DirEntry);
+    ZidxFileHeader hdr{};
+    std::memcpy(hdr.magic, kZidxMagic, sizeof(kZidxMagic));
+    hdr.raw_size = raw_size_;
+    hdr.extent_size = extent_size_;
+    hdr.window_size = window_size_;
+    hdr.dir_offset = dir_off;
+    hdr.checkpoint_count = static_cast<uint32_t>(disk_entries.size());
+    hdr.zstd_ver = ZSTD_VERSION_NUMBER;
+    hdr.entropy_bytes = static_cast<uint32_t>(sizeof(ZidxEntropyState));
+    hdr.flags = 1u;
+    hdr.reserved = 0ull;
+    if (ok) {
+        ok = WriteExact(wfd, disk_entries.data(), dir_bytes, &write_errno) &&
+             PwriteExact(wfd, 0ull, &hdr, sizeof(hdr), &write_errno);
+    }
+    ::close(wfd);
+    if (!ok || ::rename(part_path.c_str(), persist_path_.c_str()) != 0) {
+        ::unlink(part_path.c_str());
+        platform::Log("nup: WARN | zidx flush commit %s errno=%d",
+                      persist_path_.c_str(), write_errno ? write_errno : errno);
+        return false;
+    }
+    persist_pending_ = false;
+    return true;
+}
+
 bool ZstdSeekIndex::SeekCursorToCheckpoint(Cursor& c, size_t cp_idx) const {
     if (cp_idx >= entries_.size()) return false;
     const DirEntry& e = entries_[cp_idx];
@@ -1110,7 +1516,13 @@ bool ZstdSeekIndex::SeekCursorToCheckpoint(Cursor& c, size_t cp_idx) const {
         const size_t plen = sizeof(ZidxEntropyState) + stored_win_len;
         const uint8_t* cp_ptr = nullptr;
         std::shared_ptr<const std::vector<uint8_t>> cp_data;
-        if (plen <= kSharedCpCacheBytes) {
+        if (!ram_checkpoints_.empty()) {
+            if (cp_idx >= ram_checkpoints_.size() || ram_checkpoints_[cp_idx].size() != plen) {
+                return false;
+            }
+            cp_cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+            cp_ptr = ram_checkpoints_[cp_idx].data();
+        } else if (plen <= kSharedCpCacheBytes) {
             cp_data = GetSharedCpCache().Lookup(instance_id_, cp_idx);
             if (cp_data) {
                 cp_cache_hits_.fetch_add(1u, std::memory_order_relaxed);

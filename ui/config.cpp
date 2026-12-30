@@ -80,21 +80,6 @@ bool MariachiiConfig::Load(const char* path) {
                                  ? pct : kMinOverlaySize;
         } else if (k == "vsync_locked_60") {
             vsync_locked_60 = (ParseU32(v, 1) != 0);
-        } else if (k == "frame_gen_mode") {
-            if (v == "off" || v == "Off" || v == "0") {
-                frame_gen_mode = FrameGenMode::Off;
-            } else if (v == "mihawkgen" || v == "MihawkGen" || v == "1") {
-                frame_gen_mode = FrameGenMode::MihawkGen;
-            } else if (v == "lsfg4" || v == "LSFG 4" || v == "LSFG4" || v == "2") {
-                frame_gen_mode = FrameGenMode::Lsfg4;
-            } else {
-                const uint32_t m = ParseU32(v, static_cast<uint32_t>(FrameGenMode::MihawkGen));
-                frame_gen_mode = (m < static_cast<uint32_t>(FrameGenMode::Count))
-                                     ? static_cast<FrameGenMode>(m)
-                                     : FrameGenMode::MihawkGen;
-            }
-        } else if (k == "frame_gen_target_fps") {
-            frame_gen_target_fps = SanitizeFrameGenTargetFps(ParseU32(v, 120u));
         } else if (k == "tex_cache_mib") {
             const uint32_t mb = ParseU32(v, 2750);
             tex_cache_mib = (mb >= 2048 && mb <= 3200) ? mb : 2750u;
@@ -194,6 +179,7 @@ bool MariachiiConfig::Load(const char* path) {
     }
     const bool read = !std::ferror(fp);
     if (std::fclose(fp) || !read) return false;
+    if (!OfflineModeAllowed()) offline = false;
     SetTheme(saved_theme < kThemes ? saved_theme : unsigned(dark));
     buttons = PadMap::Default(circle_is_a);
     if (!mapping.empty()) buttons.Decode(mapping);
@@ -223,8 +209,6 @@ bool MariachiiConfig::Save(const char* path) const {
     std::fprintf(fp, "overlay_size_pct=%u\n", overlay_size_pct);
     std::fprintf(fp, "\n[Graphics]\n");
     std::fprintf(fp, "vsync_locked_60=%u\n", vsync_locked_60 ? 1u : 0u);
-    std::fprintf(fp, "frame_gen_mode=%u\n", static_cast<unsigned>(frame_gen_mode));
-    std::fprintf(fp, "frame_gen_target_fps=%u\n", SanitizeFrameGenTargetFps(frame_gen_target_fps));
     std::fprintf(fp, "tex_cache_mib=%u\n", tex_cache_mib);
     std::fprintf(fp, "anisotropy_mode=%u\n", anisotropy_mode);
     std::fprintf(fp, "shader_disk_cache=%u\n", shader_disk_cache ? 1u : 0u);

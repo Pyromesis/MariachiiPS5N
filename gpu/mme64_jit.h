@@ -54,9 +54,15 @@ struct alignas(16) Mme64JitCtx {
     uint32_t shadow_ram_mode_plus1; // 0 = unset (always invoke callback); 1..4 = (shadow_ram_mode & 3) + 1
     uint32_t cb_fast_rem;           // remaining writable bytes on current 4 KiB inline cbuf page
     uint8_t* cb_fast_ptr;           // host pointer to next inline cbuf word (valid iff cb_fast_rem >= 4)
+    uint32_t cur_instance_idx;      // running instanced subsequent-draw counter (updated inline by 0x586)
+    uint32_t cur_draw_subsequent;   // non-zero when next 0x585 can fold into previous draw packet
+    uint32_t* subseq_fold_ptr;      // points to draws_.back().instance_count when eligible for inline 0x585 fold
+    uint32_t subseq_fold_vcnt;      // expected vertex_count / index_count of last direct draw
+    uint32_t subseq_fold_indexed;   // non-zero iff last direct draw was indexed
+    uint32_t short_fifo_pad[64];    // cold scratch for PadShortFifo when required <= 64 (avoids hot sub/add rsp)
 };
 
-using Mme64JitFn = void (*)(Mme64JitCtx* ctx);
+using Mme64JitFn = void (*)(Mme64JitCtx* ctx, const uint32_t* params, size_t param_count);
 
 // Compiles 96-bit Turing/Ampere MME64 macros directly into native
 // Zen 2 x86-64 machine code using Mariachii's dual-view RX/RW JitMemory.
@@ -76,14 +82,18 @@ public:
         shadow_saved_ = shadow_saved;
     }
     void SetEnableCbFastFns(bool en) { enable_cb_fast_fns_ = en; }
+    void SetInlineM3dDrawBegin(bool en) { inline_m3d_draw_begin_ = en; }
+    void SetCompareBeforeDirty(bool en) { compare_before_dirty_ = en; }
     void SetTrustFastTables(bool trust) { trust_fast_tables_ = trust; }
+    bool TrustFastTables() const { return trust_fast_tables_; }
     bool CbFastFnsEnabled() const { return enable_cb_fast_fns_; }
 
     static constexpr uint32_t kCfEnd     = 1u << 0;
     static constexpr uint32_t kCfStopped = 1u << 1;
     static constexpr uint32_t kCfBudget  = 1u << 2;
     static constexpr uint32_t kCfLoop    = 1u << 3;
-    static constexpr uint32_t kCfAll     = kCfEnd | kCfStopped | kCfBudget | kCfLoop;
+    static constexpr uint32_t kCfDmaFifo = 1u << 4;
+    static constexpr uint32_t kCfAll     = kCfEnd | kCfStopped | kCfBudget | kCfLoop | kCfDmaFifo;
     struct FastSlot {
         Mme64JitFn fn;
         uint32_t cf_mask;
@@ -116,6 +126,9 @@ public:
     }
     inline FastSlot GetFastSlot(uint32_t slot) const {
         return slot < Mme64Interpreter::kMaxMacros ? fast_slots_[slot] : FastSlot{};
+    }
+    inline FastSlot GetFastSlotUnchecked(uint32_t slot) const {
+        return fast_slots_[slot];
     }
     FastSlot CachedShadowSlot(uint32_t slot) const {
         if (slot >= Mme64Interpreter::kMaxMacros || !shadow_compiled_[slot]) return {};
@@ -175,6 +188,8 @@ private:
     uint8_t* shadow_saved_ = nullptr;
     uint32_t fast_reg_count_ = 0;
     bool enable_cb_fast_fns_ = false;
+    bool inline_m3d_draw_begin_ = false;
+    bool compare_before_dirty_ = false;
     bool trust_fast_tables_ = false;
 };
 

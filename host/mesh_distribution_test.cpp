@@ -105,7 +105,7 @@ int main() try {
                 const uint32_t groups = std::min({total, capacity > base ? (capacity - base) / 96 : 0u, max});
                 const uint32_t expected[] = {groups, 1, 1, total, groups * 48, 1, 0, 0, base, n, sentinel};
                 if (!std::equal(std::begin(expected), std::end(expected), data + args_start) ||
-                    data[payload_words + n] != sentinel || data[counter_start] != base + total * 96 ||
+                    data[payload_words + n] != sentinel || data[counter_start] != base + groups * 96 ||
                     data[counter_start + 1] != sentinel) throw std::runtime_error("mesh arguments or bounds mismatch");
             }
         }

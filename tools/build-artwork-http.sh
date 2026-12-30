@@ -9,6 +9,12 @@ root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 sdk="$PS5_PAYLOAD_SDK"
 build="$root/build/artwork-http"
 cache="$build/downloads"
+if [[ ${1:-} == --tester ]]; then
+    [[ $# == 2 && $2 == /* ]] || exit 2
+    build="$2/tester-http"
+elif (( $# )); then
+    exit 2
+fi
 prefix="$build/install"
 entropy="$root/platform/ps5/artwork_entropy.c"
 stamp=$(sha256sum "$0" "$entropy" "$sdk/bin/prospero-clang" | awk '{print $1}')
@@ -17,7 +23,7 @@ if [[ -f "$prefix/stamp" && "$(<"$prefix/stamp")" == "$stamp" && -s "$prefix/lib
     exit 0
 fi
 
-mkdir -p "$cache"
+mkdir -p "$cache" "$build"
 artifact() {
     local file=$1 digest=$2 url=$3
     local out="$cache/$file"
@@ -51,7 +57,7 @@ tar -xjf "$cache/curl-8.22.0.tar.bz2" --strip-components=1 -C "$work/curl"
 cp "$cache/curl-ca-bundle-50e4b600ae53.crt" "$prefix/ca-bundle.crt"
 export CC="$sdk/bin/prospero-clang" AR="$sdk/bin/prospero-ar" RANLIB="$sdk/bin/prospero-ranlib"
 export CFLAGS="-O2 -march=znver2 -fPIC -ffunction-sections -fdata-sections"
-jobs=${JOBS:-12}
+jobs=${JOBS:-4}
 
 echo "==> Building the Home HTTPS client"
 trap 'tail -30 "$build/mbedtls.log" >&2' ERR
@@ -74,6 +80,27 @@ trap - ERR
 trap 'tail -30 "$build/curl.log" >&2; if [[ -s "$work/curl/config.log" ]]; then cp "$work/curl/config.log" "$build/config.log"; fi' ERR
 (
     cd "$work/curl"
+    if [[ ${1:-} == --tester ]]; then
+        # The console can block in recv despite O_NONBLOCK. curl checks for
+        # early HTTP replies between TLS writes. Poll first, exactly like
+        # curl's socket connection check, and let the multi loop own waits.
+        python3 -B - <<'CURL_ADAPT'
+from pathlib import Path
+path = Path("lib/cf-socket.c")
+source = path.read_text()
+read = "  rv = sread(ctx->sock, buf, len);"
+if source.count(read) != 1:
+    raise SystemExit("Check the PS5 tester socket adapter against this curl release")
+path.write_text(source.replace(read, """  {
+    int ready = SOCKET_READABLE(ctx->sock, 0);
+    if(ready < 0)
+      return CURLE_RECV_ERROR;
+    if(!ready)
+      return CURLE_AGAIN;
+  }
+""" + read))
+CURL_ADAPT
+    fi
     CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" \
     ./configure --host=x86_64-unknown-freebsd14 --prefix="$prefix" --enable-static --disable-shared \
         --with-mbedtls="$prefix" --without-ssl-defaults --without-ca-bundle --without-ca-path \

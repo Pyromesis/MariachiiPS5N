@@ -38,7 +38,9 @@
 #define ARR_W 64u
 #define ARR_H 64u
 #define ARR_LAYERS 4u
-#define CPU_RB_BYTES 64u
+#define DENSE_GROUPS 20480u
+static bool dense_mode;
+#define CPU_RB_BYTES (64u + (dense_mode ? DENSE_GROUPS*16u*4u : 0u))
 #define GPU_ONLY_BYTES 256u
 #define RB_SALT 0x1357u
 #define GPU_SALT 0x2468u
@@ -1254,9 +1256,54 @@ static void cleanup(App *a) {
     vkDestroyInstance(a->instance, NULL);
 }
 
+// Reuse a coherent allocation larger than one MiB. The GPU writes identical
+// data after each CPU reset, so stale shadows cannot hide behind changed values.
+static bool check_dense(App *a) {
+    for (unsigned step = 0; step < 3; ++step) {
+        memset((void *)a->cpu_rb_words, step == 2 ? 0x55 : 0, CPU_RB_BYTES);
+        const VkCommandBufferBeginInfo begin = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        };
+        check_vk(vkResetFences(a->dev, 1, &a->fence), "dense reset");
+        check_vk(vkResetCommandBuffer(a->cmd, 0), "dense command reset");
+        check_vk(vkBeginCommandBuffer(a->cmd, &begin), "dense begin");
+        const RbPush pc = {.frame_idx = UINT32_MAX, .salt = RB_SALT};
+        vkCmdBindPipeline(a->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, a->cpu_rb_pipe);
+        vkCmdBindDescriptorSets(a->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, a->cpu_rb_pl,
+                                0, 1, &a->cpu_rb_ds, 0, NULL);
+        vkCmdPushConstants(a->cmd, a->cpu_rb_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(a->cmd, DENSE_GROUPS, 1, 1);
+        const VkMemoryBarrier barrier = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+        };
+        vkCmdPipelineBarrier(a->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+        check_vk(vkEndCommandBuffer(a->cmd), "dense end");
+        const VkSubmitInfo submit = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = 1, .pCommandBuffers = &a->cmd,
+        };
+        check_vk(vkQueueSubmit(a->queue, 1, &submit, a->fence), "dense submit");
+        check_vk(vkWaitForFences(a->dev, 1, &a->fence, VK_TRUE, 2000000000ull), "dense wait");
+        for (unsigned i = 0; i < 16; ++i)
+            if (a->cpu_rb_words[i] != (step == 2 ? 0x55555555u : 0u)) return false;
+        for (unsigned i = 0; i < DENSE_GROUPS*16; ++i) {
+            if (a->cpu_rb_words[16+i] != ((i*73u + RB_SALT) | 1u)) {
+                printf("dense mismatch step=%u word=%u\\n", step, i);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 int main(int argc, char *argv[]) {
     bool ctest_mode = false;
     for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--dense") == 0) dense_mode = true;
         if (strcmp(argv[i], "--ctest") == 0) {
             ctest_mode = true;
         }
@@ -1265,6 +1312,20 @@ int main(int argc, char *argv[]) {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
     padInitializeDefault(&pad);
+
+    if (dense_mode) {
+        App dense = {0};
+        init_vulkan(&dense);
+        setup_resources_and_pipelines(&dense);
+        const bool passed = check_dense(&dense);
+        cleanup(&dense);
+        FILE *summary = fopen("sdmc:/storage_dense.txt", "w");
+        if (summary) {
+            fputs(passed ? "DENSE_PASS" : "DENSE_FAIL", summary);
+            fclose(summary);
+        }
+        return passed ? 0 : 1;
+    }
 
     // Subsystem 4: Multi-Mutex Arbiter / Condvar Contention
     const ArbReport arb = run_arbiter_contention_test();

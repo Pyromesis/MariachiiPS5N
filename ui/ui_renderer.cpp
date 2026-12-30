@@ -178,7 +178,7 @@ bool UiRenderer::Init(gpu::VkContext* ctx) {
         }
     }
 
-    // 4. Triple-buffered instance SSBOs (0..1 for primary frames, 2 for FrameGen follow-up)
+    // 4. One instance buffer per in-flight frame.
     const size_t ibuf_bytes = static_cast<size_t>(kMaxInstances) * sizeof(UiInstance);
     for (uint32_t s = 0; s < kOverlaySlots; ++s) {
         if (!inst_buf_[s].Init(ctx_, ibuf_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)) {
@@ -391,14 +391,15 @@ bool UiRenderer::Init(gpu::VkContext* ctx) {
     return true;
 }
 
+void UiRenderer::RetireStandaloneSlot(uint32_t slot) {
+    if (!fence_submitted_[slot]) return;
+    ctx_->WaitFence(fences_[slot], "UI frame slot");
+    fence_submitted_[slot] = false;
+}
+
 void UiRenderer::WaitIdle() {
     if (!initialized_ || !ctx_) return;
-    for (uint32_t s = 0; s < kFrameSlots; ++s) {
-        if (fence_submitted_[s]) {
-            ctx_->WaitFence(fences_[s]);
-            fence_submitted_[s] = false;
-        }
-    }
+    for (uint32_t s = 0; s < kFrameSlots; ++s) RetireStandaloneSlot(s);
 }
 
 void UiRenderer::Shutdown() {
@@ -1330,6 +1331,9 @@ void UiRenderer::FlushInstancesToSlot(
     uint32_t slot, std::vector<std::pair<int32_t, std::pair<uint32_t, uint32_t>>>& runs) {
     runs.clear();
     if (queued_.empty()) return;
+    // The guest overlay can follow Step or a restore progress frame without
+    // closing the menu. Its recorder fence does not cover standalone reads.
+    RetireStandaloneSlot(slot);
     auto& buf = inst_buf_[slot];
     buf.Reset();
     void* dst_raw = nullptr;
@@ -1537,8 +1541,8 @@ void UiRenderer::RecordMenu(VkCommandBuffer cb, VkImageView swap_view, uint32_t 
     paint(swap_view, ctx_->swapchain_extent.width, ctx_->swapchain_extent.height, first, runs.end());
 }
 
-void UiRenderer::RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const GameBackdrop& game) {
-    const auto extent = ctx_->swapchain_extent;
+void UiRenderer::RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const GameBackdrop& game, bool readback) {
+    const auto extent = readback ? VkExtent2D{kVirtualW, kVirtualH} : ctx_->swapchain_extent;
     VkImageMemoryBarrier barriers[2]{};
     for (auto& b : barriers) {
         b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -1569,11 +1573,69 @@ void UiRenderer::RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const Ga
     src.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     src.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     dst.oldLayout = dst.newLayout;
-    dst.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    dst.newLayout = readback ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     dst.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-    dst.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dst.dstAccessMask = readback ? VK_ACCESS_TRANSFER_READ_BIT :
+                                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              0, 0, nullptr, 0, nullptr, 2, barriers);
+}
+
+void UiRenderer::ReleaseArtwork(int32_t id) {
+    if (!initialized_ || id < kFirstArt || id >= kBackdrop || !textures_[id].image) return;
+    WaitIdle();
+    ReleaseImage(id);
+}
+
+// Only at a quiescent handoff from the recorder. Keep the clean, oriented
+// frame for all menu redraws. Nothing from the swapchain or HUD is sampled.
+bool UiRenderer::SnapshotGame(const GameBackdrop& game, UiBitmap& result) {
+    if (!initialized_ || !game.image || !game.width || !game.height ||
+        game.layout == VK_IMAGE_LAYOUT_UNDEFINED) return false;
+    WaitIdle();
+    constexpr int tmp = kFirstArt + 2 * kArtPairs - 3;
+    constexpr size_t bytes = size_t(kVirtualW) * kVirtualH * 4;
+    gpu::DeviceBumpBuffer buffer;
+    if (!buffer.Init(ctx_, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT) || !buffer.MappedBase()) return false;
+    if (!CreateTexture(tmp, kVirtualW, kVirtualH, VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return false;
+    auto record = [&] {
+        const auto cb = cmd_bufs_[0];
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+                                        VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+        if (ctx_->ResetCommandPool(ctx_->device, cmd_pools_[0], 0) != VK_SUCCESS ||
+            ctx_->BeginCommandBuffer(cb, &begin) != VK_SUCCESS) return false;
+        RecordGameBackdrop(cb, textures_[tmp].image, game, true);
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {kVirtualW, kVirtualH, 1};
+        ctx_->CmdCopyImageToBuffer(cb, textures_[tmp].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   buffer.Handle(), 1, &copy);
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 1, &host, 0, nullptr, 0, nullptr);
+        if (ctx_->EndCommandBuffer(cb) != VK_SUCCESS) return false;
+        ctx_->ResetFence(fences_[0]);
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cb;
+        ctx_->LockQueue();
+        const auto submitted = ctx_->QueueSubmit(ctx_->graphics_queue, 1, &submit, fences_[0]);
+        ctx_->UnlockQueue();
+        if (submitted != VK_SUCCESS) return false;
+        ctx_->WaitFence(fences_[0]);
+        buffer.InvalidateCpuRange(0, bytes);
+        result.w = kVirtualW;
+        result.h = kVirtualH;
+        result.rgba.assign(buffer.MappedBase(), buffer.MappedBase() + bytes);
+        for (size_t a = 3; a < bytes; a += 4) result.rgba[a] = 255;
+        return true;
+    };
+    const bool ok = record();
+    ReleaseImage(tmp);
+    return ok;
 }
 
 bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path, const GameBackdrop* backdrop,
@@ -1582,16 +1644,13 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path, const Game
     const uint32_t slot = standalone_slot_;
     standalone_slot_ = (standalone_slot_ + 1u) % kFrameSlots;
 
-    if (fence_submitted_[slot]) {
-        ctx_->WaitFence(fences_[slot]);
-        fence_submitted_[slot] = false;
-    }
+    RetireStandaloneSlot(slot);
 
     uint32_t swap_idx = 0;
-    if (ctx_->AcquireNextImageKHR(ctx_->device, ctx_->swapchain, 5'000'000'000ull,
-                                  img_avail_sems_[slot], VK_NULL_HANDLE, &swap_idx) != VK_SUCCESS) {
-        return false;
-    }
+    const auto acquired = ctx_->AcquireNextImageKHR(ctx_->device, ctx_->swapchain, 5'000'000'000ull,
+                                                     img_avail_sems_[slot], VK_NULL_HANDLE, &swap_idx);
+    // A suboptimal acquisition still signals the semaphore and owns the image.
+    if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return false;
 
     ctx_->ResetCommandPool(ctx_->device, cmd_pools_[slot], 0);
     VkCommandBuffer cb = cmd_bufs_[slot];
@@ -1694,7 +1753,8 @@ bool UiRenderer::PresentStandaloneFrame(const char* capture_ppm_path, const Game
         scePthreadSetprio(pthread_self(), 350);
     }
 #endif
-    const bool ok = (ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi) == VK_SUCCESS);
+    const auto presented = ctx_->QueuePresentKHR(ctx_->graphics_queue, &pi);
+    const bool ok = presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR;
     ctx_->UnlockQueue();
 #ifndef MARIACHII_HOST_BUILD
     if (!flip_thread_pinned_ && !backdrop) {

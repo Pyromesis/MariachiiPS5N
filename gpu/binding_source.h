@@ -4,7 +4,7 @@
 #pragma once
 
 #include "gpu/mframe.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
 
 namespace mariachii::gpu {
 

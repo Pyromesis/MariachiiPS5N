@@ -4,6 +4,7 @@
 // Full-screen applet parsing and result handling adapted from Donas4Ceos,
 // PS5_Mariachii PR #17 (896a2f5). Wire format reference: switchbrew/libnx swkbd.
 #include "kernel/software_keyboard.h"
+#include "state/ipc_state.h"
 
 #include <algorithm>
 #include <cstring>
@@ -100,7 +101,8 @@ enum Reply : uint32_t {
 struct SoftwareKeyboard::Session {
     explicit Session(uint32_t mode, Events ev) : is_inline(mode == 1 || mode == 3), events(ev) {}
     bool is_inline, started = false, completed = false;
-    bool utf8 = false, check = false, changed_v2 = false, moved_v2 = false;
+    bool utf8 = false, check = false, check_req_utf8 = false, check_reply_utf8 = false;
+    bool changed_v2 = false, moved_v2 = false;
     State state = Inactive;
     Events events;
     Keypad kb;
@@ -131,14 +133,28 @@ struct SoftwareKeyboard::Session {
 
     // All reply buffers are value-initialized. SetText and Activate enforce both
     // the code-unit budget and space for the terminator before any text is shown.
-    size_t WriteText(Buffer& dest, size_t offset) const {
-        if (utf8) {
+    size_t WriteText(Buffer& dest, size_t offset, bool as_utf8) const {
+        if (offset >= dest.size()) return 0;
+        const size_t budget = std::min(dest.size() - offset, kTextBytes);
+        if (as_utf8) {
+            if (budget == 0) return 0;
             const std::string s = ui::KeyboardUtf8(kb.text);
-            std::memcpy(dest.data() + offset, s.data(), s.size());
-            return s.size() + 1;
+            const size_t n = std::min(s.size(), budget - 1);
+            if (n > 0) std::memcpy(dest.data() + offset, s.data(), n);
+            dest[offset + n] = 0;
+            return n + 1;
         }
-        std::memcpy(dest.data() + offset, kb.text.data(), kb.text.size() * 2);
-        return (kb.text.size() + 1) * 2;
+        if (budget < 2) return 0;
+        const size_t max_units = (budget / 2) - 1;
+        const size_t units = std::min(kb.text.size(), max_units);
+        if (units > 0) std::memcpy(dest.data() + offset, kb.text.data(), units * 2);
+        dest[offset + units * 2] = 0;
+        dest[offset + units * 2 + 1] = 0;
+        return (units + 1) * 2;
+    }
+
+    size_t WriteText(Buffer& dest, size_t offset) const {
+        return WriteText(dest, offset, utf8);
     }
 
     void ReplyText(Keypad::Action action) {
@@ -183,22 +199,47 @@ struct SoftwareKeyboard::Session {
 
     bool ParseFullScreen() {
         if (inputs.size() < 2 || !inputs[1]) return false;
+        const uint32_t lib_ver = inputs[0] ? Read(Bytes(*inputs[0]), 8) : 0u;
         const Bytes d(*inputs[1]);
-        const bool nx2 = d.size() == 0x530;
-        if (!nx2 && d.size() < 0x3d4) return false;
+        const bool is_140010 = (lib_ver == 0x140010u);
+        const bool is_native_nx2 = (d.size() == 0x530u) && !is_140010;
+        if (!is_native_nx2 && d.size() < 0x3d4u) return false;
         SetKeys(kb, d);
         kb.hint = ReadText(d, 0x24, 65);
         if (kb.hint.empty()) kb.hint = ReadText(d, 0xa6, 129);
         if (kb.hint.empty()) kb.hint = ReadText(d, 0x1a8, 257);
-        utf8 = d[nx2 ? 0x3aa : 0x3bd] != 0;
-        check = d[nx2 ? 0x48d : 0x3d0] != 0;
-        const size_t no_cancel = nx2 ? 0x48e : 0x4b5;
-        kb.allow_cancel = d.size() <= no_cancel || !d[no_cancel];
+        if (is_native_nx2) {
+            // SwkbdConfigNative (0x160012+, 0x530B): use_utf8 is at 0x3AA, enable_return at 0x1B,
+            // use_text_check at 0x48D, disable_cancel at 0x48E, initial_string at 0x3BC/0x3C0.
+            utf8 = d[0x3aa] != 0;
+            check_req_utf8 = utf8;
+            check_reply_utf8 = utf8;
+            check = d[0x48d] != 0;
+            kb.allow_cancel = !d[0x48e];
+            kb.allow_return = d[0x1b] != 0;
+        } else if (is_140010) {
+            // Revision 0x140010 keeps the common+8.0.0 field offsets. A 0x530B payload exchanges
+            // UTF-8 in all directions; a 0x4C8B payload keeps the caller's output encoding,
+            // sends UTF-16 text-check requests, and reads UTF-8 text-check responses.
+            const bool exchanges_utf8 = (d.size() == 0x530u);
+            utf8 = exchanges_utf8 || d[0x3bd] != 0;
+            check_req_utf8 = exchanges_utf8;
+            check_reply_utf8 = true;
+            check = d[0x3d0] != 0;
+            kb.allow_cancel = d.size() <= 0x4b5u || !d[0x4b5];
+            kb.allow_return = d[0x3bc] != 0;
+        } else {
+            utf8 = d[0x3bd] != 0;
+            check_req_utf8 = utf8;
+            check_reply_utf8 = utf8;
+            check = d[0x3d0] != 0;
+            kb.allow_cancel = d.size() <= 0x4b5u || !d[0x4b5];
+            kb.allow_return = d[0x3bc] != 0;
+        }
         kb.password = Read(d, 0x3b4) == 1;
-        kb.allow_return = !nx2 && d[0x3bc];
         SetLimits(kb, d, 0x3ac, utf8, false);
-        const size_t offset = Read(d, nx2 ? 0x3bc : 0x3c0);
-        const size_t length = Read(d, nx2 ? 0x3c0 : 0x3c4);
+        const size_t offset = Read(d, is_native_nx2 ? 0x3bc : 0x3c0);
+        const size_t length = Read(d, is_native_nx2 ? 0x3c0 : 0x3c4);
         if (inputs.size() >= 3 && inputs[2] && offset <= inputs[2]->size() &&
             length <= (inputs[2]->size() - offset) / 2) {
             // Include the next unit when truncating so an astral character
@@ -227,7 +268,7 @@ struct SoftwareKeyboard::Session {
         if (code == 1 || code == 2) {
             const auto message = d.subspan(4, std::min(d.size() - 4, kTextBytes));
             kb.ShowPrompt(code == 1 ? Keypad::Prompt::Error : Keypad::Prompt::Confirm,
-                          ReadMessage(message, utf8));
+                          ReadMessage(message, check_reply_utf8));
         } else {
             kb.ShowPrompt(Keypad::Prompt::Editing);
         }
@@ -301,7 +342,7 @@ struct SoftwareKeyboard::Session {
             if (action == Keypad::Action::Cancel || action == Keypad::Action::Submit) Hide();
         } else if (action == Keypad::Action::Submit && check) {
             auto data = std::make_shared<Buffer>(8 + kTextBytes);
-            const uint64_t size = WriteText(*data, 8);
+            const uint64_t size = WriteText(*data, 8, check_req_utf8);
             std::memcpy(data->data(), &size, sizeof(size));
             kb.ShowPrompt(Keypad::Prompt::Checking);
             Queue(std::move(data));
@@ -327,6 +368,48 @@ SoftwareKeyboard::Channel SoftwareKeyboard::Create(uint32_t mode, Events events,
     auto session = std::make_shared<Session>(mode, events);
     session->kb.Bind(buttons);
     return session;
+}
+
+bool SoftwareKeyboard::CaptureIdle(const Channel& channel, state::IpcKeyboardRecord& out) const {
+    Lock lock(mutex_);
+    if (!channel || active_ || wait_release_.load(std::memory_order_acquire)) return false;
+    const auto& s = *channel;
+    const auto& kb = s.kb;
+    if ((s.state != Hidden && s.state != Inactive) || !s.inputs.empty() ||
+        !s.replies.empty() || s.output || !kb.text.empty()) return false;
+    // Showing an inline keyboard replaces its appearance and resets UI
+    // navigation. Hidden Calc can still edit text, so retain the input limits.
+    out.minimum = static_cast<uint16_t>(kb.minimum);
+    out.maximum = static_cast<uint16_t>(kb.maximum);
+    out.back = static_cast<uint8_t>(kb.Source(Keypad::Shortcut::Back));
+    out.select = static_cast<uint8_t>(kb.Source(Keypad::Shortcut::Select));
+    out.started = s.started;
+    out.completed = s.completed;
+    out.hidden = s.state == Hidden;
+    out.utf8 = s.utf8;
+    out.allow_delete = kb.allow_delete;
+    out.changed_v2 = s.changed_v2;
+    out.moved_v2 = s.moved_v2;
+    return true;
+}
+
+SoftwareKeyboard::Channel SoftwareKeyboard::RestoreIdle(uint32_t mode, Events events,
+                                                        const state::IpcKeyboardRecord& saved) {
+    ui::PadMap buttons;
+    buttons.Assign(saved.select, 1);
+    buttons.Assign(saved.back, 0);
+    auto s = Create(mode, events, buttons);
+    s->started = saved.started;
+    s->completed = saved.completed;
+    s->state = saved.hidden ? Hidden : Inactive;
+    s->utf8 = saved.utf8;
+    s->changed_v2 = saved.changed_v2;
+    s->moved_v2 = saved.moved_v2;
+    s->kb.minimum = saved.minimum;
+    s->kb.maximum = saved.maximum;
+    s->kb.utf8_capacity = saved.utf8 ? kTextBytes : 0;
+    s->kb.allow_delete = saved.allow_delete;
+    return s;
 }
 
 void SoftwareKeyboard::Publish(const Channel& channel) {

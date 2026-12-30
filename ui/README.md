@@ -22,7 +22,9 @@ The launcher and controller viewer run directly on the application's Vulkan devi
 | Edit a profile name | Square on the avatar picker |
 | Submit a search or name | R1 or Options |
 
-The launcher uses `launch.txt` and automated input overrides in the same order as before. The in-game shortcut defaults to Touchpad + L1. It returns to the launcher.
+The launcher uses `launch.txt` and automated input overrides in the same order as before. The in-game shortcut defaults to **L1 + Touchpad**. Press it to open the Sol Quick Menu and again to resume. To return to the launcher, choose **Quit to Launcher** and hold **Cross** for 0.9 seconds.
+
+Save State, Load State and Quick Resume are available from the Sol Quick Menu. Loading goes directly to the selected state after confirmation and verification. It also rewinds the game’s save files. Save to another slot first if you want to keep the current session. States capture guest RAM, CPU threads, HLE/FS/Audio/HID/GPU state, and an atomic snapshot of the live save tree, restoring cleanly across an in-process soft restart while leaving the launcher's save backup tools independent.
 
 ## Performance overlay
 
@@ -30,7 +32,7 @@ Open **Settings → Performance Overlay** to choose **Jardín** or **Sol**. Each
 
 Press **L3 + R3** during play to cycle through Off, FPS, Compact and Full. You can change the shortcut to Touchpad or disable it. Full shows the build version next to **Mariachii** and the last 120 frames as bars, newest on the right. Green bars take up to 17.5 ms, amber up to 24 ms and red longer. The guide marks 16.7 ms.
 
-The shader row turns amber while compiling and shows queued work, accumulated compile time and the cache count. It holds the result for 750 ms, then turns green and keeps the last batch time visible. Frame generation adds the base rate, output rate and target.
+The shader row turns amber while compiling and shows queued work, accumulated compile time and the cache count. It holds the result for 750 ms, then turns green and keeps the last batch time visible.
 
 ## Home and the play diary
 

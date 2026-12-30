@@ -494,7 +494,7 @@ void MenuPainter::DownloadPanel(bool clearing) {
         paragraph(445, words.provider_data);
         paragraph(493, words.image_privacy);
         paragraph(541, words.share_cache);
-        paragraph(589, words.privacy);
+        if (MariachiiConfig::OfflineModeAllowed()) paragraph(589, words.privacy);
     }
     const float y = top + h - 87;
     auto action = [&](float start, bool filled, UiIcon key, const char* name) {
@@ -503,8 +503,12 @@ void MenuPainter::DownloadPanel(bool clearing) {
         r.DrawIcon(key, start + 56, y, 38, fg);
         Text(start + 265, y, name, 25, fg, true, Center, 352);
     };
-    action(x, !clearing, clearing ? UiIcon::Triangle : UiIcon::Cross, clearing ? words.clear_art : words.proceed);
-    action(x + 518, clearing, UiIcon::Circle, clearing ? words.cancel : words.offline);
+    if (clearing || MariachiiConfig::OfflineModeAllowed()) {
+        action(x, !clearing, clearing ? UiIcon::Triangle : UiIcon::Cross, clearing ? words.clear_art : words.proceed);
+        action(x + 518, clearing, UiIcon::Circle, clearing ? words.cancel : words.offline);
+    } else {
+        action(960 - 243, true, UiIcon::Cross, words.proceed);
+    }
 }
 
 void MenuPainter::BusyPanel() {

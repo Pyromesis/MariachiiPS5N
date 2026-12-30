@@ -7,6 +7,7 @@
 #include "cpu/cpu_state.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
+#include "platform/mcrash.h"
 #include "platform/ps5/log.h"
 
 #include <ps5platform/heap.h>
@@ -61,6 +62,9 @@ struct sigaction g_prev_sigbus {};
 #ifndef MARIACHII_PUBLIC_BUILD
 struct sigaction g_prev_sigill {};
 struct sigaction g_prev_sigfpe {};
+struct sigaction g_prev_sigabrt {};
+struct sigaction g_prev_sigtrap {};
+struct sigaction g_prev_sigsys {};
 #endif
 bool g_sig_installed = false;
 
@@ -173,6 +177,47 @@ void SigsegvHandler(int sig, siginfo_t* info, void* uctx) {
             "memory: CRASH sig=%d jit=%d gva=0x%llx rip=0x%llx core=%u blk_pc=0x%llx lr=0x%llx",
             sig, is_jit ? 1 : 0, static_cast<unsigned long long>(gva), static_cast<unsigned long long>(mc.mc_rip),
             gcore, static_cast<unsigned long long>(gpc), static_cast<unsigned long long>(glr));
+#ifndef MARIACHII_PUBLIC_BUILD
+        {
+            mariachii::platform::mcrash::SignalFaultContext mctx{};
+            if (sig == SIGBUS) {
+                mctx.fault_kind = mariachii::platform::mcrash::FaultKind::SigBus;
+            } else if (sig == SIGILL) {
+                mctx.fault_kind = mariachii::platform::mcrash::FaultKind::SigIll;
+            } else if (sig == SIGFPE) {
+                mctx.fault_kind = mariachii::platform::mcrash::FaultKind::SigFpe;
+            } else if (sig == SIGABRT) {
+                mctx.fault_kind = mariachii::platform::mcrash::FaultKind::FatalAbort;
+            } else if (is_jit && fbase != 0 && faddr >= fbase && faddr < fbase + kFastmemSize) {
+                mctx.fault_kind = mariachii::platform::mcrash::FaultKind::UnmappedGva;
+            } else {
+                mctx.fault_kind = mariachii::platform::mcrash::FaultKind::SigSegv;
+            }
+            mctx.signal_num = sig;
+            mctx.is_jit = is_jit;
+            mctx.fault_gva = gva;
+            mctx.host_rip = static_cast<uint64_t>(mc.mc_rip);
+            mctx.esr_or_reason = static_cast<uint64_t>(info->si_code);
+            mctx.fastmem_base = mem ? mem->FastmemBase() : nullptr;
+            mctx.fastmem_size = kFastmemSize;
+            mctx.jit_cpu_state = is_jit ? reinterpret_cast<const void*>(state_ptr) : nullptr;
+            mctx.host_rbx = static_cast<uint64_t>(mc.mc_rbx);
+            mctx.host_rbp = static_cast<uint64_t>(mc.mc_rbp);
+            mctx.host_r12 = static_cast<uint64_t>(mc.mc_r12);
+            mctx.host_r13 = static_cast<uint64_t>(mc.mc_r13);
+            mctx.host_r11 = static_cast<uint64_t>(mc.mc_r11);
+            mctx.host_r9 = static_cast<uint64_t>(mc.mc_r9);
+            mctx.host_rdi = static_cast<uint64_t>(mc.mc_rdi);
+            mctx.host_rsi = static_cast<uint64_t>(mc.mc_rsi);
+            const size_t written = mariachii::platform::mcrash::CaptureSignalFault(mctx);
+            if (written > 0u) {
+                CrashKlog("mcrash: wrote %s (%zu bytes) fault=%u jit=%d gva=0x%llx",
+                          mariachii::platform::mcrash::OutputPath(), written,
+                          static_cast<unsigned>(mctx.fault_kind), is_jit ? 1 : 0,
+                          static_cast<unsigned long long>(gva));
+            }
+        }
+#endif
 #ifndef MARIACHII_PUBLIC_BUILD
         {
             mariachii::hot::HotFaultInfo hinfo{};
@@ -530,7 +575,7 @@ void SigsegvHandler(int sig, siginfo_t* info, void* uctx) {
                 const uint64_t gsp = static_cast<uint64_t>(mc.mc_rsi);
                 uint64_t gx27_cur = 0;
                 std::memcpy(&gx27_cur, reinterpret_cast<const uint8_t*>(state_ptr) + 27 * 8, 8);
-                if (gsp >= 0x1500000000ull && gsp < 0x1520000000ull &&
+                if (gsp >= kStackRegionVa && gsp < kStackRegionVa + kStackRegionSize &&
                     CanReadHostRange(reinterpret_cast<const void*>(fbase + gsp + 0x98), 0x90)) {
                     uint8_t bidx = 0;
                     uint64_t saved_cnt = 0, saved_i = 0;
@@ -577,7 +622,7 @@ void SigsegvHandler(int sig, siginfo_t* info, void* uctx) {
                 }
             }
             uint64_t fp = static_cast<uint64_t>(mc.mc_rdi);
-            for (int f = 0; f < 10 && fp >= 0x1500000000ull && fp < 0x1520000000ull && (fp & 7ull) == 0; ++f) {
+            for (int f = 0; f < 10 && fp >= kStackRegionVa && fp < kStackRegionVa + kStackRegionSize && (fp & 7ull) == 0; ++f) {
                 if (!CanReadHostRange(reinterpret_cast<const void*>(fbase + fp), 16)) {
                     CrashKlog("memory:   bt[%d] fp=0x%llx <unmapped>", f, static_cast<unsigned long long>(fp));
                     break;
@@ -609,6 +654,12 @@ void SigsegvHandler(int sig, siginfo_t* info, void* uctx) {
         prev_sa = &g_prev_sigill;
     } else if (sig == SIGFPE) {
         prev_sa = &g_prev_sigfpe;
+    } else if (sig == SIGABRT) {
+        prev_sa = &g_prev_sigabrt;
+    } else if (sig == SIGTRAP) {
+        prev_sa = &g_prev_sigtrap;
+    } else if (sig == SIGSYS) {
+        prev_sa = &g_prev_sigsys;
 #endif
     }
     if (prev_sa->sa_flags & SA_SIGINFO) {
@@ -630,29 +681,34 @@ void UpdateMax(std::atomic<uint64_t>& target, uint64_t val) {
     }
 }
 
-// Async-signal-safe static ZSTD_DCtx scratch pool for SIGSEGV unpacking (zero malloc/free inside signal handler!)
+// Async-signal-safe static PageCodec::DecoderContext scratch pool for SIGSEGV unpacking
+// (zero malloc/free inside signal handler!).
 // Slot kPrefetchScratchSlot is reserved exclusively for low-priority background prefetch (prio 725)
 // so it can never cause priority inversion or starve SIGSEGV/demand fault handlers on slots 0..kFaultScratchSlots-1.
 constexpr size_t kFaultScratchSlots = 8u;
 constexpr size_t kPrefetchScratchSlot = kFaultScratchSlots;
 struct FaultDecompScratch {
     std::atomic<bool> busy{false};
-    ZSTD_DCtx* dctx = nullptr;
-    alignas(64) uint8_t workspace[256 * 1024];
+    PageCodec::DecoderContext codec_ctx{};
     alignas(64) uint8_t gathered[PackedSlab::kMaxPayload];
 
     // The format follows the slot through slab compaction and emergency
     // spill. Swap is session-private and never used to identify a codec.
     size_t Restore(bool idle, void* dst, const uint8_t* source, uint32_t bytes) {
         static_assert(IdlePage::kBytes == kUnitSize);
-        if (!source) return 0;
+        static_assert(PageCodec::kPageSize == kUnitSize);
+        if (!source || bytes == 0u) return 0;
         if (idle) {
             // Even fragmented or spilled data fits below the scratch tail.
             static_assert(IdlePage::kLimit + IdlePage::kMaskBytes <= sizeof(gathered));
             return IdlePage::Load(source, bytes, static_cast<uint8_t*>(dst), gathered + IdlePage::kLimit)
                 ? kUnitSize : 0;
         }
-        return dctx ? ZSTD_decompressDCtx(dctx, dst, kUnitSize, source, bytes) : 0;
+        if (PageCodec::HasValidMagic(source, bytes)) {
+            return PageCodec::DecodePage(source, bytes, static_cast<uint8_t*>(dst), kUnitSize, &codec_ctx)
+                ? kUnitSize : 0;
+        }
+        return codec_ctx.ZstdDecompress(dst, kUnitSize, source, bytes);
     }
 };
 FaultDecompScratch g_fault_decomp[kFaultScratchSlots + 1u]{};
@@ -663,8 +719,8 @@ FaultDecompScratch* ClaimDecompScratch(bool is_prefetch = false) {
         if (s.busy.exchange(true, std::memory_order_acquire)) {
             return nullptr;
         }
-        if (s.dctx == nullptr) {
-            s.dctx = ZSTD_initStaticDCtx(s.workspace, sizeof(s.workspace));
+        if (!s.codec_ctx.IsInitialized()) {
+            (void)s.codec_ctx.Init();
         }
         return &s;
     }
@@ -675,8 +731,8 @@ FaultDecompScratch* ClaimDecompScratch(bool is_prefetch = false) {
         for (size_t i = 0u; i < kFaultScratchSlots; ++i) {
             FaultDecompScratch& s = g_fault_decomp[i];
             if (!s.busy.exchange(true, std::memory_order_acquire)) {
-                if (s.dctx == nullptr) {
-                    s.dctx = ZSTD_initStaticDCtx(s.workspace, sizeof(s.workspace));
+                if (!s.codec_ctx.IsInitialized()) {
+                    (void)s.codec_ctx.Init();
                 }
                 return &s;
             }
@@ -702,51 +758,20 @@ bool IsAllZero64K(const uint8_t* ptr) {
     return true;
 }
 
-struct Hash128 {
-    uint64_t lo = 0;
-    uint64_t hi = 0;
-};
-
-// Identical page comparisons for whole reads and any sequence of contiguous reads.
-struct CleanRoDigest {
-    uint64_t s0 = 0x9e3779b97f4a7c15ull;
-    uint64_t s1 = 0xbf58476d1ce4e5b9ull;
-    uint64_t s2 = 0x94d049bb133111ebull;
-    uint64_t s3 = 0xd6e8feb86659fd93ull;
-    void AddBlocks(const uint8_t* ptr, size_t bytes) {
-        for (size_t i = 0; i < bytes; i += 32u) {
-            uint64_t v0, v1, v2, v3;
-            std::memcpy(&v0, ptr + i, 8);
-            std::memcpy(&v1, ptr + i + 8, 8);
-            std::memcpy(&v2, ptr + i + 16, 8);
-            std::memcpy(&v3, ptr + i + 24, 8);
-            s0 = (s0 ^ v0) * 0x9e3779b185ebca87ull;
-            s0 ^= s0 >> 31;
-            s1 = (s1 ^ v1) * 0xc2b2ae3d27d4eb4full;
-            s1 ^= s1 >> 29;
-            s2 = (s2 ^ v2) * 0x165667b19e3779f9ull;
-            s2 ^= s2 >> 32;
-            s3 = (s3 ^ v3) * 0x85ebca77c2b2ae63ull;
-            s3 ^= s3 >> 27;
+inline void CopyColdSourceToSnapshot(uint8_t* dst, const uint8_t* src) {
+#if defined(__x86_64__) || defined(_M_X64)
+    for (size_t off = 0u; off < kUnitSize; off += 256u) {
+        if (off + 512u < kUnitSize) {
+            _mm_prefetch(reinterpret_cast<const char*>(src + off + 512u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(src + off + 576u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(src + off + 640u), _MM_HINT_NTA);
+            _mm_prefetch(reinterpret_cast<const char*>(src + off + 704u), _MM_HINT_NTA);
         }
+        std::memcpy(dst + off, src + off, 256u);
     }
-    Hash128 Finish() const {
-        uint64_t lo = (s0 ^ (s2 * 0x94d049bb133111ebull)) + 0x9e3779b97f4a7c15ull;
-        lo = (lo ^ (lo >> 30)) * 0xbf58476d1ce4e5b9ull;
-        lo = (lo ^ (lo >> 27)) * 0x94d049bb133111ebull;
-        lo ^= lo >> 31;
-        uint64_t hi = (s1 ^ (s3 * 0xbf58476d1ce4e5b9ull)) + 0xd6e8feb86659fd93ull;
-        hi = (hi ^ (hi >> 30)) * 0x94d049bb133111ebull;
-        hi = (hi ^ (hi >> 27)) * 0xbf58476d1ce4e5b9ull;
-        hi ^= hi >> 31;
-        return {lo, hi};
-    }
-};
-
-Hash128 HashCleanRo64K(const uint8_t* ptr) {
-    CleanRoDigest digest;
-    digest.AddBlocks(ptr, kUnitSize);
-    return digest.Finish();
+#else
+    std::memcpy(dst, src, kUnitSize);
+#endif
 }
 
 } // namespace
@@ -758,23 +783,11 @@ struct GuestMemory::CleanRoFragment {
     std::atomic<uint64_t> writes{0};
     uint64_t last_write = 0, tag = 0;
     size_t unit = kTotalUnits, next = 0;
-    CleanRoDigest digest{};
-    uint8_t tail[32]{};
+    PageCodec::Digest128Stream digest{};
 
     void Append(const uint8_t* data, size_t n) {
-        const size_t carried = next % sizeof(tail);
         next += n;
-        if (carried) {
-            const size_t take = std::min(n, sizeof(tail) - carried);
-            std::memcpy(tail + carried, data, take);
-            if (carried + take != sizeof(tail)) return;
-            digest.AddBlocks(tail, sizeof(tail));
-            data += take;
-            n -= take;
-        }
-        const size_t rem = n % sizeof(tail);
-        digest.AddBlocks(data, n - rem);
-        if (rem) std::memcpy(tail, data + n - rem, rem);
+        digest.Update(data, n);
     }
 };
 
@@ -880,8 +893,8 @@ struct GuestMemory::SwapCache {
     Retired retired[kLines]{};
     uint16_t by_owner[kLines]{};
     std::atomic<uint32_t> pending{0}; // latest hint only, block index + 1
-    uint64_t generation = 0; // single producer
-    uint32_t comp_run_id = 0; // single producer monotonic compressed-batch ID
+    std::atomic<uint64_t> generation{0};
+    std::atomic<uint32_t> comp_run_id{0};
     uint8_t* data = nullptr;
 };
 
@@ -938,6 +951,21 @@ bool GuestMemory::Init() {
     history_ = new (std::nothrow) AccessHistory[kTotalUnits]{};
     pin_count_ = new (std::nothrow) std::atomic<uint16_t>[kTotalUnits];
     packed_slots_ = new (std::nothrow) PackedSlot[kMaxPackedSlots];
+    slot_meta_ = new (std::nothrow) std::atomic<uint64_t>[kMaxPackedSlots]{};
+    {
+        void* kt = mmap(nullptr, kKsmBuckets * sizeof(KsmBucket), PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (kt != MAP_FAILED && kt != nullptr) {
+            ksm_table_ = static_cast<KsmBucket*>(kt);
+            for (size_t b = 0; b < kKsmBuckets; ++b) {
+                ::new (&ksm_table_[b]) KsmBucket();
+            }
+        } else {
+            ksm_table_ = nullptr;
+        }
+    }
+    burst_work_ = new (std::nothrow) BurstWork{};
+    for (auto& sh : slab_ksm_shared_) sh.store(false, std::memory_order_relaxed);
     for (auto& bits : retired_packed_bits_) bits.store(0, std::memory_order_relaxed);
     dm_blocks_ = new (std::nothrow) DmBlock[kMaxDmBlocks]{};
     dm_owner_unit_ = new (std::nothrow) std::atomic<uint32_t>[kMaxDmBlocks * kDmBlockUnits];
@@ -967,7 +995,8 @@ bool GuestMemory::Init() {
     compacted_blocks_.store(0u, std::memory_order_relaxed);
     total_packed_units_.store(0u, std::memory_order_relaxed);
     if (unit_table_ == nullptr || park_sec_ == nullptr || history_ == nullptr || pin_count_ == nullptr ||
-        packed_slots_ == nullptr || dm_blocks_ == nullptr || dm_owner_unit_ == nullptr) {
+        packed_slots_ == nullptr || slot_meta_ == nullptr || ksm_table_ == nullptr || burst_work_ == nullptr ||
+        dm_blocks_ == nullptr || dm_owner_unit_ == nullptr) {
         platform::Log("memory: failed to allocate unit/packer tables");
         Shutdown();
         return false;
@@ -1078,6 +1107,11 @@ bool GuestMemory::Init() {
             static_cast<GuestMemory*>(rctx)->MarkGpuActiveUnits(cpu_va, bytes);
         },
         this);
+    platform::RegisterExternalDmReclaimHook(
+        [](size_t min_free_bytes, size_t min_largest_bytes, void* rctx) {
+            return static_cast<GuestMemory*>(rctx)->ReclaimForExternalDm(min_free_bytes, min_largest_bytes);
+        },
+        this);
     for (size_t i = 0; i < kUnitBitWords; ++i) {
         incompressible_bits_[i].store(0ull, std::memory_order_relaxed);
         large_payload_bits_[i].store(0ull, std::memory_order_relaxed);
@@ -1089,7 +1123,7 @@ bool GuestMemory::Init() {
     for (auto& s : reserve_history_) s.store(0, std::memory_order_relaxed);
     stride_ring_write_.store(0u, std::memory_order_relaxed);
     stride_ring_pending_.store(0u, std::memory_order_relaxed);
-    last_fault_unit_.store(SIZE_MAX, std::memory_order_relaxed);
+    last_fault_unit_.store(UINT64_MAX, std::memory_order_relaxed);
     last_prefetch_read_.store(UINT64_MAX, std::memory_order_relaxed);
     stride_streak_.store(0u, std::memory_order_relaxed);
     fault_active_.store(0u, std::memory_order_relaxed);
@@ -1098,24 +1132,49 @@ bool GuestMemory::Init() {
     prefetch_enabled_.store(true, std::memory_order_release);
     prefetch_q_count_ = 0u;
     prefetch_epoch_.store(1ull, std::memory_order_release);
+    prefetch_wake_pending_.store(0u, std::memory_order_release);
+    prefetch_waiting_demand_.store(0u, std::memory_order_release);
     {
         pthread_mutexattr_t mattr{};
         pthread_mutexattr_init(&mattr);
         pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
-        pthread_mutex_init(&prefetch_mtx_, &mattr);
+        auto init_pi_mtx = [&](pthread_mutex_t& mtx) {
+            if (pthread_mutex_init(&mtx, &mattr) != 0) {
+                pthread_mutex_init(&mtx, nullptr);
+            }
+        };
+        init_pi_mtx(prefetch_mtx_);
+        init_pi_mtx(read_staging_mtx_);
+        init_pi_mtx(clean_ro_fd_mtx_);
+        init_pi_mtx(flex_alloc_mtx_);
+        init_pi_mtx(swap_alloc_mtx_);
+        init_pi_mtx(burst_mtx_);
+        pthread_cond_init(&burst_cond_, nullptr);
+        mutexes_ready_ = true;
+#ifndef MARIACHII_PUBLIC_BUILD
+        init_pi_mtx(sim_dm_ballast_mtx_);
+#endif
         pthread_mutexattr_destroy(&mattr);
-        pthread_cond_init(&prefetch_cv_, nullptr);
+        if (sem_init(&prefetch_sem_, 0, 0) == 0) {
+            prefetch_sem_ready_.store(true, std::memory_order_release);
+        }
     }
     scene_transition_reclaim_.store(0u, std::memory_order_relaxed);
     transition_start_sec_.store(0u, std::memory_order_relaxed);
     transition_reset_cursor_.store(0u, std::memory_order_relaxed);
 
-    // Install SIGSEGV handler for touch-on-demand backing & re-warming
+    // Install SIGSEGV handler for touch-on-demand backing & re-warming (with alt-stack so host stack overflow captures .mcrash)
     g_active_memory.store(this, std::memory_order_release);
+    alignas(16) static uint8_t s_sig_alt_stack[65536];
+    stack_t alt{};
+    alt.ss_sp = s_sig_alt_stack;
+    alt.ss_size = sizeof(s_sig_alt_stack);
+    alt.ss_flags = 0;
+    const bool has_alt = (sigaltstack(&alt, nullptr) == 0);
     struct sigaction sa {};
     sa.sa_sigaction = SigsegvHandler;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | (has_alt ? SA_ONSTACK : 0);
     if (sigaction(SIGSEGV, &sa, &g_prev_sigsegv) != 0) {
         platform::Log("memory: sigaction(SIGSEGV) failed");
         Shutdown();
@@ -1125,6 +1184,9 @@ bool GuestMemory::Init() {
 #ifndef MARIACHII_PUBLIC_BUILD
     sigaction(SIGILL, &sa, &g_prev_sigill);
     sigaction(SIGFPE, &sa, &g_prev_sigfpe);
+    sigaction(SIGABRT, &sa, &g_prev_sigabrt);
+    sigaction(SIGTRAP, &sa, &g_prev_sigtrap);
+    sigaction(SIGSYS, &sa, &g_prev_sigsys);
 #endif
     g_sig_installed = true;
 
@@ -1149,10 +1211,25 @@ bool GuestMemory::Init() {
     // Launch zero-unit stock helper thread + background zstd-1 cold-unit packer thread
     launch_ns_ = platform::NowNs();
     stop_stock_.store(false, std::memory_order_relaxed);
+    stock_refill_boosted_.store(false, std::memory_order_relaxed);
     if (pthread_create(&stock_thread_, nullptr, StockWorkerEntry, this) == 0) {
         stock_thread_running_ = true;
     } else {
         platform::Log("memory: warning: failed to create stock helper thread (will use fallback)");
+    }
+    burst_active_workers_.store(0u, std::memory_order_relaxed);
+    burst_work_arming_.store(0u, std::memory_order_relaxed);
+    burst_work_readers_.store(0u, std::memory_order_relaxed);
+    uncomp_writes_total_.store(0ull, std::memory_order_relaxed);
+    swap_budget_window_ns_.store(0ull, std::memory_order_relaxed);
+    swap_budget_spent_.store(0u, std::memory_order_relaxed);
+    trans_uncomp_epoch_.store(0u, std::memory_order_relaxed);
+    trans_uncomp_writes_.store(0u, std::memory_order_relaxed);
+    for (uint32_t bi = 0u; bi < kBurstHelperCount; ++bi) {
+        burst_args_[bi] = {this, bi};
+        if (pthread_create(&burst_threads_[bi], nullptr, BurstWorkerEntry, &burst_args_[bi]) == 0) {
+            burst_threads_running_[bi] = true;
+        }
     }
     if (pthread_create(&pack_thread_, nullptr, PackWorkerEntry, this) == 0) {
         pack_thread_running_ = true;
@@ -1182,9 +1259,18 @@ bool GuestMemory::Init() {
 
 void GuestMemory::Shutdown() {
     stop_stock_.store(true, std::memory_order_release);
-    pthread_mutex_lock(&prefetch_mtx_);
-    pthread_cond_broadcast(&prefetch_cv_);
-    pthread_mutex_unlock(&prefetch_mtx_);
+    SignalPrefetch();
+    if (mutexes_ready_) {
+        pthread_mutex_lock(&burst_mtx_);
+        pthread_cond_broadcast(&burst_cond_);
+        pthread_mutex_unlock(&burst_mtx_);
+    }
+    for (size_t bi = 0u; bi < kBurstHelperCount; ++bi) {
+        if (burst_threads_running_[bi]) {
+            pthread_join(burst_threads_[bi], nullptr);
+            burst_threads_running_[bi] = false;
+        }
+    }
     if (pack_thread_running_) {
         pthread_join(pack_thread_, nullptr);
         pack_thread_running_ = false;
@@ -1196,6 +1282,9 @@ void GuestMemory::Shutdown() {
     if (prefetch_thread_running_) {
         pthread_join(prefetch_thread_, nullptr);
         prefetch_thread_running_ = false;
+    }
+    if (prefetch_sem_ready_.exchange(false, std::memory_order_acq_rel)) {
+        (void)sem_destroy(&prefetch_sem_);
     }
 
 #ifndef MARIACHII_PUBLIC_BUILD
@@ -1209,6 +1298,9 @@ void GuestMemory::Shutdown() {
 #ifndef MARIACHII_PUBLIC_BUILD
         sigaction(SIGILL, &g_prev_sigill, nullptr);
         sigaction(SIGFPE, &g_prev_sigfpe, nullptr);
+        sigaction(SIGABRT, &g_prev_sigabrt, nullptr);
+        sigaction(SIGTRAP, &g_prev_sigtrap, nullptr);
+        sigaction(SIGSYS, &g_prev_sigsys, nullptr);
 #endif
         g_sig_installed = false;
     }
@@ -1217,6 +1309,7 @@ void GuestMemory::Shutdown() {
     platform::RegisterGuestColdHint(nullptr, nullptr);
     platform::RegisterGuestPrefetchHint(nullptr, nullptr);
     platform::RegisterGuestGpuActiveHook(nullptr, nullptr);
+    platform::RegisterExternalDmReclaimHook(nullptr, nullptr);
     platform::MemoryAccount::SetPoolBytes(platform::MemPool::GuestWarm, 0ull);
     platform::MemoryAccount::SetPoolBytes(platform::MemPool::GuestPoolFree, 0ull);
     platform::MemoryAccount::SetPoolBytes(platform::MemPool::PackedDm, 0ull);
@@ -1368,6 +1461,17 @@ void GuestMemory::Shutdown() {
     dm_released_subunits_.store(0u, std::memory_order_relaxed);
     delete[] dm_owner_unit_;
     dm_owner_unit_ = nullptr;
+    burst_work_arming_.store(0u, std::memory_order_relaxed);
+    burst_work_readers_.store(0u, std::memory_order_relaxed);
+    delete burst_work_;
+    burst_work_ = nullptr;
+    if (ksm_table_ != nullptr) {
+        munmap(ksm_table_, kKsmBuckets * sizeof(KsmBucket));
+        ksm_table_ = nullptr;
+    }
+    delete[] slot_meta_;
+    slot_meta_ = nullptr;
+    for (auto& sh : slab_ksm_shared_) sh.store(false, std::memory_order_relaxed);
     delete[] pin_count_;
     pin_count_ = nullptr;
     delete[] history_;
@@ -1376,6 +1480,13 @@ void GuestMemory::Shutdown() {
     park_sec_ = nullptr;
     delete[] unit_table_;
     unit_table_ = nullptr;
+    if (mutexes_ready_) {
+        pthread_cond_destroy(&burst_cond_);
+        pthread_mutex_destroy(&burst_mtx_);
+        pthread_mutex_destroy(&swap_alloc_mtx_);
+        pthread_mutex_destroy(&flex_alloc_mtx_);
+        mutexes_ready_ = false;
+    }
     initialized_ = false;
 }
 
@@ -1405,6 +1516,16 @@ bool GuestMemory::TryLockUnit(size_t unit_index, uint64_t& word) {
     auto& slot = unit_table_[unit_index];
     word = slot.load(std::memory_order_relaxed);
     return !(word & kBusyBit) && slot.compare_exchange_strong(
+        word, word | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
+}
+
+bool GuestMemory::TryLockForPack(size_t unit_index, uint64_t& word) {
+    auto& slot = unit_table_[unit_index];
+    word = slot.load(std::memory_order_relaxed);
+    if ((word & (kBusyBit | kSnapshotBit)) != 0ull) {
+        return false;
+    }
+    return slot.compare_exchange_strong(
         word, word | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
 }
 
@@ -1460,8 +1581,12 @@ bool GuestMemory::PopStockUnit(int64_t* out_phys) {
 }
 
 void* GuestMemory::StockWorkerEntry(void* arg) {
-    scePthreadSetaffinity(pthread_self(), 1ull << 12); // Isolated CPU 12 (off Guest Cores 0-5 CPUs 0..11; yields to gpu_thread prio 384)
-    scePthreadSetprio(pthread_self(), 650);
+    // Span solo CPU 12 + odd helper CPUs {11,9,7,3} (zero overlap with Display CPU 5 or
+    // Guest Even CPUs {0,2,4,6,8,10}) so long cold shader compiles on CPU 12 never starve
+    // guest-stock while it holds dm_refill_busy_.
+    (void)scePthreadSetaffinity(pthread_self(),
+                                (1ull << 12) | (1ull << 11) | (1ull << 9) | (1ull << 7) | (1ull << 3));
+    (void)scePthreadSetprio(pthread_self(), 650);
     platform::StallWatchdog::SetCurrentThreadName("guest-stock");
     static_cast<GuestMemory*>(arg)->StockWorkerLoop();
     return nullptr;
@@ -2046,7 +2171,8 @@ size_t GuestMemory::CompactNearlyEmptyDmBlocks(uint32_t max_blocks, bool urgent,
     const uint32_t comp_now_sec = static_cast<uint32_t>(
         (comp_now_ns > launch_ns_ ? (comp_now_ns - launch_ns_) : 0ull) / 1'000'000'000ull) + 1u;
     const uint32_t min_free_bits =
-        ((transition && free_subs >= kDmBlockUnits) || (critical && free_subs >= 512u) ||
+        ((transition && free_subs >= kDmBlockUnits) ||
+         (critical && free_subs >= (external_dm_waiters_.load(std::memory_order_relaxed) != 0u ? 64u : 512u)) ||
          (urgent && free_subs >= 2048u) || (free_subs >= 6144u)) ? 1u
         : ((critical && free_subs >= 256u) ? 4u
         : ((urgent && free_subs >= 1024u) ? 4u
@@ -2157,7 +2283,8 @@ size_t GuestMemory::CompactNearlyEmptyDmBlocks(uint32_t max_blocks, bool urgent,
                 if (need_io_mtx) {
                     pthread_mutex_lock(&park_io_mtx_);
                     packer_parking_.store(1u, std::memory_order_seq_cst);
-                    if (host_io_active_.load(std::memory_order_seq_cst) != 0u) {
+                    if (external_dm_waiters_.load(std::memory_order_relaxed) == 0u &&
+                        host_io_active_.load(std::memory_order_seq_cst) != 0u) {
                         packer_parking_.store(0u, std::memory_order_release);
                         pthread_mutex_unlock(&park_io_mtx_);
                         FreePhys64K(new_phys);
@@ -2208,7 +2335,7 @@ size_t GuestMemory::CompactNearlyEmptyDmBlocks(uint32_t max_blocks, bool urgent,
                         bool copy_ok = false;
                         int32_t m1 = -1;
                         if (src_view != nullptr && dst_view != nullptr) {
-                            std::memcpy(dst_view, src_view, kUnitSize);
+                            PageCodec::StreamCopyCold(dst_view, src_view, kUnitSize);
                             copy_ok = true;
                         } else {
                             void* sva = compact_staging_ + kUnitSize;
@@ -2300,6 +2427,9 @@ size_t GuestMemory::CompactNearlyEmptyDmBlocks(uint32_t max_blocks, bool urgent,
 
 void GuestMemory::StockWorkerLoop() {
     while (!stop_stock_.load(std::memory_order_acquire)) {
+        if (stock_refill_boosted_.exchange(false, std::memory_order_acq_rel)) {
+            (void)scePthreadSetprio(pthread_self(), 650);
+        }
         const bool in_trans = (scene_transition_reclaim_.load(std::memory_order_acquire) != 0u);
         const uint64_t tail = stock_tail_.load(std::memory_order_relaxed);
         const uint64_t head = stock_head_.load(std::memory_order_acquire);
@@ -2310,14 +2440,16 @@ void GuestMemory::StockWorkerLoop() {
             usleep(2000);
             continue;
         }
-        if (have_dm_hint && dm_free_hint < 144ull * 1024 * 1024) {
+        if (have_dm_hint && dm_free_hint < 192ull * 1024 * 1024) {
             usleep(2000);
             continue;
         }
         const uint64_t target_cap =
             (in_trans
                  ? 64u
-                 : ((have_dm_hint && dm_free_hint < 224ull * 1024 * 1024) ? kStockChunkUnits : kStockCapacity));
+                 : ((have_dm_hint && dm_free_hint < 256ull * 1024 * 1024)
+                        ? (kStockChunkUnits / 2u)
+                        : ((have_dm_hint && dm_free_hint < 512ull * 1024 * 1024) ? kStockChunkUnits : kStockCapacity)));
         if (queued >= target_cap || queued + kStockChunkUnits > kStockCapacity) {
             usleep(1000);
             continue;
@@ -2333,6 +2465,9 @@ void GuestMemory::StockWorkerLoop() {
         }
         while (raw_got < replenish) {
             const size_t n = AllocPhys64KBatch(raw_phys + raw_got, replenish - raw_got, false);
+            if (stock_refill_boosted_.exchange(false, std::memory_order_acq_rel)) {
+                (void)scePthreadSetprio(pthread_self(), 650);
+            }
             if (n == 0) break;
             raw_got += n;
         }
@@ -2404,9 +2539,226 @@ void GuestMemory::StockWorkerLoop() {
     }
 }
 
-uint8_t* GuestMemory::FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
-                                    size_t* flex_avail_inout, bool allow_dm_overflow) {
+uint32_t GuestMemory::AllocPackedSlot() {
+    if (packed_slots_ == nullptr) return UINT32_MAX;
+    for (uint32_t tries = 0u; tries < 512u; ++tries) {
+        const uint32_t cand = packed_cursor_.fetch_add(1u, std::memory_order_relaxed) & (kMaxPackedSlots - 1u);
+        uint8_t expected = 0u;
+        if (packed_slots_[cand].state.load(std::memory_order_relaxed) == 0u &&
+            packed_slots_[cand].state.compare_exchange_strong(
+                expected, 3u, std::memory_order_acquire, std::memory_order_relaxed)) {
+            return cand;
+        }
+    }
+    return UINT32_MAX;
+}
+
+void GuestMemory::AbortPackedSlotClaim(uint32_t slot_idx) {
+    if (packed_slots_ == nullptr || slot_idx >= kMaxPackedSlots) return;
+    auto& ps = packed_slots_[slot_idx];
+    ps.data = nullptr;
+    ps.slab_idx = kFlexSlabMalloc;
+    ps.size = 0u;
+    ps.idle_reserve = false;
+    ps.state.store(0u, std::memory_order_release);
+}
+
+uint32_t GuestMemory::InitSlotMetaRef1(uint32_t slot_idx) {
+    if (slot_meta_ == nullptr || slot_idx >= kMaxPackedSlots) return 0u;
+    const uint64_t prev = slot_meta_[slot_idx].load(std::memory_order_relaxed);
+    const uint32_t cur_gen = static_cast<uint32_t>(prev >> kSlotMetaGenShift);
+    slot_meta_[slot_idx].store((uint64_t{cur_gen} << kSlotMetaGenShift) | 1ull, std::memory_order_release);
+    return cur_gen;
+}
+
+void GuestMemory::ReleasePackedSlotRef(size_t slot_idx) {
+    if (packed_slots_ == nullptr || slot_idx >= kMaxPackedSlots) return;
+    PackedSlot& ps = packed_slots_[slot_idx];
+    bool retire_now = false;
+    if (slot_meta_ != nullptr) {
+        const uint64_t meta = slot_meta_[slot_idx].load(std::memory_order_acquire);
+        if ((meta & kSlotMetaRefMask) == 0u) {
+            retire_now = true;
+        } else {
+            const uint64_t prev = slot_meta_[slot_idx].fetch_sub(1ull, std::memory_order_acq_rel);
+            if ((prev & kSlotMetaRefMask) == 1u) {
+                retire_now = true;
+            }
+        }
+    } else {
+        retire_now = true;
+    }
+    if (retire_now && ps.state.load(std::memory_order_acquire) == 1u) {
+        const uint32_t csz = ps.size;
+        if (csz == 0u) {
+            packed_zero_units_.fetch_sub(1, std::memory_order_relaxed);
+        } else if (csz == kCleanRoMarker) {
+            packed_clean_ro_units_.fetch_sub(1, std::memory_order_relaxed);
+        } else if (IsAnySwapSize(csz)) {
+            packed_swap_units_.fetch_sub(1, std::memory_order_relaxed);
+            if (csz == kSwapSizeMarker) {
+                const uint64_t prev_lu = live_uncomp_swap_units_.load(std::memory_order_relaxed);
+                if (prev_lu > 0u) live_uncomp_swap_units_.fetch_sub(1, std::memory_order_relaxed);
+            }
+        } else {
+            packed_bytes_.fetch_sub(csz, std::memory_order_relaxed);
+        }
+        RetirePackedSlot(ps);
+    }
+}
+
+bool GuestMemory::TryAttachKsmSlot(const PageCodec::Digest128& h, const uint8_t* snapshot,
+                                     PageCodec::DecoderContext& dctx, uint8_t* gather_tmp, uint8_t* verify_buf,
+                                     uint32_t& out_slot, uint32_t& out_payload_size) {
+    if (ksm_table_ == nullptr || slot_meta_ == nullptr || packed_slots_ == nullptr ||
+        !snapshot || !gather_tmp || !verify_buf) {
+        return false;
+    }
+    KsmBucket& bucket = ksm_table_[static_cast<size_t>(h.lo & (kKsmBuckets - 1u))];
+    uint32_t spins = 0u;
+    while (bucket.lock.exchange(1u, std::memory_order_acquire) != 0u) {
+        if (++spins < 256u) {
+            _mm_pause();
+        } else {
+            const struct timespec ts{0, 10000};
+            nanosleep(&ts, nullptr);
+            spins = 0u;
+        }
+    }
+
+    uint32_t cand_slot = UINT32_MAX;
+    uint32_t cand_sz = 0u;
+    bool cand_idle = false;
+    for (size_t w = 0u; w < 4u; ++w) {
+        KsmBucketEntry& way = bucket.ways[w];
+        if (way.slot_idx >= kMaxPackedSlots) continue;
+        if (way.hash_lo != h.lo || way.hash_hi != h.hi) continue;
+        const auto& ps = packed_slots_[way.slot_idx];
+        if (ps.state.load(std::memory_order_acquire) != 1u) {
+            way = {};
+            continue;
+        }
+        uint64_t meta = slot_meta_[way.slot_idx].load(std::memory_order_acquire);
+        bool attached = false;
+        uint32_t obs_gen = 0u;
+        uint64_t obs_ref = 0ull;
+        for (;;) {
+            obs_gen = static_cast<uint32_t>(meta >> kSlotMetaGenShift);
+            obs_ref = meta & kSlotMetaRefMask;
+            if (obs_gen != way.slot_gen || (meta & kSlotMetaFrozenBit) != 0ull ||
+                obs_ref == 0ull || obs_ref >= kSlotMetaRefMask) {
+                break;
+            }
+            if (slot_meta_[way.slot_idx].compare_exchange_weak(
+                    meta, meta + 1ull, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                attached = true;
+                break;
+            }
+        }
+        if (!attached) {
+            if (obs_gen != way.slot_gen || obs_ref == 0ull) {
+                way = {};
+            }
+            continue;
+        }
+        const uint32_t live_sz = ps.size;
+        const uint16_t live_slab = ps.slab_idx;
+        const bool live_idle = ps.idle_reserve;
+        if (ps.state.load(std::memory_order_acquire) != 1u ||
+            live_sz == 0u || live_sz > PackedSlab::kMaxPayload || live_idle) {
+            const uint32_t bad_slot = way.slot_idx;
+            way = {};
+            bucket.lock.store(0u, std::memory_order_release);
+            ReleasePackedSlotRef(bad_slot);
+            return false;
+        }
+        if (live_slab < kMaxFlexPackSlabs) {
+            slab_ksm_shared_[live_slab].store(true, std::memory_order_release);
+        }
+        cand_slot = way.slot_idx;
+        cand_sz = live_sz;
+        cand_idle = ps.idle_reserve;
+        break;
+    }
+    bucket.lock.store(0u, std::memory_order_release);
+
+    if (cand_slot >= kMaxPackedSlots) {
+        return false;
+    }
+
+    const uint8_t* src_c = PackedSource(packed_slots_[cand_slot], gather_tmp, kUnitSize);
+    bool decoded = false;
+    if (src_c != nullptr) {
+        if (cand_idle) {
+            decoded = false;
+        } else if (PageCodec::HasValidMagic(src_c, cand_sz)) {
+            decoded = PageCodec::DecodePage(src_c, cand_sz, verify_buf, kUnitSize, &dctx);
+        } else {
+            decoded = (dctx.ZstdDecompress(verify_buf, kUnitSize, src_c, cand_sz) == kUnitSize);
+        }
+    }
+    if (decoded && std::memcmp(verify_buf, snapshot, kUnitSize) == 0) {
+        out_slot = cand_slot;
+        out_payload_size = cand_sz;
+        return true;
+    }
+    residency_.ksm_collisions.fetch_add(1u, std::memory_order_relaxed);
+    ReleasePackedSlotRef(cand_slot);
+    return false;
+}
+
+void GuestMemory::InsertKsmSlot(const PageCodec::Digest128& h, uint32_t slot_idx, uint32_t slot_gen,
+                                uint32_t payload_size) {
+    if (ksm_table_ == nullptr || slot_meta_ == nullptr || packed_slots_ == nullptr ||
+        slot_idx >= kMaxPackedSlots || payload_size == 0u || payload_size > PackedSlab::kMaxPayload) {
+        return;
+    }
+    KsmBucket& bucket = ksm_table_[static_cast<size_t>(h.lo & (kKsmBuckets - 1u))];
+    uint32_t spins = 0u;
+    while (bucket.lock.exchange(1u, std::memory_order_acquire) != 0u) {
+        if (++spins < 256u) {
+            _mm_pause();
+        } else {
+            const struct timespec ts{0, 10000};
+            nanosleep(&ts, nullptr);
+            spins = 0u;
+        }
+    }
+    if (packed_slots_[slot_idx].state.load(std::memory_order_acquire) == 1u) {
+        size_t target = 4u;
+        for (size_t w = 0u; w < 4u; ++w) {
+            const auto& cur = bucket.ways[w];
+            if (cur.slot_idx >= kMaxPackedSlots ||
+                packed_slots_[cur.slot_idx].state.load(std::memory_order_relaxed) != 1u ||
+                static_cast<uint32_t>(slot_meta_[cur.slot_idx].load(std::memory_order_relaxed) >> kSlotMetaGenShift) != cur.slot_gen) {
+                target = w;
+                break;
+            }
+            if (cur.hash_lo == h.lo && cur.hash_hi == h.hi) {
+                target = w;
+                break;
+            }
+        }
+        if (target >= 4u) {
+            target = (bucket.victim_rr++) & 3u;
+        }
+        bucket.ways[target] = {h.lo, h.hi, slot_idx, slot_gen, payload_size, 0u};
+    }
+    bucket.lock.store(0u, std::memory_order_release);
+}
+
+uint8_t* GuestMemory::FlexPackAlloc(size_t unit, const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
+                                    size_t* flex_avail_inout, SlabGrowth growth) {
+    if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+    uint8_t* res = FlexPackAllocLocked(unit, src, bytes, out_slab_idx, flex_avail_inout, growth);
+    if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+    return res;
+}
+
+uint8_t* GuestMemory::FlexPackAllocLocked(size_t unit, const uint8_t* src, uint32_t bytes, uint16_t* out_slab_idx,
+                                          size_t* flex_avail_inout, SlabGrowth growth) {
     if (!src || !bytes || bytes > PackedSlab::kMaxPayload) return nullptr;
+    const bool allow_dm_overflow = growth != SlabGrowth::FlexOnly;
     size_t free_slot = kMaxFlexPackSlabs;
     size_t best = kMaxFlexPackSlabs;
     // Fill existing Flex holes before Direct Memory. Within each pool use the
@@ -2429,20 +2781,29 @@ uint8_t* GuestMemory::FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t
     }
     if (best != kMaxFlexPackSlabs) {
         *out_slab_idx = static_cast<uint16_t>(best);
-        return flex_slabs_[best].pool.Store(src, bytes);
+        return flex_slabs_[best].pool.Store(src, bytes, unit);
     }
     if (free_slot >= kMaxFlexPackSlabs) return nullptr;
     size_t avail = 0;
     (void)sceKernelAvailableFlexibleMemorySize(&avail);
     if (flex_avail_inout) *flex_avail_inout = avail;
-    // Preserve 32 MiB of PS5 Flexible Memory for per-title PSO cache mmap (~12 MiB) + emergency PwAlloc
-    // fallback so shader compilation / libc allocations never throw std::bad_alloc under DM spikes.
-    constexpr size_t kMinFlexHeadroom = 32ull * 1024 * 1024;
+    // Preserve 224 MiB of PS5 Flexible Memory for PS5_Mesa / async ACO shader compilation and
+    // ps5_heap / romfs / libc++ allocations, and cap speculative Flex slabs to 64 MiB on >= 6 GiB
+    // profiles (and FlexOnly growth) so load-time DM spikes never trigger std::bad_alloc.
+    constexpr size_t kMinFlexHeadroom = 224ull * 1024 * 1024;
+    constexpr size_t kLargeDmMaxFlexSlabs = 64ull * 1024 * 1024;
+    uint64_t alloc_cached_total = 0ull;
+    const bool flex_large_dm =
+        platform::GetCachedDmStats(nullptr, nullptr, &alloc_cached_total) &&
+        alloc_cached_total >= (6144ull << 20);
+    const bool flex_slab_cap_ok =
+        (allow_dm_overflow && !flex_large_dm) ||
+        (flex_slab_bytes_.load(std::memory_order_relaxed) + kFlexPackSlabBytes <= kLargeDmMaxFlexSlabs);
     void* slab = nullptr;
     int64_t dm_phys = -1;
     int64_t dm_subs[kDmBlockUnits]{};
     uint8_t dm_sub_cnt = 0;
-    if (avail >= kMinFlexHeadroom + kFlexPackSlabBytes) {
+    if (flex_slab_cap_ok && avail >= kMinFlexHeadroom + kFlexPackSlabBytes) {
         void* fslab = mmap(nullptr, kFlexPackSlabBytes, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (fslab != MAP_FAILED && fslab != nullptr) {
@@ -2453,6 +2814,14 @@ uint8_t* GuestMemory::FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t
         }
     }
     if (slab == nullptr && allow_dm_overflow) {
+        if (growth == SlabGrowth::Reserve) {
+            // The worker's sampled free count can lag both this pass and
+            // concurrent GPU allocations. Recheck only at slab boundaries.
+            uint64_t free_bytes = 0;
+            if (!platform::MemoryAccount::QueryImageHeadroom(free_bytes) ||
+                packed_dm_bytes_.load(std::memory_order_relaxed) >= ColdReserve::SlabBudget(free_bytes))
+                return nullptr;
+        }
         const int64_t dm_size = sceKernelGetDirectMemorySize();
         constexpr int64_t kGpuDmReserve = 5632ll * 1024 * 1024;
         auto try_alloc_2m_dm = [&](int64_t* out_p) -> bool {
@@ -2486,7 +2855,8 @@ uint8_t* GuestMemory::FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t
         }
         // Standalone kernel 64 KiB page fallback: allocates directly from sceKernelAllocateDirectMemory
         // WITHOUT touching dm_blocks_ / AllocPhys64KBatch (so DmBlocks are never pinned with kDmOwnerNone!).
-        if (slab == nullptr) {
+        // Only allow 64k fallback for Regular (8:1 net DM gain), never for optional Reserve growth.
+        if (slab == nullptr && growth == SlabGrowth::Regular) {
             size_t got_subs = 0;
             while (got_subs < kDmBlockUnits) {
                 int64_t sp = -1;
@@ -2547,7 +2917,7 @@ uint8_t* GuestMemory::FlexPackAlloc(const uint8_t* src, uint32_t bytes, uint16_t
     for (uint8_t k = 0; k < dm_sub_cnt; ++k) sl.dm_sub_phys[k] = dm_subs[k];
     ++flex_slab_count_;
     *out_slab_idx = static_cast<uint16_t>(free_slot);
-    return sl.pool.Store(src, bytes);
+    return sl.pool.Store(src, bytes, unit);
 }
 
 const uint8_t* GuestMemory::PackedSource(const PackedSlot& slot, uint8_t* scratch, size_t cap) {
@@ -2572,11 +2942,17 @@ void GuestMemory::ReapPackedSlots() {
         if (!bits.load(std::memory_order_relaxed)) continue;
         uint64_t retired = bits.exchange(0, std::memory_order_acquire);
         while (retired) {
-            auto& ps = packed_slots_[group * 64 + __builtin_ctzll(retired)];
+            const size_t idx = group * 64 + __builtin_ctzll(retired);
+            auto& ps = packed_slots_[idx];
             retired &= retired - 1;
             if (ps.state.load(std::memory_order_acquire) != 2u) continue;
             if (IsAnySwapSize(ps.size)) FreeSwapSlot(ps.slab_idx, ps.size);
             else if (ps.size != kCleanRoMarker && ps.data) FlexPackFree(ps.data, ps.slab_idx, ps.size);
+            if (slot_meta_ != nullptr) {
+                const uint64_t prev = slot_meta_[idx].load(std::memory_order_relaxed);
+                const uint32_t next_gen = static_cast<uint32_t>((prev >> kSlotMetaGenShift) + 1u);
+                slot_meta_[idx].store(uint64_t{next_gen} << kSlotMetaGenShift, std::memory_order_release);
+            }
             ps.data = nullptr;
             ps.slab_idx = kFlexSlabMalloc;
             ps.size = 0;
@@ -2592,12 +2968,24 @@ void GuestMemory::FlexPackFree(uint8_t* ptr, uint16_t slab_idx, uint32_t bytes) 
         std::free(ptr);
         return;
     }
+    if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+    FlexPackFreeLocked(ptr, slab_idx, bytes);
+    if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+}
+
+void GuestMemory::FlexPackFreeLocked(uint8_t* ptr, uint16_t slab_idx, uint32_t bytes) {
+    if (!ptr) return;
+    if (slab_idx == kFlexSlabMalloc) {
+        std::free(ptr);
+        return;
+    }
     if (slab_idx >= kMaxFlexPackSlabs || !flex_slabs_[slab_idx].pool.Release(ptr, bytes)) {
         residency_.errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     auto& sl = flex_slabs_[slab_idx];
     if (!sl.pool.Empty()) return;
+    slab_ksm_shared_[slab_idx].store(false, std::memory_order_release);
     const bool direct = sl.dm_phys >= 0 || sl.dm_sub_count;
     if (!direct && flex_slab_count_ == 1) return;
     munmap(sl.pool.Base(), kFlexPackSlabBytes);
@@ -2655,48 +3043,59 @@ bool GuestMemory::ReserveReadAheadFull() const {
     return issued > retired && issued - retired >= (64ull << 20) / kUnitSize;
 }
 
-void GuestMemory::NoteReserveReturn(size_t unit, uint64_t now_ns) {
+void GuestMemory::NoteReserveReturn(size_t unit, uint64_t now_ns, uint64_t epoch) {
     // A burst can revisit a region in a different order from its upload.
-    // Six different demand restores within ~1 s earn one bounded RAM hint.
+    // If demand preempted an earlier hint, retry only after three more
+    // distinct demand faults in the same region. Never expand the window.
     // No waiting, retry loop, or slot access on the signal path.
     auto& bucket = reserve_history_[unit / kNeighborhood];
-    const uint64_t epoch = prefetch_epoch_.load(std::memory_order_relaxed) & 0xffffu;
     const uint32_t tick = static_cast<uint32_t>(now_ns >> 20);
     uint64_t old = bucket.load(std::memory_order_relaxed);
-    const bool fresh = (old >> 48) == epoch && tick - uint32_t(old >> 16) < 1024u;
+    const bool fresh = (old >> 48) == (epoch & 0xffffu) && tick - uint32_t(old >> 16) < 1024u;
     const uint64_t tag = (epoch << 48) | (uint64_t(tick) << 16);
     const uint64_t hit = 1ull << (unit % kNeighborhood);
     const uint64_t next = (fresh ? old : tag) | hit;
     if (next == old || !bucket.compare_exchange_strong(old, next, std::memory_order_relaxed)) return;
-    if (__builtin_popcount(unsigned(next & 0xffffu)) != 6 || ReserveReadAheadFull()) return;
-    PushSignalSafeStrideHint(unit & ~(kNeighborhood - 1), kNeighborhood, true);
+    const int hits = __builtin_popcount(unsigned(next & 0xffffu));
+    if ((hits != 6 && hits != 9 && hits != 12) || ReserveReadAheadFull()) return;
+    PushSignalSafeStrideHint(unit & ~(kNeighborhood - 1), kNeighborhood, true, epoch);
 }
 
 void GuestMemory::ContinueReserveStride(size_t u) {
     // Only actual, first-time consumption can renew a run. Neither a
     // speculative mapping nor a second read of it creates another request.
     if (!residency_.reserve_units.load(std::memory_order_relaxed)) return;
-    const auto key = (prefetch_epoch_.load(std::memory_order_relaxed) << 32) | u;
-    const auto prev = last_prefetch_read_.exchange(key, std::memory_order_relaxed);
-    if ((u & 7u) != 7u || prev != key - 1 || ReserveReadAheadFull()) return;
-    PushSignalSafeStrideHint(u + 1, 16, true);
+    const auto epoch = prefetch_epoch_.load(std::memory_order_relaxed);
+    const auto key = (epoch << 32) | u;
+    // Renew once in the latter half of an eight-unit group, even when
+    // its last page was already warm and cannot signal consumption.
+    constexpr uint64_t renewed = 1ull << 31;
+    static_assert(kTotalUnits < renewed);
+    uint64_t prev = last_prefetch_read_.load(std::memory_order_relaxed);
+    const bool sent = ((prev ^ key) & ~(renewed | 7ull)) == 0 && (prev & renewed);
+    const bool issue = !sent && (u & 7u) >= 4u && prev == key - 1 && !ReserveReadAheadFull();
+    const auto next = key | ((sent || issue) ? renewed : 0);
+    if (last_prefetch_read_.compare_exchange_strong(prev, next, std::memory_order_relaxed) && issue)
+        PushSignalSafeStrideHint((u | size_t{7}) + 1, 16, true, epoch);
 }
 
-void GuestMemory::PushSignalSafeStrideHint(size_t first_unit, uint8_t unit_count, bool reserve_only) {
+void GuestMemory::PushSignalSafeStrideHint(size_t first_unit, uint8_t unit_count, bool reserve_only,
+                                          uint64_t epoch) {
     if (!prefetch_enabled_.load(std::memory_order_relaxed) ||
         first_unit >= kTotalUnits || unit_count == 0u) return;
     const uint32_t max_units = HOT_PARAM(prefetch_max_units);
     if (max_units == 0u) return;
     const uint8_t capped = static_cast<uint8_t>(std::min<uint32_t>({unit_count, max_units, 16u}));
-    const uint64_t ep = prefetch_epoch_.load(std::memory_order_relaxed) & 0xFFFFFFFFull;
+    // A cancellation while restoring a page must also invalidate its hint.
     const uint64_t packed =
         (static_cast<uint64_t>(first_unit & 0xFFFFFFull)) |
         (static_cast<uint64_t>(capped) << 24) | (reserve_only ? kReserveStride : 0u) |
-        (ep << 32);
+        (epoch << 32);
     if (packed == 0ull) return;
     const uint32_t idx = stride_ring_write_.fetch_add(1u, std::memory_order_relaxed) & (kStrideRingCap - 1u);
     stride_ring_[idx].store(packed, std::memory_order_release);
     stride_ring_pending_.fetch_add(1u, std::memory_order_release);
+    SignalPrefetch();
 }
 
 void GuestMemory::DrainStrideRingLocked() {
@@ -2809,8 +3208,8 @@ bool GuestMemory::EnqueuePrefetchUnits(size_t first_unit, size_t unit_count, uin
             qr.unit_count = static_cast<uint16_t>(hi - lo);
             if (priority < qr.priority) qr.priority = priority;
             residency_.prefetch_coalesced.fetch_add(1u, std::memory_order_relaxed);
-            pthread_cond_signal(&prefetch_cv_);
             pthread_mutex_unlock(&prefetch_mtx_);
+            SignalPrefetch();
             return true;
         }
     }
@@ -2837,8 +3236,8 @@ bool GuestMemory::EnqueuePrefetchUnits(size_t first_unit, size_t unit_count, uin
         prefetch_q_[prefetch_q_count_++] = {u0, static_cast<uint16_t>(cnt), priority, 0x3u, req_epoch};
     }
     residency_.prefetch_enqueued.fetch_add(1u, std::memory_order_relaxed);
-    pthread_cond_signal(&prefetch_cv_);
     pthread_mutex_unlock(&prefetch_mtx_);
+    SignalPrefetch();
     return true;
 }
 
@@ -2964,7 +3363,7 @@ void GuestMemory::MarkGpuActiveUnits(uint64_t cpu_va, size_t bytes, uint32_t now
     for (size_t u = u0; u <= u1; ++u) {
         RecordPrefetchConsumed(u);
         SetUnitTexCold(u, false);
-        ProtectFromSwap(u, swap_until);
+        ProtectFromSwap(u, swap_until, eff_sec);
         uint32_t ps = park_sec_[u].load(std::memory_order_relaxed);
         while (ps != UINT32_MAX && ps < park_until &&
                !park_sec_[u].compare_exchange_weak(ps, park_until, std::memory_order_relaxed)) {}
@@ -3068,7 +3467,8 @@ bool GuestMemory::PrefetchSingleUnit(size_t u, uint64_t req_epoch, bool reserve_
             bool restored = true;
             if (ps->size == kCleanRoMarker) {
                 restored = ReadCleanRo(ps->slab_idx, reinterpret_cast<uintptr_t>(ps->data),
-                                       static_cast<uint8_t*>(staging), kUnitSize, false);
+                                       static_cast<uint8_t*>(staging), kUnitSize, false) &&
+                           VerifyCleanRoUnit(u, static_cast<const uint8_t*>(staging));
             } else if (ps->size == kSwapSizeMarker) {
                 restored = ReadSwap(ps->slab_idx, 0, static_cast<uint8_t*>(staging), kUnitSize, false);
             } else if (IsSwapCompSize(ps->size)) {
@@ -3125,21 +3525,8 @@ bool GuestMemory::PrefetchSingleUnit(size_t u, uint64_t req_epoch, bool reserve_
         return false;
     }
     if (state == UnitState::Packed && ps != nullptr) {
-        if (ps->size == 0u) {
-            packed_zero_units_.fetch_sub(1, std::memory_order_relaxed);
-        } else if (ps->size == kCleanRoMarker) {
-            packed_clean_ro_units_.fetch_sub(1, std::memory_order_relaxed);
-        } else if (IsAnySwapSize(ps->size)) {
-            packed_swap_units_.fetch_sub(1, std::memory_order_relaxed);
-            if (ps->size == kSwapSizeMarker) {
-                const uint64_t prev_lu = live_uncomp_swap_units_.load(std::memory_order_relaxed);
-                if (prev_lu > 0u) live_uncomp_swap_units_.fetch_sub(1, std::memory_order_relaxed);
-            }
-        } else {
-            packed_bytes_.fetch_sub(ps->size, std::memory_order_relaxed);
-        }
         packed_units_.fetch_sub(1, std::memory_order_relaxed);
-        RetirePackedSlot(*ps);
+        ReleasePackedSlotRef(static_cast<size_t>(ps - packed_slots_));
     }
     SetUnitIncompressible(u, false);
     SetUnitTexCold(u, false);
@@ -3161,6 +3548,213 @@ bool GuestMemory::PrefetchSingleUnit(size_t u, uint64_t req_epoch, bool reserve_
     return true;
 }
 
+void GuestMemory::SignalPrefetch() {
+    if (!prefetch_sem_ready_.load(std::memory_order_acquire)) {
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (prefetch_wake_pending_.exchange(1u, std::memory_order_acq_rel) == 0u) {
+        (void)sem_post(&prefetch_sem_);
+    }
+}
+
+void GuestMemory::NotifyDemandQuiet() {
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (prefetch_waiting_demand_.load(std::memory_order_acquire) != 0u &&
+        fault_active_.load(std::memory_order_acquire) == 0u &&
+        swap_readers_.load(std::memory_order_acquire) == 0u &&
+        emergency_reclaim_waiters_.load(std::memory_order_acquire) == 0u) {
+        SignalPrefetch();
+    }
+}
+
+size_t GuestMemory::PrefetchUnitRun(size_t u0, size_t max_count, uint64_t req_epoch, bool reserve_only) {
+    if (max_count == 0u) return 0u;
+    if (reserve_only && scene_transition_reclaim_.load(std::memory_order_acquire) != 0u) {
+        return 1u;
+    }
+    if (max_count == 1u || u0 >= kTotalUnits || unit_table_ == nullptr ||
+        backing_base_ == nullptr || fastmem_base_ == nullptr) {
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+    if (stop_stock_.load(std::memory_order_acquire) ||
+        !prefetch_enabled_.load(std::memory_order_acquire) ||
+        req_epoch != prefetch_epoch_.load(std::memory_order_acquire)) {
+        return 1u;
+    }
+
+    LazyRangeSnap lr{};
+    const auto range_gen = lazy_ranges_gen_.load(std::memory_order_acquire);
+    if (!FindLazyRangeForUnit(u0, &lr) || (reserve_only && lr.slot != 0u)) {
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+    const size_t avail_in_range = (lr.first_unit + lr.count > u0) ? (lr.first_unit + lr.count - u0) : 0u;
+    const size_t max_run = std::min<size_t>({
+        max_count, avail_in_range, static_cast<size_t>(HOT_PARAM(warm_run_units)), kDmBlockUnits});
+    if (max_run < 2u || (stock_thread_running_ && StockCount() < kPrefetchMinStockUnits + 2u)) {
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+
+    uint64_t saved_words[kDmBlockUnits]{};
+    PackedSlot* slots[kDmBlockUnits]{};
+    size_t locked = 0u;
+    for (; locked < max_run; ++locked) {
+        const size_t uk = u0 + locked;
+        if (IsUnitPinned(uk)) break;
+        const uint64_t peek = unit_table_[uk].load(std::memory_order_acquire);
+        if ((peek & (kStateMask | kBusyBit)) != static_cast<uint64_t>(UnitState::Packed)) break;
+        if (reserve_only && !(peek & kReserveRamBit)) break;
+        uint64_t w = 0ull;
+        if (!TryLockUnit(uk, w)) break;
+        const auto st = static_cast<UnitState>(w & kStateMask);
+        const size_t sidx = w >> kPhysShift;
+        PackedSlot* ps = (st == UnitState::Packed && sidx < kMaxPackedSlots) ? (packed_slots_ + sidx) : nullptr;
+        const bool ok_slot = ps != nullptr && ps->state.load(std::memory_order_acquire) == 1u &&
+                             !IsUnitPinned(uk) && ps->size <= PackedSlab::kMaxPayload &&
+                             (!reserve_only || (ps->idle_reserve && ps->size <= ColdReserve::kMaxPayload &&
+                                                scene_transition_reclaim_.load(std::memory_order_acquire) == 0u));
+        if (!ok_slot) {
+            UnlockUnit(uk, w);
+            break;
+        }
+        saved_words[locked] = w;
+        slots[locked] = ps;
+    }
+    if (locked < 2u) {
+        if (locked == 1u) UnlockUnit(u0, saved_words[0]);
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+    if (stock_thread_running_ && StockCount() < kPrefetchMinStockUnits + 2u) {
+        for (size_t i = 0u; i < locked; ++i) UnlockUnit(u0 + i, saved_words[i]);
+        residency_.prefetch_preempted.fetch_add(1u, std::memory_order_relaxed);
+        return 1u;
+    }
+
+    int64_t phys = -1;
+    const size_t n = PopStockRun(locked, phys);
+    while (locked > n) {
+        --locked;
+        UnlockUnit(u0 + locked, saved_words[locked]);
+    }
+    if (n < 2u) {
+        residency_.prefetch_preempted.fetch_add(1u, std::memory_order_relaxed);
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+
+    const uint64_t t0 = platform::NowNs();
+    const uint64_t fastmem_gva = lr.va + static_cast<uint64_t>(u0 - lr.first_unit) * kUnitSize;
+    bool views_ok = (fastmem_gva & (kUnitSize - 1u)) == 0ull &&
+                    fastmem_gva <= kFastmemSize - n * kUnitSize;
+    for (size_t i = 0u; i < n && views_ok; ++i) {
+        if (PhysViewPtr(phys + static_cast<int64_t>(i * kUnitSize)) == nullptr) {
+            views_ok = false;
+        }
+    }
+    if (!views_ok) {
+        for (size_t i = 0u; i < n; ++i) {
+            FreePhys64K(phys + static_cast<int64_t>(i * kUnitSize));
+            UnlockUnit(u0 + i, saved_words[i]);
+        }
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+
+    bool all_restored = true;
+    for (size_t i = 0u; i < n; ++i) {
+        void* staging = PhysViewPtr(phys + static_cast<int64_t>(i * kUnitSize));
+        PackedSlot* ps = slots[i];
+        if (ps->size == 0u) {
+            std::memset(staging, 0, kUnitSize);
+        } else {
+            FaultDecompScratch* sc = ClaimDecompScratch(/*is_prefetch=*/true);
+            if (sc == nullptr) {
+                all_restored = false;
+                break;
+            }
+            const auto* source = PackedSource(*ps, sc->gathered, sizeof(sc->gathered));
+            const bool ok = sc->Restore(ps->idle_reserve, staging, source, ps->size) == kUnitSize;
+            sc->busy.store(false, std::memory_order_release);
+            if (!ok) {
+                all_restored = false;
+                break;
+            }
+        }
+    }
+
+    if (!all_restored ||
+        (reserve_only && scene_transition_reclaim_.load(std::memory_order_acquire) != 0u) ||
+        range_gen != lazy_ranges_gen_.load(std::memory_order_acquire) ||
+        req_epoch != prefetch_epoch_.load(std::memory_order_acquire) ||
+        !prefetch_enabled_.load(std::memory_order_acquire) ||
+        stop_stock_.load(std::memory_order_acquire)) {
+        for (size_t i = 0u; i < n; ++i) {
+            FreePhys64K(phys + static_cast<int64_t>(i * kUnitSize));
+            UnlockUnit(u0 + i, saved_words[i]);
+        }
+        return 1u;
+    }
+
+    const bool defer_backing = reserve_only;
+    void* bva = backing_base_ + u0 * kUnitSize;
+    if (!defer_backing &&
+        sceKernelMapDirectMemory(&bva, n * kUnitSize,
+                                 PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE |
+                                 PS5_KERNEL_PROT_GPU_READ | PS5_KERNEL_PROT_GPU_WRITE,
+                                 PS5_KERNEL_MAP_FIXED, phys, kUnitSize) != 0) {
+        for (size_t i = 0u; i < n; ++i) {
+            FreePhys64K(phys + static_cast<int64_t>(i * kUnitSize));
+            UnlockUnit(u0 + i, saved_words[i]);
+        }
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+
+    void* fva = fastmem_base_ + fastmem_gva;
+    const bool fastmem_ok = (sceKernelMapDirectMemory(&fva, n * kUnitSize,
+                                                      PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE,
+                                                      PS5_KERNEL_MAP_FIXED, phys, kUnitSize) == 0);
+    if (defer_backing && !fastmem_ok) {
+        for (size_t i = 0u; i < n; ++i) {
+            FreePhys64K(phys + static_cast<int64_t>(i * kUnitSize));
+            UnlockUnit(u0 + i, saved_words[i]);
+        }
+        (void)PrefetchSingleUnit(u0, req_epoch, reserve_only);
+        return 1u;
+    }
+
+    const uint64_t now_ns = platform::NowNs();
+    const uint32_t now_sec = static_cast<uint32_t>(
+        (now_ns > launch_ns_ ? (now_ns - launch_ns_) : 0ull) / 1'000'000'000ull) + 1u;
+    const size_t base_sub = static_cast<size_t>(phys >> kUnitShift);
+    for (size_t i = 0u; i < n; ++i) {
+        const size_t uk = u0 + i;
+        ReleasePackedSlotRef(static_cast<size_t>(saved_words[i] >> kPhysShift));
+        SetUnitIncompressible(uk, false);
+        SetUnitTexCold(uk, false);
+        SetUnitPrefetched(uk);
+        if (park_sec_[uk] < now_sec + 25u) park_sec_[uk] = now_sec + 25u;
+        const size_t sub = base_sub + i;
+        if (sub < kMaxDmBlocks * kDmBlockUnits) {
+            dm_owner_unit_[sub].store(static_cast<uint32_t>(uk), std::memory_order_relaxed);
+        }
+        const uint64_t new_word = (static_cast<uint64_t>(sub) << kPhysShift) |
+                                  static_cast<uint64_t>(UnitState::Warm) |
+                                  kPrefetchedBit |
+                                  (defer_backing ? kMissingBackingBit : 0u) |
+                                  (!fastmem_ok ? kMissingFastmemBit : 0u);
+        UnlockUnit(uk, new_word);
+    }
+    packed_units_.fetch_sub(n, std::memory_order_relaxed);
+    residency_.prefetch_warmed.fetch_add(n, std::memory_order_relaxed);
+    residency_.prefetch_ns.fetch_add(now_ns - t0, std::memory_order_relaxed);
+    return n;
+}
+
 void* GuestMemory::PrefetchEntry(void* arg) {
     auto* self = static_cast<GuestMemory*>(arg);
 #ifndef MARIACHII_HOST_BUILD
@@ -3169,8 +3763,11 @@ void* GuestMemory::PrefetchEntry(void* arg) {
 #endif
     scePthreadSetprio(pthread_self(), 725);
     platform::StallWatchdog::SetCurrentThreadName("guest-prefetch");
-    unsigned stride_polls = 0;
     while (!self->stop_stock_.load(std::memory_order_acquire)) {
+        // Clear pending wake flag before inspecting any queue or hint so no
+        // writer signal between inspection and sem_wait() can ever be lost.
+        self->prefetch_wake_pending_.store(0u, std::memory_order_seq_cst);
+
         // 1. Service lock-free swap-cache run-ahead hints first (zero contention with demand reads).
         const bool demand_busy =
             self->swap_readers_.load(std::memory_order_acquire) != 0u ||
@@ -3184,10 +3781,11 @@ void* GuestMemory::PrefetchEntry(void* arg) {
             }
         }
 
-        // 2. Pop highest-priority predictive residency request (or sleep on prefetch_cv_).
+        // 2. Pop highest-priority predictive residency request (event-driven sem_wait when idle).
         const uint32_t max_units_now = HOT_PARAM(prefetch_max_units);
         const bool prefetch_allowed =
             self->prefetch_enabled_.load(std::memory_order_acquire) && (max_units_now > 0u);
+        const bool low_dm_cold = self->gameplay_cold_active_.load(std::memory_order_relaxed);
         PrefetchRequest req{};
         bool have_req = false;
         pthread_mutex_lock(&self->prefetch_mtx_);
@@ -3195,7 +3793,14 @@ void* GuestMemory::PrefetchEntry(void* arg) {
         if (prefetch_allowed && self->prefetch_q_count_ > 0u && !demand_busy) {
             size_t best = 0u;
             for (size_t i = 1u; i < self->prefetch_q_count_; ++i) {
-                if (self->prefetch_q_[i].priority < self->prefetch_q_[best].priority) {
+                const auto& cand = self->prefetch_q_[i];
+                const auto& cur = self->prefetch_q_[best];
+                const bool cand_res = (cand.flags & PrefetchRequest::kReserveOnly) != 0u;
+                const bool cur_res = (cur.flags & PrefetchRequest::kReserveOnly) != 0u;
+                if (low_dm_cold && cand_res != cur_res) {
+                    if (cand_res) best = i;
+                } else if (cand.priority < cur.priority ||
+                           (cand.priority == cur.priority && cand_res && !cur_res)) {
                     best = i;
                 }
             }
@@ -3204,20 +3809,41 @@ void* GuestMemory::PrefetchEntry(void* arg) {
             have_req = true;
         }
         if (!have_req && !self->stop_stock_.load(std::memory_order_acquire)) {
-            struct timespec ts{};
-            clock_gettime(CLOCK_REALTIME, &ts);
-            const bool fast_poll =
-                (self->packed_swap_units_.load(std::memory_order_relaxed) != 0u) ||
-                (self->stride_ring_pending_.load(std::memory_order_relaxed) != 0u) ||
-                (self->prefetch_q_count_ > 0u) || stride_polls;
-            if (stride_polls) --stride_polls;
-            const long wait_ns = fast_poll ? 1'000'000l : 20'000'000l;
-            ts.tv_nsec += wait_ns;
-            if (ts.tv_nsec >= 1'000'000'000l) {
-                ts.tv_sec += 1;
-                ts.tv_nsec -= 1'000'000'000l;
+            if (self->prefetch_sem_ready_.load(std::memory_order_acquire)) {
+                const bool wait_for_demand =
+                    demand_busy &&
+                    (self->prefetch_q_count_ > 0u ||
+                     self->stride_ring_pending_.load(std::memory_order_acquire) != 0u ||
+                     (self->swap_cache_ != nullptr &&
+                      self->swap_cache_->pending.load(std::memory_order_acquire) != 0u));
+                self->prefetch_waiting_demand_.store(wait_for_demand ? 1u : 0u, std::memory_order_relaxed);
+                pthread_mutex_unlock(&self->prefetch_mtx_);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+
+                const bool still_demand_busy =
+                    self->swap_readers_.load(std::memory_order_acquire) != 0u ||
+                    self->emergency_reclaim_waiters_.load(std::memory_order_acquire) != 0u ||
+                    self->fault_active_.load(std::memory_order_acquire) != 0u;
+                const bool woken_before_wait =
+                    self->stop_stock_.load(std::memory_order_acquire) ||
+                    self->prefetch_wake_pending_.load(std::memory_order_acquire) != 0u ||
+                    (wait_for_demand && !still_demand_busy);
+                if (!woken_before_wait) {
+                    struct timespec ts{};
+                    clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += 15'000'000l;
+                    if (ts.tv_nsec >= 1'000'000'000l) {
+                        ts.tv_sec += 1;
+                        ts.tv_nsec -= 1'000'000'000l;
+                    }
+                    while (sem_timedwait(&self->prefetch_sem_, &ts) != 0 && errno == EINTR) {
+                    }
+                }
+                self->prefetch_waiting_demand_.store(0u, std::memory_order_relaxed);
+                continue;
             }
-            (void)pthread_cond_timedwait(&self->prefetch_cv_, &self->prefetch_mtx_, &ts);
+            pthread_mutex_unlock(&self->prefetch_mtx_);
+            continue;
         }
         pthread_mutex_unlock(&self->prefetch_mtx_);
 
@@ -3246,8 +3872,7 @@ void* GuestMemory::PrefetchEntry(void* arg) {
             self->residency_.prefetch_preempted.fetch_add(1u, std::memory_order_relaxed);
             continue;
         }
-        if (req.flags & PrefetchRequest::kReserveOnly) stride_polls = 6;
-        for (uint16_t k = 0; k < req.unit_count; ++k) {
+        for (size_t k = 0; k < req.unit_count;) {
             if (self->stop_stock_.load(std::memory_order_acquire) ||
                 !self->prefetch_enabled_.load(std::memory_order_acquire) ||
                 HOT_PARAM(prefetch_max_units) == 0u ||
@@ -3260,7 +3885,8 @@ void* GuestMemory::PrefetchEntry(void* arg) {
                 self->fault_active_.load(std::memory_order_acquire) != 0u) {
                 self->residency_.prefetch_preempted.fetch_add(1u, std::memory_order_relaxed);
                 if (req.priority == 0u && k < req.unit_count) {
-                    (void)self->EnqueuePrefetchUnits(req.unit_begin + k, req.unit_count - k, 0u, req.epoch);
+                    (void)self->EnqueuePrefetchUnits(
+                        req.unit_begin + k, static_cast<size_t>(req.unit_count - k), 0u, req.epoch);
                 }
                 break;
             }
@@ -3269,7 +3895,9 @@ void* GuestMemory::PrefetchEntry(void* arg) {
                 self->residency_.prefetch_preempted.fetch_add(1u, std::memory_order_relaxed);
                 break;
             }
-            (void)self->PrefetchSingleUnit(req.unit_begin + k, req.epoch, reserve_only);
+            const size_t step = self->PrefetchUnitRun(
+                req.unit_begin + k, static_cast<size_t>(req.unit_count - k), req.epoch, reserve_only);
+            k += (step > 0u) ? step : 1u;
         }
     }
     return nullptr;
@@ -3278,7 +3906,9 @@ void* GuestMemory::PrefetchEntry(void* arg) {
 bool GuestMemory::ReadSwap(uint16_t block, size_t offset, uint8_t* dst, size_t size, bool lazy) {
     swap_readers_.fetch_add(1u, std::memory_order_acq_rel);
     const bool ok = ReadSwapRun(block, offset, dst, size, lazy);
-    swap_readers_.fetch_sub(1u, std::memory_order_release);
+    if (swap_readers_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        NotifyDemandQuiet();
+    }
     if (!ok) residency_.errors.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
@@ -3350,6 +3980,7 @@ bool GuestMemory::ReadSwapRun(uint16_t block, size_t offset, uint8_t* dst, size_
             const uint64_t pref_owner = cache->tags[block + n].load(std::memory_order_acquire) & SwapCache::kOwnerMask;
             if (is_comp_run ? (pref_owner == owner) : (pref_owner == owner + n)) {
                 cache->pending.store(static_cast<uint32_t>(block + n + 1), std::memory_order_release);
+                SignalPrefetch();
             }
         }
     }
@@ -3370,7 +4001,7 @@ bool GuestMemory::ReadSwapRun(uint16_t block, size_t offset, uint8_t* dst, size_
     }
     const uint64_t end = platform::NowNs();
     const uint64_t dt = end - start;
-    if (dt >= 20'000'000ull) NoteStorageLatency(end, dt);
+    if (dt >= 10'000'000ull) NoteStorageLatency(end, dt);
     if (background) {
         residency_.prefetch_ns.fetch_add(dt, std::memory_order_relaxed);
     } else {
@@ -3405,7 +4036,7 @@ bool GuestMemory::ReadSwapRun(uint16_t block, size_t offset, uint8_t* dst, size_
 }
 
 void GuestMemory::NoteStorageLatency(uint64_t end_ns, uint64_t duration_ns) {
-    if (duration_ns < 20'000'000ull) return;
+    if (duration_ns < 10'000'000ull) return;
     const uint64_t delay = duration_ns >= 100'000'000ull ? 1'000'000'000ull :
                            duration_ns >= 40'000'000ull ? 250'000'000ull : 40'000'000ull;
     UpdateMax(write_after_ns_, end_ns + delay);
@@ -3414,15 +4045,21 @@ void GuestMemory::NoteStorageLatency(uint64_t end_ns, uint64_t duration_ns) {
 
 bool GuestMemory::BackgroundWriteAllowed(uint64_t now_ns, uint64_t free_bytes,
                                          bool transition, bool gameplay) const {
+    const bool ext_wait = external_dm_waiters_.load(std::memory_order_relaxed) != 0u;
+    uint64_t cached_total = 0ull;
+    const bool large_dm_profile =
+        platform::GetCachedDmStats(nullptr, nullptr, &cached_total) && cached_total >= (6144ull << 20);
     // The SDK documents a finite fast-write burst shared across the whole title.
     // Count all attempts including cancelled snapshots; do not replenish per scene.
-    if (now_ns < write_after_ns_.load(std::memory_order_relaxed) ||
-        swap_readers_.load(std::memory_order_acquire) || host_io_active_.load(std::memory_order_acquire))
+    if ((!ext_wait && now_ns < write_after_ns_.load(std::memory_order_relaxed)) ||
+        (!ext_wait && swap_readers_.load(std::memory_order_acquire)) ||
+        (!ext_wait && !(large_dm_profile && free_bytes < (1792ull << 20)) &&
+         host_io_active_.load(std::memory_order_acquire) != 0u))
         return false;
     // Pause background swap writes briefly after a demand swap read so UFS vnode-lock
     // writeback never collides with active streaming read bursts (25 ms avoids starving Flex rotation).
     const uint64_t last_rd = last_swap_read_ns_.load(std::memory_order_relaxed);
-    if (last_rd != 0u && now_ns >= last_rd && now_ns - last_rd < 25'000'000ull)
+    if (!ext_wait && last_rd != 0u && now_ns >= last_rd && now_ns - last_rd < 25'000'000ull)
         return false;
     if (residency_.writes.load(std::memory_order_relaxed) >= kSpeculativeWriteLimit) {
         const uint64_t denied = platform::MemoryAccount::LastImageDenialNs();
@@ -3430,10 +4067,19 @@ bool GuestMemory::BackgroundWriteAllowed(uint64_t now_ns, uint64_t free_bytes,
     }
     // PS5 UFS fast-write burst stays <= 12 ms/batch up to ~32,000 x 64 KiB (2.0 GiB); crossing
     // 32,000 writes triggers 448 ms FreeBSD UFS bwillwrite() flushes and 208 ms demand read stalls.
-    // Pause speculative cold-maintenance writes at 30,500 while DM Free >= 1.5 GiB.
-    if (!transition && ColdReserve::StorageCapped(free_bytes, residency_.writes.load(std::memory_order_relaxed))) {
+    // Pause speculative writes at 30,500 while DM Free >= 1408 MiB, and allow gentle paced writes
+    // up to 64,000 below 1408 MiB on Fat/Slim/Pro (>= 6 GiB DM) when swap reads are quiet (>= 25 ms).
+    const uint64_t wcount = residency_.writes.load(std::memory_order_relaxed);
+    const bool writes_quiet =
+        !swap_readers_.load(std::memory_order_acquire) &&
+        (last_rd == 0u || now_ns < last_rd || now_ns - last_rd >= 25'000'000ull);
+    const bool storage_bypass_low =
+        large_dm_profile && free_bytes < (1024ull << 20) && wcount < 64000u && writes_quiet;
+    if (!ext_wait && !transition && !storage_bypass_low &&
+        ColdReserve::StorageCapped(free_bytes, wcount)) {
         return false;
     }
+    if (ext_wait) return true;
     // Storage writes use the lower pressure threshold even during memory-only reclamation.
     if (gameplay && !transition) {
         const uint64_t gameplay_low =
@@ -3513,9 +4159,9 @@ void GuestMemory::NoteCleanRoRead(uint64_t guest_va, size_t bytes, int src_fd, u
         return;
     }
     const uint64_t tag = (static_cast<uint64_t>(slot + 1) << 56) | src_off;
-    Hash128 h{};
+    PageCodec::Digest128 h{};
     if (bytes == kUnitSize) {
-        h = HashCleanRo64K(data);
+        h = PageCodec::Hash128(data);
     } else {
         if (!clean_ro_fragments_) return;
         auto& frag = clean_ro_fragments_[u % kFragmentSlots];
@@ -3528,7 +4174,7 @@ void GuestMemory::NoteCleanRoRead(uint64_t guest_va, size_t bytes, int src_fd, u
             frag.unit = u;
             frag.tag = tag;
             frag.next = 0;
-            frag.digest = {};
+            frag.digest.Reset();
         } else if (frag.unit != u || frag.tag != tag || frag.next != inner || serial != frag.last_write + 1) {
             if (frag.unit == u) frag.unit = kTotalUnits;
             frag.busy.clear(std::memory_order_release);
@@ -3593,7 +4239,26 @@ bool GuestMemory::ReadCleanRo(uint16_t fd_slot, uint64_t file_off, uint8_t* dst,
     return true;
 }
 
+bool GuestMemory::VerifyCleanRoUnit(size_t unit_index, const uint8_t* data) {
+    if (clean_ro_ == nullptr || unit_index >= kTotalUnits || data == nullptr) return true;
+    const CleanRoMeta meta = clean_ro_[unit_index];
+    if (meta.tag_off == 0ull) return true;
+    const PageCodec::Digest128 h = PageCodec::Hash128(data);
+    if (h.lo != meta.hash_lo || h.hi != meta.hash_hi) {
+        residency_.errors.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
 uint16_t GuestMemory::TryReuseSwap(size_t u, const uint8_t* src) {
+    if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+    const uint16_t res = TryReuseSwapLocked(u, src);
+    if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
+    return res;
+}
+
+uint16_t GuestMemory::TryReuseSwapLocked(size_t u, const uint8_t* src) {
     auto* cache = swap_cache_;
     if (!cache) return kFlexSlabMalloc;
     const uint16_t block = cache->by_owner[u % SwapCache::kLines];
@@ -3696,13 +4361,17 @@ void GuestMemory::GrowSwapPreallocStep(uint8_t* zero_chunk, size_t chunk_bytes) 
 
 bool GuestMemory::WriteSwap(uint16_t block, size_t u, const uint8_t* src) {
     const uint64_t start = platform::NowNs();
-    if (swap_cache_) swap_cache_->retired[block % SwapCache::kLines].tag = 0;
-    if (swap_fd_ < 0) {
+    if (swap_cache_ || swap_fd_ < 0) {
+        if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+        if (swap_cache_) swap_cache_->retired[block % SwapCache::kLines].tag = 0;
+        if (swap_fd_ < 0) {
 #ifdef MARIACHII_HOST_BUILD
-        swap_fd_ = memfd_create("mariachii_cold_swap", 0);
+            swap_fd_ = memfd_create("mariachii_cold_swap", 0);
 #else
-        swap_fd_ = open("/data/mariachii/cold_swap.bin", O_RDWR | O_CREAT, 0600);
+            swap_fd_ = open("/data/mariachii/cold_swap.bin", O_RDWR | O_CREAT, 0600);
 #endif
+        }
+        if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
     }
     const off_t off = static_cast<off_t>(block) * kUnitSize;
     size_t written = 0;
@@ -3724,7 +4393,8 @@ bool GuestMemory::WriteSwap(uint16_t block, size_t u, const uint8_t* src) {
     }
     if (swap_cache_) {
         const uint64_t owner = (u == kSwapCompUnitSentinel) ? SwapCache::kCompOwner : (u + 1u);
-        const uint64_t tag = (++swap_cache_->generation << 20) | owner;
+        const uint64_t gen = swap_cache_->generation.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const uint64_t tag = (gen << 20) | owner;
         swap_cache_->tags[block].store(tag, std::memory_order_release);
     }
     return true;
@@ -3734,17 +4404,21 @@ bool GuestMemory::WriteSwapRun(uint16_t start_block, const size_t* units, size_t
     if (count == 0u || !units || !src) return false;
     if (count == 1u) return WriteSwap(start_block, units[0], src);
     const uint64_t start = platform::NowNs();
-    if (swap_cache_) {
-        for (size_t i = 0; i < count; ++i) {
-            swap_cache_->retired[(start_block + i) % SwapCache::kLines].tag = 0;
+    if (swap_cache_ || swap_fd_ < 0) {
+        if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+        if (swap_cache_) {
+            for (size_t i = 0; i < count; ++i) {
+                swap_cache_->retired[(start_block + i) % SwapCache::kLines].tag = 0;
+            }
         }
-    }
-    if (swap_fd_ < 0) {
+        if (swap_fd_ < 0) {
 #ifdef MARIACHII_HOST_BUILD
-        swap_fd_ = memfd_create("mariachii_cold_swap", 0);
+            swap_fd_ = memfd_create("mariachii_cold_swap", 0);
 #else
-        swap_fd_ = open("/data/mariachii/cold_swap.bin", O_RDWR | O_CREAT, 0600);
+            swap_fd_ = open("/data/mariachii/cold_swap.bin", O_RDWR | O_CREAT, 0600);
 #endif
+        }
+        if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
     }
     const off_t off = static_cast<off_t>(start_block) * kUnitSize;
     const size_t total_bytes = count * kUnitSize;
@@ -3770,13 +4444,14 @@ bool GuestMemory::WriteSwapRun(uint16_t start_block, const size_t* units, size_t
     if (swap_cache_) {
         uint64_t comp_owner = SwapCache::kCompOwner;
         if (units[0] == kSwapCompUnitSentinel) {
-            uint32_t rid = (++swap_cache_->comp_run_id) & 0x7FFFFu;
-            if (rid == 0u || rid == 0x7FFFFu) rid = (swap_cache_->comp_run_id = 1u);
+            uint32_t rid = (swap_cache_->comp_run_id.fetch_add(1u, std::memory_order_relaxed) + 1u) & 0x7FFFFu;
+            if (rid == 0u || rid == 0x7FFFFu) rid = 1u;
             comp_owner = SwapCache::kCompOwnerBit | static_cast<uint64_t>(rid);
         }
         for (size_t i = 0; i < count; ++i) {
             const uint64_t owner = (units[i] == kSwapCompUnitSentinel) ? comp_owner : (units[i] + 1u);
-            const uint64_t tag = (++swap_cache_->generation << 20) | owner;
+            const uint64_t gen = swap_cache_->generation.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            const uint64_t tag = (gen << 20) | owner;
             swap_cache_->tags[start_block + i].store(tag, std::memory_order_release);
         }
     }
@@ -3784,6 +4459,13 @@ bool GuestMemory::WriteSwapRun(uint16_t start_block, const size_t* units, size_t
 }
 
 uint16_t GuestMemory::AllocSwapBlock() {
+    if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+    const uint16_t blk = AllocSwapBlockLocked();
+    if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
+    return blk;
+}
+
+uint16_t GuestMemory::AllocSwapBlockLocked() {
     const size_t prealloc_blks = swap_prealloc_blocks_.load(std::memory_order_relaxed);
     const size_t limit_blks =
         (swap_preallocated_.load(std::memory_order_relaxed) && prealloc_blks > 0u) ? prealloc_blks : kMaxSwapBlocks;
@@ -3802,8 +4484,22 @@ uint16_t GuestMemory::AllocSwapBlock() {
     return kFlexSlabMalloc;
 }
 
-uint16_t GuestMemory::AllocSwapRun(size_t count) {
-    if (count <= 1u) return AllocSwapBlock();
+uint16_t GuestMemory::AllocSwapRun(size_t count, const uint16_t* init_refcnts) {
+    if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+    const uint16_t blk = AllocSwapRunLocked(count, init_refcnts);
+    if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
+    return blk;
+}
+
+uint16_t GuestMemory::AllocSwapRunLocked(size_t count, const uint16_t* init_refcnts) {
+    if (count == 0u) return kFlexSlabMalloc;
+    if (count == 1u) {
+        const uint16_t blk = AllocSwapBlockLocked();
+        if (blk != kFlexSlabMalloc && init_refcnts != nullptr) {
+            swap_block_refcnt_[blk] = init_refcnts[0];
+        }
+        return blk;
+    }
     const size_t prealloc_blks = swap_prealloc_blocks_.load(std::memory_order_relaxed);
     const size_t limit_blks =
         (swap_preallocated_.load(std::memory_order_relaxed) && prealloc_blks > 0u) ? prealloc_blks : kMaxSwapBlocks;
@@ -3839,12 +4535,18 @@ uint16_t GuestMemory::AllocSwapRun(size_t count) {
     for (size_t i = 0; i < count; ++i) {
         const size_t idx = run_start + i;
         swap_block_used_[idx >> 6] |= (1ull << (idx & 63u));
-        swap_block_refcnt_[idx] = 1u;
+        swap_block_refcnt_[idx] = (init_refcnts != nullptr) ? init_refcnts[i] : 1u;
     }
     return static_cast<uint16_t>(run_start);
 }
 
 void GuestMemory::FreeSwapBlock(uint16_t blk) {
+    if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+    FreeSwapBlockLocked(blk);
+    if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
+}
+
+void GuestMemory::FreeSwapBlockLocked(uint16_t blk) {
     if (blk < kMaxSwapBlocks) {
         if (swap_block_refcnt_[blk] > 1u) {
             --swap_block_refcnt_[blk];
@@ -3866,12 +4568,18 @@ void GuestMemory::FreeSwapBlock(uint16_t blk) {
 }
 
 void GuestMemory::FreeSwapSlot(uint16_t blk, uint32_t size_word) {
-    FreeSwapBlock(blk);
+    if (mutexes_ready_) pthread_mutex_lock(&swap_alloc_mtx_);
+    FreeSwapSlotLocked(blk, size_word);
+    if (mutexes_ready_) pthread_mutex_unlock(&swap_alloc_mtx_);
+}
+
+void GuestMemory::FreeSwapSlotLocked(uint16_t blk, uint32_t size_word) {
+    FreeSwapBlockLocked(blk);
     if (IsSwapCompSize(size_word)) {
         const uint32_t off = SwapCompOffset(size_word);
         const uint32_t clen = SwapCompLen(size_word);
         if (off + clen > kUnitSize && static_cast<size_t>(blk) + 1u < kMaxSwapBlocks) {
-            FreeSwapBlock(static_cast<uint16_t>(blk + 1u));
+            FreeSwapBlockLocked(static_cast<uint16_t>(blk + 1u));
         }
     }
 }
@@ -3999,13 +4707,19 @@ void GuestMemory::BeginSceneTransitionReclaim() {
         if (lcount == 0 || lfirst + lcount > kTotalUnits) continue;
         size_t rel = 0;
         while (rel < lcount) {
-            pthread_mutex_lock(&park_io_mtx_);
-            packer_parking_.store(1u, std::memory_order_seq_cst);
-            if (host_io_active_.load(std::memory_order_seq_cst)) {
+            bool slice_ready = false;
+            for (int io_wait = 0; io_wait < 200 && !stop_stock_.load(std::memory_order_acquire); ++io_wait) {
+                pthread_mutex_lock(&park_io_mtx_);
+                packer_parking_.store(1u, std::memory_order_seq_cst);
+                if (!host_io_active_.load(std::memory_order_seq_cst)) {
+                    slice_ready = true;
+                    break;
+                }
                 packer_parking_.store(0u, std::memory_order_release);
                 pthread_mutex_unlock(&park_io_mtx_);
-                break;
+                usleep(500);
             }
+            if (!slice_ready) break;
             const size_t slice_end = (lcount - rel > 512u) ? (rel + 512u) : lcount;
             while (rel < slice_end) {
                 const size_t u0 = lfirst + rel;
@@ -4077,6 +4791,11 @@ void GuestMemory::BeginSceneTransitionReclaim() {
     while (PopStockUnit(&sphys)) {
         FreePhys64K(sphys);
     }
+    if (pack_thread_running_ && packer_mode_.load(std::memory_order_acquire) != 2u) {
+        ArmBurstWork(/*is_transition=*/true, /*is_ext_dm=*/false, /*force_new=*/true);
+        transition_reset_cursor_.store(0u, std::memory_order_release);
+        WakeBurstHelpers();
+    }
     platform::Log("memory: scene-transition reclaim armed (batch-parked %zu units = %.0f MiB, expired %zu cooldowns, epoch=%u)",
                   batch_parked, static_cast<double>(batch_parked) / 16.0, expired_cd, trans_sec);
 }
@@ -4086,17 +4805,26 @@ void GuestMemory::EndSceneTransitionReclaim() {
         for (int w = 0; w < 80 &&
                         transition_pass_done_.load(std::memory_order_acquire) == 0u &&
                         pack_thread_running_ &&
+                        packer_mode_.load(std::memory_order_acquire) != 2u &&
                         !stop_stock_.load(std::memory_order_acquire); ++w) {
             usleep(1000);
         }
+        transition_pass_done_.store(1u, std::memory_order_release);
+        DrainBurstWorkers();
         if (dm_free_subunits_.load(std::memory_order_relaxed) >= 32u) {
             (void)CompactNearlyEmptyDmBlocks(256u, true, true);
         }
-        if (dm_free_subunits_.load(std::memory_order_relaxed) > 256u) {
-            (void)ReleaseTrappedDmSubunits(8192u, 256u);
+        uint64_t end_dm_free = UINT64_MAX;
+        const bool fat_or_tight =
+            (platform::GetCachedDmStats(&end_dm_free) && end_dm_free < (2048ull << 20)) ||
+            dm_blocks_live_.load(std::memory_order_relaxed) >= 1280u;
+        const size_t keep_subs = fat_or_tight ? 64u : 256u;
+        if (dm_free_subunits_.load(std::memory_order_relaxed) > keep_subs) {
+            (void)ReleaseTrappedDmSubunits(8192u, keep_subs);
         }
     }
     if (scene_transition_reclaim_.exchange(0u, std::memory_order_acq_rel) != 0u) {
+        DrainBurstWorkers();
         const uint64_t end_ns = platform::NowNs();
         const uint32_t end_sec = static_cast<uint32_t>(
             (end_ns > launch_ns_ ? (end_ns - launch_ns_) : 0ull) / 1'000'000'000ull) + 1u;
@@ -4119,6 +4847,100 @@ void GuestMemory::EndSceneTransitionReclaim() {
     }
 }
 
+bool GuestMemory::ReclaimForExternalDm(size_t min_free_bytes, size_t min_largest_bytes) {
+    if (!initialized_ || stop_stock_.load(std::memory_order_acquire)) return false;
+    struct ps5_memory_stats ms {};
+    bool have_ms = ps5_memory_query(&ms);
+    if (have_ms) {
+        platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
+        if (ms.free_bytes >= min_free_bytes && ms.largest_bytes >= min_largest_bytes) {
+            return true;
+        }
+    }
+    const uint64_t initial_free = have_ms ? ms.free_bytes : 0ull;
+    const uint64_t initial_largest = have_ms ? ms.largest_bytes : 0ull;
+    struct ExtGuard {
+        GuestMemory* self;
+        explicit ExtGuard(GuestMemory* s) : self(s) { self->BeginExternalDmWait(); }
+        ~ExtGuard() {
+            self->EndExternalDmWait();
+            if (!self->IsBurstEligible()) {
+                self->DrainBurstWorkers();
+            }
+        }
+    } guard(this);
+    {
+        // Immediately return pre-allocated zero stock units above the minimal rescue floor
+        // so Mesa heap_pw / Vulkan allocations get instant DM relief without waiting on PackWorkerLoop.
+        const size_t keep_stock = (have_ms && ms.free_bytes < (256ull << 20)) ? 0u : kStockChunkUnits;
+        int64_t sphys = -1;
+        while (StockCount() > keep_stock && PopStockUnit(&sphys)) {
+            FreePhys64K(sphys);
+        }
+    }
+    if (!pack_thread_running_) {
+        int64_t sphys = -1;
+        while (PopStockUnit(&sphys)) {
+            FreePhys64K(sphys);
+        }
+        (void)CompactNearlyEmptyDmBlocks(32u, false, true);
+        (void)ReleaseTrappedDmSubunits(8192u, 0u);
+        have_ms = ps5_memory_query(&ms);
+        if (have_ms) {
+            platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
+        }
+        return have_ms && ((ms.free_bytes >= min_free_bytes && ms.largest_bytes >= min_largest_bytes) ||
+                           ms.largest_bytes >= min_largest_bytes ||
+                           ms.free_bytes > initial_free);
+    }
+    if (packer_mode_.load(std::memory_order_acquire) != 2u) {
+        ArmBurstWork(/*is_transition=*/false, /*is_ext_dm=*/true);
+        WakeBurstHelpers();
+    }
+    const uint64_t start_ns = platform::NowNs();
+    uint64_t progress_ns = start_ns;
+    constexpr uint64_t kStallWaitNs = 100'000'000ull;
+    constexpr uint64_t kMaxWaitNs = 600'000'000ull;
+    uint64_t last_free = initial_free;
+    uint64_t last_largest = initial_largest;
+    uint64_t last_packed = total_packed_units_.load(std::memory_order_relaxed);
+    uint64_t last_compacted = compacted_blocks_.load(std::memory_order_relaxed);
+    bool met = false;
+    while (!stop_stock_.load(std::memory_order_acquire)) {
+        usleep(1000);
+        const uint64_t now_ns = platform::NowNs();
+        have_ms = ps5_memory_query(&ms);
+        if (have_ms) {
+            platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
+            if (ms.free_bytes >= min_free_bytes && ms.largest_bytes >= min_largest_bytes) {
+                met = true;
+                break;
+            }
+            const uint64_t cur_packed = total_packed_units_.load(std::memory_order_relaxed);
+            const uint64_t cur_compacted = compacted_blocks_.load(std::memory_order_relaxed);
+            if (ms.free_bytes > last_free || ms.largest_bytes > last_largest ||
+                cur_packed != last_packed || cur_compacted != last_compacted) {
+                if (ms.free_bytes > last_free) last_free = ms.free_bytes;
+                if (ms.largest_bytes > last_largest) last_largest = ms.largest_bytes;
+                last_packed = cur_packed;
+                last_compacted = cur_compacted;
+                progress_ns = now_ns;
+            }
+        }
+        if (now_ns - progress_ns >= kStallWaitNs || now_ns - start_ns >= kMaxWaitNs) break;
+    }
+    const bool ok = met || (have_ms && (ms.largest_bytes >= min_largest_bytes || ms.free_bytes > initial_free));
+    const double dt_ms = static_cast<double>(platform::NowNs() - start_ns) / 1'000'000.0;
+    platform::Log("memory: ext_reclaim req_free=%zuMiB req_largest=%zuMiB init_free=%lluMiB init_largest=%lluMiB -> free=%lluMiB largest=%lluMiB dt_ms=%.1f ok=%d",
+                  min_free_bytes >> 20, min_largest_bytes >> 20,
+                  static_cast<unsigned long long>(initial_free >> 20),
+                  static_cast<unsigned long long>(initial_largest >> 20),
+                  static_cast<unsigned long long>(have_ms ? (ms.free_bytes >> 20) : 0ull),
+                  static_cast<unsigned long long>(have_ms ? (ms.largest_bytes >> 20) : 0ull),
+                  dt_ms, ok ? 1 : 0);
+    return ok;
+}
+
 #ifndef MARIACHII_PUBLIC_BUILD
 GuestMemory::ColdInventory GuestMemory::CountColdUnits(uint32_t now_sec) const {
     ColdInventory result{};
@@ -4128,15 +4950,19 @@ GuestMemory::ColdInventory GuestMemory::CountColdUnits(uint32_t now_sec) const {
         const auto w = unit_table_[u].load(std::memory_order_relaxed);
         const auto state = static_cast<UnitState>(w & kStateMask);
         if (state == UnitState::Warm) ++result.mapped;
+        if (state == UnitState::Packed && (w & kReserveRamBit)) ++result.reserve_live;
         if (state != UnitState::Parked) continue;
         ++result.parked;
         if ((w & (kBusyBit | kSnapshotBit)) || IsUnitPinned(u) ||
-            !ColdReserve::Eligible(now_sec, park_sec_[u].load(std::memory_order_relaxed),
-                                   history_[u].no_swap_until.load(std::memory_order_relaxed))) {
+            now_sec < history_[u].no_swap_until.load(std::memory_order_relaxed)) {
             ++result.protected_units;
             continue;
         }
         if (IsUnitCleanRo(u)) ++result.file_hints;
+        if (!ColdReserve::Eligible(now_sec, park_sec_[u].load(std::memory_order_relaxed), 0)) {
+            ++result.too_recent;
+            continue;
+        }
         if (IsUnitIncompressible(u) ||
             (large_payload_bits_[u >> 6].load(std::memory_order_relaxed) & (1ull << (u & 63))))
             ++result.poor_fit;
@@ -4153,33 +4979,30 @@ void GuestMemory::LogResidency() {
         return static_cast<unsigned long long>(v.load(std::memory_order_relaxed));
     };
     auto ms = [&](const std::atomic<uint64_t>& v) { return static_cast<double>(count(v)) / 1e6; };
-    // Packer thread only (or after join). Counts include slots awaiting retirement.
     uint64_t payload = 0, holes = 0;
     uint32_t fragmented = 0;
+    size_t slab_cnt_snap = 0;
+    if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
     for (const auto& sl : flex_slabs_) {
         payload += sl.pool.PayloadBytes();
         holes += sl.pool.FreeBytes();
         fragmented += sl.pool.Fragmented();
     }
-    const uint64_t metadata = flex_slab_count_ * PackedSlab::kMetadata;
-    const uint64_t allocated = flex_slab_count_ * kFlexPackSlabBytes;
-#ifndef MARIACHII_PUBLIC_BUILD
-    const uint64_t now = platform::NowNs();
-    const auto inventory = CountColdUnits(static_cast<uint32_t>(
-        (now > launch_ns_ ? now - launch_ns_ : 0ull) / 1'000'000'000ull) + 1u);
-    platform::Log("memory: 64k units mapped=%u parked=%u protected=%u poor_fit=%u candidates=%u file_hints=%u",
-                  inventory.mapped, inventory.parked, inventory.protected_units, inventory.poor_fit,
-                  inventory.candidates, inventory.file_hints);
-#endif
+    slab_cnt_snap = flex_slab_count_;
+    if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+    const uint64_t metadata = slab_cnt_snap * PackedSlab::kMetadata;
+    const uint64_t allocated = slab_cnt_snap * kFlexPackSlabBytes;
     platform::Log("memory: file backing full=%llu split=%llu no_source_kib=%llu gaps=%llu unavailable=%llu(nl=%llu fd=%llu st=%llu sb=%llu) changed=%llu",
                   count(r.ro_full), count(r.ro_split), count(r.ro_no_source) >> 10, count(r.ro_gaps),
-                  count(r.ro_unavailable), count(r.ro_no_lazy), count(r.ro_bad_fd),
-                  count(r.ro_bad_state), count(r.ro_stage_busy), count(r.ro_changed));
+                  count(r.ro_unavailable), count(r.ro_no_lazy), count(r.ro_bad_fd), count(r.ro_bad_state), count(r.ro_stage_busy),
+                  count(r.ro_changed));
     platform::Log("memory: packed slabs=%zu KiB payload=%zu rounding=%zu metadata=%zu holes=%zu fragmented=%u gathered=%llu",
                   allocated >> 10, payload >> 10, (allocated - payload - holes - metadata) >> 10,
                   metadata >> 10, holes >> 10, fragmented, count(r.gathered));
-    platform::Log("memory: idle reserve packed=%llu restored_on_demand=%llu relocated=%llu empty_dm_released_mib=%llu",
-                  count(r.reserve_units), count(r.reserve_faults), count(r.ram_relocated), count(r.ram_returned) >> 20);
+    platform::Log("memory: idle reserve packed=%llu restored_on_demand=%llu relocated=%llu empty_dm_released_mib=%llu | "
+                  "ksm hits=%llu saved_kib=%llu coll=%llu burst=%llu",
+                  count(r.reserve_units), count(r.reserve_faults), count(r.ram_relocated), count(r.ram_returned) >> 20,
+                  count(r.ksm_hits), count(r.ksm_saved_bytes) >> 10, count(r.ksm_collisions), count(r.burst_packed_units));
     platform::Log("memory: pressure cumulative shortages=%llu emergency_packed=%llu emergency_spills=%llu "
                   "released64k=%llu remap_errors=%llu | standalone64k=%u flex_slabs=%llu MiB "
                   "reused=%llu image_spills=%llu backoffs=%llu",
@@ -4209,50 +5032,96 @@ void GuestMemory::LogResidency() {
 
 // Only the packer allocates or reclaims these chains. Readers hold their
 // unit lock and retire a slot without releasing the bytes themselves.
-size_t GuestMemory::CompactPackedDm(uint8_t* scratch, const LazyRangeSnap* ranges, size_t count, size_t limit) {
-    if (!scratch || !ranges || !count || !limit || !packed_dm_bytes_.load(std::memory_order_relaxed)) return 0;
+size_t GuestMemory::CompactPackedDm(uint8_t* scratch, const LazyRangeSnap* ranges, size_t count, size_t limit,
+                                    bool returning, bool compact_flex) {
+    if (!scratch || !ranges || !count || !limit) return 0;
+    if (!compact_flex && !packed_dm_bytes_.load(std::memory_order_relaxed)) return 0;
+    if (compact_flex && !flex_slab_bytes_.load(std::memory_order_relaxed)) return 0;
     constexpr uint32_t capacity = PackedSlab::kCapacity * PackedSlab::kChunk;
     size_t from = kMaxFlexPackSlabs, to = kMaxFlexPackSlabs;
-    uint32_t space = capacity / 2;
+    uint32_t space = returning ? capacity / 2 : capacity / 8;
+    constexpr uint32_t tail = PackedSlab::kMaxPayload - PackedSlab::kChunk;
+    uint64_t room = 0;
+    bool to_direct = true;
+    uint32_t needed = 0;
+    if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
     for (size_t i = 0; i < kMaxFlexPackSlabs; ++i) {
         const auto& sl = flex_slabs_[i];
-        if (!sl.pool.Base() || (sl.dm_phys < 0 && !sl.dm_sub_count) || sl.pool.Empty()) continue;
+        const bool is_dm_slab = sl.dm_phys >= 0 || sl.dm_sub_count;
+        if (!sl.pool.Base() || sl.pool.Empty()) continue;
+        if (compact_flex ? is_dm_slab : !is_dm_slab) continue;
         if (sl.pool.FreeBytes() >= space) {
             from = i;
             space = sl.pool.FreeBytes();
         }
     }
-    if (from == kMaxFlexPackSlabs) return 0;
-    // Require room for the entire source. Move into existing holes only,
-    // preferring Flex and then the fullest compatible direct slab.
-    bool to_direct = true;
-    for (size_t i = 0; i < kMaxFlexPackSlabs; ++i) {
-        const auto& sl = flex_slabs_[i];
-        if (i == from || !sl.pool.Base() || sl.pool.FreeBytes() < capacity - space) continue;
-        const bool direct = sl.dm_phys >= 0 || sl.dm_sub_count;
-        if (direct && (sl.pool.Empty() || !to_direct)) continue;
-        if (to != kMaxFlexPackSlabs && direct == to_direct &&
-            sl.pool.FreeBytes() >= flex_slabs_[to].pool.FreeBytes()) continue;
-        to = i;
-        to_direct = direct;
+    if (from != kMaxFlexPackSlabs) {
+        needed = capacity - space;
+        for (size_t i = 0; i < kMaxFlexPackSlabs; ++i) {
+            const auto& sl = flex_slabs_[i];
+            if (i == from || !sl.pool.Base()) continue;
+            const bool direct = sl.dm_phys >= 0 || sl.dm_sub_count;
+            if (compact_flex && direct) continue;
+            if (direct && sl.pool.Empty()) continue;
+            const uint32_t free = sl.pool.FreeBytes();
+            if (free > tail) room += free - tail;
+            if (free < needed || (direct && !to_direct)) continue;
+            if (to != kMaxFlexPackSlabs && direct == to_direct &&
+                free >= flex_slabs_[to].pool.FreeBytes()) continue;
+            to = i;
+            to_direct = direct;
+        }
     }
-    if (to == kMaxFlexPackSlabs) return 0;
-    auto& dest = flex_slabs_[to].pool;
+    if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+    if (from == kMaxFlexPackSlabs) return 0;
+    if (to == kMaxFlexPackSlabs && room < needed) return 0;
+    size_t cursor = 0;
+    auto select_destination_locked = [&](uint32_t size) {
+        if (to != kMaxFlexPackSlabs && flex_slabs_[to].pool.Base() &&
+            flex_slabs_[to].pool.FreeBytes() >= size) return true;
+        const size_t max_scans = compact_flex ? kMaxFlexPackSlabs : (2 * kMaxFlexPackSlabs);
+        while (cursor < max_scans) {
+            const bool want_direct = cursor >= kMaxFlexPackSlabs;
+            const size_t i = cursor++ % kMaxFlexPackSlabs;
+            const auto& sl = flex_slabs_[i];
+            if (i == from || !sl.pool.Base() || sl.pool.FreeBytes() < size) continue;
+            const bool direct = sl.dm_phys >= 0 || sl.dm_sub_count;
+            if (direct != want_direct || (direct && sl.pool.Empty())) continue;
+            to = i;
+            return true;
+        }
+        return false;
+    };
     const auto busy = [&] {
-        return host_io_active_.load(std::memory_order_acquire) ||
-               fault_active_.load(std::memory_order_relaxed) ||
+        return (!compact_flex && host_io_active_.load(std::memory_order_acquire)) ||
+               (!returning && fault_active_.load(std::memory_order_relaxed)) ||
                swap_readers_.load(std::memory_order_acquire) ||
                emergency_reclaim_waiters_.load(std::memory_order_acquire) ||
                external_dm_waiters_.load(std::memory_order_acquire) ||
-               scene_transition_reclaim_.load(std::memory_order_acquire);
+               (!compact_flex && scene_transition_reclaim_.load(std::memory_order_acquire));
     };
     size_t moved = 0;
     for (size_t i = 0; i < count; ++i) {
         const auto& r = ranges[i];
         if (r.first_unit >= kTotalUnits || r.count > kTotalUnits - r.first_unit) continue;
         for (size_t n = 0; n < r.count; ++n) {
-            if ((n & 255u) == 0 && busy()) return moved;
             const size_t u = r.first_unit + n;
+            const size_t offset = u % PackedSlab::kGroupUnits;
+            if (!n || !offset) {
+                if (busy()) return moved;
+                const bool from_ksm_shared = slab_ksm_shared_[from].load(std::memory_order_acquire);
+                if (!from_ksm_shared) {
+                    if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+                    const bool from_alive = (flex_slabs_[from].pool.Base() != nullptr);
+                    const bool may_contain = from_alive && flex_slabs_[from].pool.MayContain(u);
+                    if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+                    if (!from_alive) return moved;
+                    if (!may_contain) {
+                        n += PackedSlab::kGroupUnits - 1 - offset;
+                        continue;
+                    }
+                }
+            }
             const uint64_t w = unit_table_[u].load(std::memory_order_acquire);
             const size_t slot = w >> kPhysShift;
             if ((w & (kStateMask | kBusyBit | kSnapshotBit)) != static_cast<uint64_t>(UnitState::Packed) ||
@@ -4261,29 +5130,91 @@ size_t GuestMemory::CompactPackedDm(uint8_t* scratch, const LazyRangeSnap* range
             if (ps.slab_idx != from || !ps.size || ps.size > PackedSlab::kMaxPayload ||
                 ps.state.load(std::memory_order_acquire) != 1 || IsUnitPinned(u)) continue;
             if (busy()) return moved;
-            // Copy outside the unit lock. If a reader took ownership,
-            // discard the unpublished copy and leave retirement to the packer.
-            const auto* src = PackedSource(ps, scratch, kUnitSize);
-            auto* copy = src ? dest.Store(src, ps.size) : nullptr;
-            if (!copy) return moved;
+
+            bool frozen_ok = false;
+            uint64_t freeze_expected = 0ull;
+            uint64_t freeze_val = 0ull;
+            if (slot_meta_ != nullptr) {
+                const uint64_t m = slot_meta_[slot].load(std::memory_order_acquire);
+                const uint64_t ref = m & kSlotMetaRefMask;
+                if (((m & kSlotMetaFrozenBit) == 0ull && ref <= 1ull) ||
+                    ((m & kSlotMetaFrozenBit) != 0ull && ref == 0ull)) {
+                    freeze_expected = m & ~kSlotMetaFrozenBit;
+                    freeze_val = m | kSlotMetaFrozenBit;
+                    uint64_t fexp = m;
+                    frozen_ok = slot_meta_[slot].compare_exchange_strong(
+                        fexp, freeze_val,
+                        std::memory_order_acq_rel, std::memory_order_acquire);
+                }
+            } else {
+                frozen_ok = true;
+            }
+            if (!frozen_ok) continue;
+
+            auto unfreeze_slot = [&]() {
+                if (slot_meta_ != nullptr) {
+                    uint64_t exp = freeze_val;
+                    (void)slot_meta_[slot].compare_exchange_strong(
+                        exp, freeze_expected, std::memory_order_acq_rel, std::memory_order_acquire);
+                }
+            };
+            const uint32_t ps_size = ps.size;
+            if (ps.state.load(std::memory_order_acquire) != 1 || ps.slab_idx != from ||
+                ps_size == 0u || ps_size > PackedSlab::kMaxPayload) {
+                unfreeze_slot();
+                continue;
+            }
+            // Read outside flex_alloc_mtx_ & unit lock; slot is frozen & pinned.
+            const auto* src_p = PackedSource(ps, scratch, kUnitSize);
+            if (!src_p) {
+                unfreeze_slot();
+                return moved;
+            }
+            uint8_t* copy = nullptr;
+            uint16_t dest_slab_idx = kFlexSlabMalloc;
+            if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+            const bool have_dest = !busy() && select_destination_locked(ps_size);
+            if (have_dest) {
+                dest_slab_idx = static_cast<uint16_t>(to);
+                copy = flex_slabs_[to].pool.Store(src_p, ps_size, u);
+            }
+            if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+            if (!copy) {
+                unfreeze_slot();
+                return moved;
+            }
             uint64_t expected = w;
             if (!unit_table_[u].compare_exchange_strong(expected, w | kBusyBit,
                                                         std::memory_order_acquire, std::memory_order_relaxed)) {
-                dest.Release(copy, ps.size);
+                if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+                if (flex_slabs_[dest_slab_idx].pool.Base()) {
+                    flex_slabs_[dest_slab_idx].pool.Release(copy, ps_size);
+                }
+                if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+                unfreeze_slot();
                 continue;
             }
             if (IsUnitPinned(u) || ps.state.load(std::memory_order_relaxed) != 1) {
                 UnlockUnit(u, w);
-                dest.Release(copy, ps.size);
+                if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+                if (flex_slabs_[dest_slab_idx].pool.Base()) {
+                    flex_slabs_[dest_slab_idx].pool.Release(copy, ps_size);
+                }
+                if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+                unfreeze_slot();
                 continue;
             }
             auto* old = ps.data;
             ps.data = copy;
-            ps.slab_idx = static_cast<uint16_t>(to);
+            ps.slab_idx = dest_slab_idx;
             UnlockUnit(u, w);
-            FlexPackFree(old, static_cast<uint16_t>(from), ps.size);
+            unfreeze_slot();
+            if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+            FlexPackFreeLocked(old, static_cast<uint16_t>(from), ps_size);
+            const bool from_empty = !flex_slabs_[from].pool.Base();
+            if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
             ++moved;
-            if (!flex_slabs_[from].pool.Base() || moved == limit) return moved;
+            if (from_empty || moved == limit) return moved;
         }
     }
     return moved;
@@ -4294,7 +5225,8 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
                                             const LazyRangeSnap* ranges, size_t range_cnt,
                                             uint32_t cur_now_sec, uint64_t dm_free_bytes,
                                             size_t max_slabs, size_t max_units, bool pace_sleep,
-                                            bool allow_flex_rotate, bool gameplay) {
+                                            bool allow_flex_rotate, bool gameplay,
+                                            bool urgent_flex) {
     (void)dctx_ptr;
     if (!gather_tmp || !comp_tmp || !swap_batch_buf || !ranges || range_cnt == 0u ||
         max_batch == 0u || max_slabs == 0u || max_units == 0u ||
@@ -4302,23 +5234,49 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
         return 0u;
     }
     // slab_kind: 0 = skip, 1 = Direct Memory slab (always drained first),
-    // 2 = old Flexible Memory slab (>= 25s old, rotated to compressed swap when Flex headroom is low
-    //     so swap-protected pages can compress into zero-DM Flex RAM instead of staying uncompressed).
+    // 2 = old Flexible Memory slab (rotated to compressed swap when Flex headroom is low
+    //     so swap-protected pages can compress into zero-DM Flex RAM instead of staying uncompressed,
+    //     or drained urgently after 2s whenever flex drops below 112 MiB).
+    const bool start_bg_allowed = BackgroundWriteAllowed(platform::NowNs(), dm_free_bytes, false, gameplay);
+    const bool flex_bypass_budget =
+        urgent_flex && (residency_.writes.load(std::memory_order_relaxed) < kSpeculativeWriteLimit);
+    size_t cur_flex_avail = 0u;
+    (void)sceKernelAvailableFlexibleMemorySize(&cur_flex_avail);
+    const bool urgent_flex_force =
+        urgent_flex &&
+        (cur_flex_avail < (128ull << 20) || flex_slab_bytes_.load(std::memory_order_relaxed) >= (48ull << 20));
+    const bool oom_low_dm =
+        (external_dm_waiters_.load(std::memory_order_relaxed) != 0u) && dm_free_bytes < (128ull << 20);
+    const uint32_t drain_tr_sec = transition_start_sec_.load(std::memory_order_relaxed);
+    auto swap_protected_unit = [&](size_t uid) -> bool {
+        if (history_[uid].no_swap_until.load(std::memory_order_relaxed) <= cur_now_sec) return false;
+        if (!oom_low_dm) return true;
+        const uint32_t ts = history_[uid].touch_sec.load(std::memory_order_relaxed);
+        return ts > drain_tr_sec && cur_now_sec < ts + 20u;
+    };
     uint8_t slab_kind[kMaxFlexPackSlabs]{};
+    uint32_t slab_created_sec[kMaxFlexPackSlabs]{};
     bool any_cand_slab = false;
+    if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
     for (size_t i = 0; i < kMaxFlexPackSlabs; ++i) {
         const auto& sl = flex_slabs_[i];
         if (!sl.pool.Base()) continue;
+        slab_created_sec[i] = sl.created_sec;
         const bool is_dm = (sl.dm_phys >= 0 || sl.dm_sub_count > 0u);
         if (is_dm) {
-            slab_kind[i] = 1u;
-            any_cand_slab = true;
+            if (start_bg_allowed) {
+                slab_kind[i] = 1u;
+                any_cand_slab = true;
+            }
         } else if (allow_flex_rotate &&
-                   sl.created_sec + ((dm_free_bytes < (gameplay ? kGameplayColdWater : (5120ull << 20))) ? 15u : 20u) <= cur_now_sec) {
+                   (flex_bypass_budget ||
+                    (start_bg_allowed &&
+                     sl.created_sec + ((dm_free_bytes < (gameplay ? kGameplayColdWater : (5120ull << 20))) ? 15u : 20u) <= cur_now_sec))) {
             slab_kind[i] = 2u;
             any_cand_slab = true;
         }
     }
+    if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
     if (!any_cand_slab) return 0u;
 
     // Fast read-only pre-scan: identify slabs that actually have swap-eligible payloads and
@@ -4339,7 +5297,8 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
             const uint32_t csz = packed_slots_[sidx].size;
             if (csz == 0u || IsAnySwapSize(csz) || csz > PackedSlab::kMaxPayload ||
                 si >= kMaxFlexPackSlabs || slab_kind[si] == 0u) continue;
-            if (history_[u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec) {
+            const bool bypass_no_swap = urgent_flex_force && (slab_kind[si] == 2u);
+            if (IsUnitPinned(u) || (!bypass_no_swap && swap_protected_unit(u))) {
                 ++slab_blocked_cnt[si];
             } else {
                 slab_elig_bytes[si] += csz;
@@ -4359,12 +5318,16 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
         if (slab_kind[i] == 0u || slab_elig_bytes[i] == 0u) continue;
         cands[cand_cnt++] = {
             static_cast<uint16_t>(i), slab_kind[i], slab_blocked_cnt[i],
-            flex_slabs_[i].created_sec, slab_elig_bytes[i]
+            slab_created_sec[i], slab_elig_bytes[i]
         };
     }
     if (cand_cnt == 0u) return 0u;
-    std::sort(cands, cands + cand_cnt, [](const DmSlabCand& a, const DmSlabCand& b) {
-        if (a.kind != b.kind) return a.kind < b.kind; // DM slabs (1) strictly before Flex slabs (2)
+    std::sort(cands, cands + cand_cnt, [urgent_flex](const DmSlabCand& a, const DmSlabCand& b) {
+        if (a.kind != b.kind) {
+            // Under urgent Flex pressure, drain Flex slabs (2) before tiny/pinned DM slabs (1);
+            // otherwise always drain Direct Memory slabs (1) first.
+            return urgent_flex ? (a.kind > b.kind) : (a.kind < b.kind);
+        }
         const bool a_clean = (a.blocked == 0u);
         const bool b_clean = (b.blocked == 0u);
         if (a_clean != b_clean) return a_clean;
@@ -4373,13 +5336,12 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
         return a.idx < b.idx;
     });
     uint8_t target_slab[kMaxFlexPackSlabs]{};
-    // Focus strictly on cands[0].kind (DM slabs first; only Flex slabs when no drainable DM
-    // slab exists) and limit to a small focused batch so each targeted slab empties completely
-    // and immediately returns contiguous 2 MiB DM/Flex memory instead of scattering holes.
+    // Focus strictly on cands[0].kind unless urgent_flex needs both Flex slabs and any DM slabs
+    // cleared without a tiny DM slab blocking all Flex slabs from draining.
     const uint8_t focus_kind = cands[0].kind;
     size_t picked = 0u;
     for (size_t i = 0; i < cand_cnt && picked < max_slabs; ++i) {
-        if (cands[i].kind != focus_kind) break;
+        if (!urgent_flex && cands[i].kind != focus_kind) break;
         target_slab[cands[i].idx] = 1u;
         ++picked;
     }
@@ -4396,6 +5358,9 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
         uint32_t old_sz = 0;
         uint8_t blk_idx = 0;
         uint32_t off = 0;
+        bool is_flex = false;
+        uint64_t freeze_expected = 0ull;
+        uint64_t freeze_val = 0ull;
     };
     const bool high_writes = residency_.writes.load(std::memory_order_relaxed) >= 20000u;
     const size_t eff_bcap = (pace_sleep && high_writes && bcap > 4u) ? 4u : bcap;
@@ -4407,12 +5372,16 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
     size_t drained = 0u;
     size_t blocks_flushed = 0u;
 
+    uint64_t drain_total_dm = 0ull;
+    const bool drain_large_dm =
+        platform::GetCachedDmStats(nullptr, nullptr, &drain_total_dm) && drain_total_dm >= (6144ull << 20);
     auto interrupted = [&]() -> bool {
         return stop_stock_.load(std::memory_order_acquire) ||
-               emergency_reclaim_waiters_.load(std::memory_order_acquire) != 0u ||
-               external_dm_waiters_.load(std::memory_order_acquire) != 0u ||
-               scene_transition_reclaim_.load(std::memory_order_acquire) != 0u ||
-               host_io_active_.load(std::memory_order_acquire) != 0u;
+               (!urgent_flex && emergency_reclaim_waiters_.load(std::memory_order_acquire) != 0u) ||
+               (!urgent_flex && external_dm_waiters_.load(std::memory_order_acquire) != 0u) ||
+               (!urgent_flex && scene_transition_reclaim_.load(std::memory_order_acquire) != 0u) ||
+               (!urgent_flex && !(drain_large_dm && dm_free_bytes < (1792ull << 20)) &&
+                host_io_active_.load(std::memory_order_acquire) != 0u);
     };
 
     auto flush_batch = [&]() {
@@ -4439,22 +5408,23 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
             if (it.off + it.old_sz > kUnitSize) ++blk_items[it.blk_idx + 1u];
         }
         if (!abort_all) {
-            run_blk = AllocSwapRun(nblks);
+            run_blk = AllocSwapRun(nblks, blk_items);
             if (run_blk != kFlexSlabMalloc) {
                 size_t comp_units[kDrainBlkCap]{};
                 for (size_t b = 0; b < nblks; ++b) comp_units[b] = kSwapCompUnitSentinel;
                 if (WriteSwapRun(run_blk, comp_units, nblks, swap_batch_buf)) {
                     write_ok = true;
-                    for (size_t b = 0; b < nblks; ++b) {
-                        swap_block_refcnt_[run_blk + b] = blk_items[b];
-                    }
                     blocks_flushed += nblks;
                     if (pace_sleep && (nblks >= eff_bcap || (high_writes && nblks >= 2u))) {
                         const bool sustained = residency_.writes.load(std::memory_order_relaxed) >= 16384u;
                         usleep(sustained ? 8000 : 4000);
                     }
                 } else {
-                    for (size_t b = 0; b < nblks; ++b) FreeSwapBlock(static_cast<uint16_t>(run_blk + b));
+                    for (size_t b = 0; b < nblks; ++b) {
+                        for (uint16_t r = 0; r < blk_items[b]; ++r) {
+                            FreeSwapBlock(static_cast<uint16_t>(run_blk + b));
+                        }
+                    }
                     run_blk = kFlexSlabMalloc;
                 }
             }
@@ -4466,15 +5436,22 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
             uint64_t exp = it.w | kSnapshotBit;
             const bool acq = unit_table_[it.u].compare_exchange_strong(
                 exp, it.w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
-            if (!acq || !write_ok ||
+            const bool bypass_no_swap = urgent_flex_force && it.is_flex;
+            if (!acq || !write_ok || IsUnitPinned(it.u) ||
                 packed_slots_[it.sidx].state.load(std::memory_order_acquire) != 1u ||
-                history_[it.u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec ||
+                (!bypass_no_swap && swap_protected_unit(it.u)) ||
                 scene_transition_reclaim_.load(std::memory_order_acquire) != 0u) {
                 if (acq) UnlockUnit(it.u, it.w);
+                if (slot_meta_ != nullptr) {
+                    uint64_t fexp = it.freeze_val;
+                    (void)slot_meta_[it.sidx].compare_exchange_strong(
+                        fexp, it.freeze_expected, std::memory_order_acq_rel, std::memory_order_acquire);
+                }
                 if (write_ok && blk != kFlexSlabMalloc) FreeSwapSlot(blk, sz_word);
                 residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
+            // Publish swap-backed payload; keep kSlotMetaFrozenBit set until ReapPackedSlots() advances gen.
             packed_slots_[it.sidx].data = nullptr;
             packed_slots_[it.sidx].slab_idx = blk;
             packed_slots_[it.sidx].size = sz_word;
@@ -4508,8 +5485,12 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
             const uint32_t csz = packed_slots_[sidx].size;
             if (csz == 0u || IsAnySwapSize(csz) || csz > PackedSlab::kMaxPayload ||
                 si >= kMaxFlexPackSlabs || !target_slab[si]) continue;
-            if (history_[u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec) continue;
-            if (!BackgroundWriteAllowed(platform::NowNs(), dm_free_bytes, false, gameplay)) {
+            const bool is_flex_slab = (slab_kind[si] == 2u);
+            const bool bypass_no_swap = urgent_flex_force && is_flex_slab;
+            if (IsUnitPinned(u) || (!bypass_no_swap && swap_protected_unit(u))) continue;
+            if (!(urgent_flex && is_flex_slab && residency_.writes.load(std::memory_order_relaxed) < kSpeculativeWriteLimit) &&
+                !BackgroundWriteAllowed(platform::NowNs(), dm_free_bytes, false, gameplay)) {
+                if (is_flex_slab) continue;
                 stop_scan = true;
                 break;
             }
@@ -4520,14 +5501,45 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
                 packed_slots_[sidx].state.load(std::memory_order_acquire) != 1u ||
                 packed_slots_[sidx].slab_idx != si ||
                 packed_slots_[sidx].size != csz ||
-                history_[u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec) {
+                IsUnitPinned(u) ||
+                (!bypass_no_swap && swap_protected_unit(u))) {
                 UnlockUnit(u, w);
                 continue;
             }
+            bool frozen_ok = false;
+            uint64_t freeze_expected = 0ull;
+            uint64_t freeze_val = 0ull;
+            if (slot_meta_ != nullptr) {
+                const uint64_t m = slot_meta_[sidx].load(std::memory_order_acquire);
+                const uint64_t ref = m & kSlotMetaRefMask;
+                if (((m & kSlotMetaFrozenBit) == 0ull && ref <= 1ull) ||
+                    ((m & kSlotMetaFrozenBit) != 0ull && ref == 0ull)) {
+                    freeze_expected = m & ~kSlotMetaFrozenBit;
+                    freeze_val = m | kSlotMetaFrozenBit;
+                    uint64_t fexp = m;
+                    frozen_ok = slot_meta_[sidx].compare_exchange_strong(
+                        fexp, freeze_val,
+                        std::memory_order_acq_rel, std::memory_order_acquire);
+                }
+            } else {
+                frozen_ok = true;
+            }
+            if (!frozen_ok) {
+                UnlockUnit(u, w);
+                continue;
+            }
+            auto unfreeze_cur = [&]() {
+                if (slot_meta_ != nullptr) {
+                    uint64_t fexp = freeze_val;
+                    (void)slot_meta_[sidx].compare_exchange_strong(
+                        fexp, freeze_expected, std::memory_order_acq_rel, std::memory_order_acquire);
+                }
+            };
             uint8_t* old_ptr = packed_slots_[sidx].data;
             const uint8_t* csrc = PackedSource(packed_slots_[sidx], gather_tmp, kUnitSize);
             if (!csrc || csz > PackedSlab::kMaxPayload) {
                 UnlockUnit(u, w);
+                unfreeze_cur();
                 continue;
             }
             std::memcpy(comp_tmp, csrc, csz);
@@ -4545,6 +5557,7 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
                                                                std::memory_order_relaxed)) {
                         UnlockUnit(u, w);
                     }
+                    unfreeze_cur();
                     stop_scan = true;
                     break;
                 }
@@ -4552,9 +5565,10 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
             const uint8_t blk_idx = static_cast<uint8_t>(stream_off >> kUnitShift);
             const uint32_t off = static_cast<uint32_t>(stream_off & (kUnitSize - 1u));
             uint8_t* dst = swap_batch_buf + stream_off;
-            std::memcpy(dst, comp_tmp, csz);
+            if (csz >= 512u) PageCodec::StreamCopyCold(dst, comp_tmp, csz);
+            else std::memcpy(dst, comp_tmp, csz);
             if (aligned > csz) std::memset(dst + csz, 0, aligned - csz);
-            items[item_cnt++] = {u, w, sidx, old_ptr, si, csz, blk_idx, off};
+            items[item_cnt++] = {u, w, sidx, old_ptr, si, csz, blk_idx, off, is_flex_slab, freeze_expected, freeze_val};
             stream_off += aligned;
             if (item_cnt >= kDrainItemCap) {
                 flush_batch();
@@ -4569,28 +5583,930 @@ size_t GuestMemory::DrainPackedDmToSwapStep(void* dctx_ptr, uint8_t* gather_tmp,
     return drained;
 }
 
-void GuestMemory::PackWorkerLoop() {
-    ZSTD_CCtx* cctx = ZSTD_createCCtx();
-    ZSTD_DCtx* dctx = ZSTD_createDCtx();
+bool GuestMemory::IsolatedParkedPage(uint64_t word) const {
+    // A single hole in an otherwise active block is likely to stay in
+    // the allocation pool. Avoid spending a DM slab for that hole. The
+    // reverse map is advisory only. No mapping is changed using this hint.
+    const size_t sub = word >> kPhysShift;
+    if (sub >= kMaxDmBlocks * kDmBlockUnits) return false;
+    const size_t first = sub & ~(kDmBlockUnits - 1u);
+    for (size_t i = first; i < first + kDmBlockUnits; ++i) {
+        if (i == sub) continue;
+        const uint32_t owner = dm_owner_unit_[i].load(std::memory_order_relaxed);
+        if (owner >= kTotalUnits) return false;
+        const uint64_t peer = unit_table_[owner].load(std::memory_order_relaxed);
+        if (static_cast<UnitState>(peer & kStateMask) != UnitState::Warm) return false;
+    }
+    return true;
+}
+
+bool GuestMemory::IsBurstEligible() const {
+    if (packer_mode_.load(std::memory_order_acquire) == 2u) return false;
+    if (stop_stock_.load(std::memory_order_acquire)) return false;
+    if (state_transfer_.load(std::memory_order_acquire) != 0u) return false;
+    const bool trans_active =
+        (scene_transition_reclaim_.load(std::memory_order_acquire) != 0u) &&
+        (transition_pass_done_.load(std::memory_order_acquire) == 0u);
+    const bool ext_active = (external_dm_waiters_.load(std::memory_order_acquire) != 0u);
+    return trans_active || ext_active;
+}
+
+void GuestMemory::ArmBurstWork(bool is_transition, bool is_ext_dm, bool force_new) {
+    if (!mutexes_ready_ || burst_work_ == nullptr) return;
+    if (packer_mode_.load(std::memory_order_acquire) == 2u ||
+        stop_stock_.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (state_transfer_.load(std::memory_order_acquire) != 0u) return;
+    const uint32_t cur_trans_sec = transition_start_sec_.load(std::memory_order_acquire);
+    const uint8_t want_mode = is_ext_dm ? 2u : (is_transition ? 1u : 0u);
+    if (want_mode == 0u) return;
+
+    pthread_mutex_lock(&burst_mtx_);
+    const uint32_t tot = burst_work_->total_chunks.load(std::memory_order_acquire);
+    const uint32_t nxt = burst_work_->next_chunk.load(std::memory_order_acquire);
+    const bool same_trans = (want_mode == 1u && burst_work_->mode == 1u &&
+                             burst_work_->trans_sec == cur_trans_sec);
+    const bool same_ext = (want_mode == 2u && burst_work_->mode == 2u);
+    if (!force_new && tot > 0u && nxt < tot && (same_trans || same_ext)) {
+        pthread_mutex_unlock(&burst_mtx_);
+        return;
+    }
+    burst_work_arming_.store(1u, std::memory_order_seq_cst);
+    burst_work_->epoch.fetch_add(1u, std::memory_order_acq_rel);
+    pthread_mutex_unlock(&burst_mtx_);
+
+    DrainBurstWorkers(100u);
+
+    pthread_mutex_lock(&burst_mtx_);
+    burst_work_arming_.store(1u, std::memory_order_seq_cst);
+    burst_work_->epoch.fetch_add(1u, std::memory_order_acq_rel);
+    while (burst_work_readers_.load(std::memory_order_seq_cst) != 0u) {
+        const struct timespec ts{0, 10000};
+        nanosleep(&ts, nullptr);
+    }
+    const size_t rcnt = SnapshotLazyRanges(burst_work_->ranges);
+    if (rcnt > 1u) {
+        std::sort(burst_work_->ranges, burst_work_->ranges + rcnt,
+                  [](const LazyRangeSnap& a, const LazyRangeSnap& b) {
+                      return (a.count != b.count) ? (a.count > b.count) : (a.slot < b.slot);
+                  });
+    }
+    burst_work_->range_count = static_cast<uint32_t>(rcnt);
+    burst_work_->range_chunk_prefix[0] = 0u;
+    uint32_t sum_chunks = 0u;
+    for (size_t i = 0u; i < rcnt; ++i) {
+        const uint32_t chunks = static_cast<uint32_t>(
+            (burst_work_->ranges[i].count + kBurstChunkUnits - 1u) / kBurstChunkUnits);
+        sum_chunks += chunks;
+        burst_work_->range_chunk_prefix[i + 1u] = sum_chunks;
+    }
+    burst_work_->total_chunks.store(sum_chunks, std::memory_order_release);
+    burst_work_->next_chunk.store(0u, std::memory_order_release);
+    burst_work_->trans_sec = cur_trans_sec;
+    burst_work_->pack_age = 0u;
+    burst_work_->mode = want_mode;
+    burst_work_->epoch.fetch_add(1u, std::memory_order_release);
+    burst_work_arming_.store(0u, std::memory_order_release);
+    pthread_cond_broadcast(&burst_cond_);
+    pthread_mutex_unlock(&burst_mtx_);
+}
+
+void GuestMemory::WakeBurstHelpers() {
+    if (!mutexes_ready_) return;
+    if (!stop_stock_.load(std::memory_order_acquire) && !IsBurstEligible()) return;
+    pthread_mutex_lock(&burst_mtx_);
+    pthread_cond_broadcast(&burst_cond_);
+    pthread_mutex_unlock(&burst_mtx_);
+}
+
+void GuestMemory::DrainBurstWorkers(uint32_t max_wait_ms) {
+    const uint32_t max_rounds = max_wait_ms * 10u;
+    for (uint32_t r = 0u; r < max_rounds && burst_active_workers_.load(std::memory_order_acquire) != 0u; ++r) {
+        const struct timespec ts{0, 100000};
+        nanosleep(&ts, nullptr);
+    }
+}
+
+void* GuestMemory::BurstWorkerEntry(void* arg) {
+    auto* a = static_cast<BurstWorkerArg*>(arg);
+#ifndef MARIACHII_HOST_BUILD
+    (void)scePthreadSetaffinity(pthread_self(), (1ull << 12) | (1ull << 9) | (1ull << 7) | (1ull << 3));
+    (void)scePthreadSetprio(pthread_self(), 710);
+#endif
+    char name[24]{};
+    std::snprintf(name, sizeof(name), "guest-burst-%u", a->helper_idx);
+    platform::StallWatchdog::SetCurrentThreadName(name);
+    a->self->BurstWorkerLoop(a->helper_idx);
+    return nullptr;
+}
+
+void GuestMemory::BurstWorkerLoop(uint32_t /*helper_idx*/) {
     auto alloc_aligned_4k = [](size_t sz) -> uint8_t* {
         void* p = nullptr;
         return (posix_memalign(&p, 4096u, sz) == 0) ? static_cast<uint8_t*>(p) : nullptr;
     };
-    auto* comp_tmp = static_cast<uint8_t*>(std::malloc(ZSTD_compressBound(kUnitSize)));
+    const size_t comp_cap = std::max<size_t>(ZSTD_compressBound(kUnitSize), PageCodec::kEncodeScratchBytes);
+    PageCodec::EncoderContext enc_ctx;
+    PageCodec::DecoderContext dec_ctx;
+    auto* comp_tmp = static_cast<uint8_t*>(std::malloc(comp_cap));
     auto* gather_tmp = static_cast<uint8_t*>(std::malloc(kUnitSize));
     auto* snapshot = alloc_aligned_4k(kUnitSize);
+    auto* verify_buf = alloc_aligned_4k(kUnitSize);
+    constexpr size_t kSwapBatchMax = 8u;
+    auto* swap_batch_buf = alloc_aligned_4k(kSwapBatchMax * kUnitSize);
+    auto* comp_swap_buf = alloc_aligned_4k(kSwapBatchMax * kUnitSize);
+    const bool ready = enc_ctx.Init() && dec_ctx.Init() && comp_tmp != nullptr && gather_tmp != nullptr &&
+                       snapshot != nullptr && verify_buf != nullptr && swap_batch_buf != nullptr &&
+                       comp_swap_buf != nullptr;
+
+    while (!stop_stock_.load(std::memory_order_acquire)) {
+        pthread_mutex_lock(&burst_mtx_);
+        while (!stop_stock_.load(std::memory_order_acquire) &&
+               (!ready || !IsBurstEligible() || burst_work_ == nullptr ||
+                burst_work_->total_chunks.load(std::memory_order_acquire) == 0u ||
+                burst_work_->next_chunk.load(std::memory_order_acquire) >=
+                    burst_work_->total_chunks.load(std::memory_order_acquire))) {
+            pthread_cond_wait(&burst_cond_, &burst_mtx_);
+        }
+        if (stop_stock_.load(std::memory_order_acquire)) {
+            pthread_mutex_unlock(&burst_mtx_);
+            break;
+        }
+        const uint64_t my_epoch = burst_work_->epoch.load(std::memory_order_acquire);
+        burst_active_workers_.fetch_add(1u, std::memory_order_acq_rel);
+        pthread_mutex_unlock(&burst_mtx_);
+
+        if (burst_work_arming_.load(std::memory_order_acquire) == 0u) {
+            burst_work_readers_.fetch_add(1u, std::memory_order_seq_cst);
+            if (burst_work_arming_.load(std::memory_order_seq_cst) == 0u) {
+                uint64_t dummy_packed = 0u;
+                uint64_t dummy_comp = 0u;
+                RunBurstChunks(my_epoch, /*is_helper=*/true, enc_ctx, dec_ctx, comp_tmp, comp_cap,
+                               gather_tmp, snapshot, verify_buf, swap_batch_buf, comp_swap_buf,
+                               dummy_packed, dummy_comp);
+            }
+            burst_work_readers_.fetch_sub(1u, std::memory_order_acq_rel);
+        }
+        burst_active_workers_.fetch_sub(1u, std::memory_order_acq_rel);
+#ifndef MARIACHII_HOST_BUILD
+        (void)scePthreadSetprio(pthread_self(), 710);
+#endif
+    }
+
+    std::free(comp_swap_buf);
+    std::free(swap_batch_buf);
+    std::free(verify_buf);
+    std::free(snapshot);
+    std::free(gather_tmp);
+    std::free(comp_tmp);
+    enc_ctx.Shutdown();
+}
+
+void GuestMemory::RunBurstChunks(uint64_t my_epoch, bool is_helper,
+                                 PageCodec::EncoderContext& enc_ctx,
+                                 PageCodec::DecoderContext& dec_ctx,
+                                 uint8_t* comp_tmp, size_t comp_cap,
+                                 uint8_t* gather_tmp, uint8_t* snapshot, uint8_t* verify_buf,
+                                 uint8_t* swap_batch_buf, uint8_t* comp_swap_buf,
+                                 uint64_t& out_pass_packed, uint64_t& out_pass_comp_packed) {
+    if (burst_work_ == nullptr || burst_work_->range_count == 0u) return;
+    constexpr uint64_t mib = 1ull << 20;
+    constexpr size_t kSwapBatchMax = 8u;
+    constexpr size_t kCompSwapItemCap = 128u;
+    constexpr uint64_t kMaxPackedRamBytes = 3072ull * 1024 * 1024;
+    constexpr uint32_t kMaxFlexBlock = PackedSlab::kMaxPayload;
+
+    const uint32_t tot_chunks = burst_work_->total_chunks.load(std::memory_order_acquire);
+    const uint32_t rcnt = burst_work_->range_count;
+    const uint32_t trans_sec = burst_work_->trans_sec;
+    const bool cur_transition = (burst_work_->mode == 1u);
+    const uint32_t init_ext = external_dm_waiters_.load(std::memory_order_acquire);
+#ifndef MARIACHII_HOST_BUILD
+    (void)scePthreadSetprio(pthread_self(), (init_ext != 0u) ? 590 : 600);
+#else
+    (void)init_ext;
+#endif
+
+    struct ps5_memory_stats ms {};
+    bool have_ms = platform::GetCachedDmStats(&ms.free_bytes, &ms.largest_bytes, &ms.total_bytes);
+    if (!have_ms) {
+        have_ms = ps5_memory_query(&ms);
+        if (have_ms) platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
+    }
+    size_t flex_avail = 0u;
+    (void)sceKernelAvailableFlexibleMemorySize(&flex_avail);
+    uint64_t flex_hole_bytes = 0ull;
+    auto refresh_flex_holes = [&]() {
+        uint64_t holes = 0ull;
+        if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
+        for (size_t fi = 0u; fi < kMaxFlexPackSlabs; ++fi) {
+            const auto& sl = flex_slabs_[fi];
+            if (!sl.pool.Base()) continue;
+            if (sl.dm_phys < 0 && sl.dm_sub_count == 0u) holes += sl.pool.FreeBytes();
+        }
+        if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
+        flex_hole_bytes = holes;
+    };
+    refresh_flex_holes();
+
+    uint64_t cur_now_ns = platform::NowNs();
+    uint32_t cur_now_sec = static_cast<uint32_t>(
+        (cur_now_ns > launch_ns_ ? (cur_now_ns - launch_ns_) : 0ull) / 1'000'000'000ull) + 1u;
+
+    auto epoch_aborted = [&]() -> bool {
+        return burst_work_arming_.load(std::memory_order_acquire) != 0u ||
+               burst_work_->epoch.load(std::memory_order_acquire) != my_epoch ||
+               stop_stock_.load(std::memory_order_acquire) ||
+               !IsBurstEligible();
+    };
+    auto unit_swap_protected = [&](size_t uid) -> bool {
+        if (history_[uid].no_swap_until.load(std::memory_order_relaxed) <= cur_now_sec) return false;
+        if (external_dm_waiters_.load(std::memory_order_relaxed) != 0u &&
+            have_ms && ms.free_bytes < (128ull * mib)) {
+            const uint32_t ts = history_[uid].touch_sec.load(std::memory_order_relaxed);
+            return ts > trans_sec && cur_now_sec < ts + 20u;
+        }
+        if (external_dm_waiters_.load(std::memory_order_relaxed) != 0u) return false;
+        return true;
+    };
+
+    struct PendingSwap {
+        size_t u = 0;
+        uint64_t w = 0;
+        int64_t phys = -1;
+        uint32_t ps = 0;
+        bool incompressible = false;
+    };
+    PendingSwap pending_swaps[kSwapBatchMax]{};
+    size_t pending_cnt = 0u;
+    struct PendingCompSwap {
+        size_t u = 0;
+        uint64_t w = 0;
+        int64_t phys = -1;
+        uint32_t ps = 0;
+        uint8_t blk_idx = 0;
+        uint32_t off = 0;
+        uint32_t len = 0;
+        PageCodec::Tier tier = PageCodec::Tier::Zstd;
+    };
+    PendingCompSwap pending_comp[kCompSwapItemCap]{};
+    size_t pending_comp_cnt = 0u;
+    size_t comp_stream_off = 0u;
+    const size_t eff_swap_batch = kSwapBatchMax;
+    const size_t eff_comp_stream_cap = eff_swap_batch * kUnitSize;
+
+    auto charge_swap_budget = [&](uint32_t blocks, uint32_t limit) -> bool {
+        const uint64_t t = platform::NowNs();
+        uint64_t win = swap_budget_window_ns_.load(std::memory_order_relaxed);
+        if (t >= win + 16'000'000ull) {
+            if (swap_budget_window_ns_.compare_exchange_weak(win, t, std::memory_order_acq_rel)) {
+                swap_budget_spent_.store(0u, std::memory_order_release);
+            }
+        }
+        uint32_t cur = swap_budget_spent_.load(std::memory_order_relaxed);
+        while (cur + blocks <= limit) {
+            if (swap_budget_spent_.compare_exchange_weak(cur, cur + blocks, std::memory_order_acq_rel)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto flush_swap_batch = [&]() {
+        if (pending_cnt == 0u) return;
+        const size_t n = pending_cnt;
+        pending_cnt = 0u;
+        const bool abort_all = epoch_aborted();
+        uint16_t blks[kSwapBatchMax]{};
+        bool write_ok[kSwapBatchMax]{};
+        for (size_t k = 0; k < n; ++k) blks[k] = kFlexSlabMalloc;
+        if (!abort_all) {
+            const uint16_t run_blk = AllocSwapRun(n);
+            if (run_blk != kFlexSlabMalloc) {
+                size_t run_units[kSwapBatchMax]{};
+                for (size_t k = 0; k < n; ++k) {
+                    blks[k] = static_cast<uint16_t>(run_blk + k);
+                    run_units[k] = pending_swaps[k].u;
+                }
+                if (residency_.writes.load(std::memory_order_relaxed) >= kSpeculativeWriteLimit)
+                    residency_.image_spills.fetch_add(n, std::memory_order_relaxed);
+                if (WriteSwapRun(run_blk, run_units, n, swap_batch_buf)) {
+                    for (size_t k = 0; k < n; ++k) write_ok[k] = true;
+                    uncomp_writes_total_.fetch_add(n, std::memory_order_relaxed);
+                    if (cur_transition) trans_uncomp_writes_.fetch_add(static_cast<uint32_t>(n), std::memory_order_relaxed);
+                } else {
+                    for (size_t k = 0; k < n; ++k) {
+                        FreeSwapBlock(blks[k]);
+                        blks[k] = kFlexSlabMalloc;
+                    }
+                }
+            } else {
+                for (size_t k = 0; k < n; ++k) {
+                    const uint16_t sb = AllocSwapBlock();
+                    if (sb == kFlexSlabMalloc) break;
+                    if (WriteSwap(sb, pending_swaps[k].u, swap_batch_buf + k * kUnitSize)) {
+                        blks[k] = sb;
+                        write_ok[k] = true;
+                        uncomp_writes_total_.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        FreeSwapBlock(sb);
+                    }
+                }
+            }
+        }
+        for (size_t k = 0; k < n; ++k) {
+            const auto& p = pending_swaps[k];
+            uint64_t exp = p.w | kSnapshotBit;
+            const bool acq = unit_table_[p.u].compare_exchange_strong(
+                exp, p.w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
+            if (!acq || !write_ok[k] || IsUnitPinned(p.u) || park_sec_[p.u] != p.ps || epoch_aborted() ||
+                unit_swap_protected(p.u)) {
+                if (acq) {
+                    if (!write_ok[k] && !abort_all) park_sec_[p.u] = cur_now_sec + 90u;
+                    SetUnitIncompressible(p.u, p.incompressible);
+                    UnlockUnit(p.u, p.w);
+                }
+                if (blks[k] != kFlexSlabMalloc) FreeSwapBlock(blks[k]);
+                residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const uint32_t sidx = AllocPackedSlot();
+            if (sidx == UINT32_MAX) {
+                SetUnitIncompressible(p.u, p.incompressible);
+                UnlockUnit(p.u, p.w);
+                FreeSwapBlock(blks[k]);
+                continue;
+            }
+            SetUnitIncompressible(p.u, p.incompressible);
+            packed_slots_[sidx].data = nullptr;
+            packed_slots_[sidx].slab_idx = blks[k];
+            packed_slots_[sidx].size = kSwapSizeMarker;
+            packed_slots_[sidx].idle_reserve = false;
+            (void)InitSlotMetaRef1(sidx);
+            packed_slots_[sidx].state.store(1u, std::memory_order_release);
+            park_sec_[p.u] = 0u;
+            SetUnitTexCold(p.u, false);
+            const uint64_t pw = (static_cast<uint64_t>(sidx) << kPhysShift) |
+                                static_cast<uint64_t>(UnitState::Packed);
+            packed_units_.fetch_add(1, std::memory_order_relaxed);
+            total_packed_units_.fetch_add(1, std::memory_order_relaxed);
+            packed_swap_units_.fetch_add(1, std::memory_order_relaxed);
+            live_uncomp_swap_units_.fetch_add(1, std::memory_order_relaxed);
+            UnlockUnit(p.u, pw);
+            FreePhys64K(p.phys);
+            ++out_pass_packed;
+            if (is_helper) residency_.burst_packed_units.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    auto flush_comp_swap_batch = [&]() {
+        if (pending_comp_cnt == 0u || comp_stream_off == 0u) {
+            pending_comp_cnt = 0u;
+            comp_stream_off = 0u;
+            return;
+        }
+        const size_t nblks = (comp_stream_off + kUnitSize - 1u) >> kUnitShift;
+        const size_t padded_bytes = nblks * kUnitSize;
+        if (comp_stream_off < padded_bytes) {
+            std::memset(comp_swap_buf + comp_stream_off, 0, padded_bytes - comp_stream_off);
+        }
+        const size_t nitems = pending_comp_cnt;
+        pending_comp_cnt = 0u;
+        comp_stream_off = 0u;
+        const bool abort_all = epoch_aborted();
+        uint16_t run_blk = kFlexSlabMalloc;
+        bool write_ok = false;
+        uint16_t blk_items[kSwapBatchMax]{};
+        for (size_t k = 0; k < nitems; ++k) {
+            const auto& p = pending_comp[k];
+            ++blk_items[p.blk_idx];
+            if (p.off + p.len > kUnitSize) ++blk_items[p.blk_idx + 1u];
+        }
+        if (!abort_all) {
+            run_blk = AllocSwapRun(nblks, blk_items);
+            if (run_blk != kFlexSlabMalloc) {
+                size_t comp_units[kSwapBatchMax]{};
+                for (size_t b = 0; b < nblks; ++b) comp_units[b] = kSwapCompUnitSentinel;
+                if (residency_.writes.load(std::memory_order_relaxed) >= kSpeculativeWriteLimit)
+                    residency_.image_spills.fetch_add(nblks, std::memory_order_relaxed);
+                if (WriteSwapRun(run_blk, comp_units, nblks, comp_swap_buf)) {
+                    write_ok = true;
+                    (void)charge_swap_budget(static_cast<uint32_t>(nblks), 64u);
+                } else {
+                    for (size_t b = 0; b < nblks; ++b) {
+                        for (uint16_t r = 0; r < blk_items[b]; ++r) {
+                            FreeSwapBlock(static_cast<uint16_t>(run_blk + b));
+                        }
+                    }
+                    run_blk = kFlexSlabMalloc;
+                }
+            }
+        }
+        for (size_t k = 0; k < nitems; ++k) {
+            const auto& p = pending_comp[k];
+            const uint32_t sz_word = MakeSwapCompSize(p.off, p.len);
+            const uint16_t blk = write_ok ? static_cast<uint16_t>(run_blk + p.blk_idx) : kFlexSlabMalloc;
+            uint64_t exp = p.w | kSnapshotBit;
+            const bool acq = unit_table_[p.u].compare_exchange_strong(
+                exp, p.w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
+            if (!acq || !write_ok || IsUnitPinned(p.u) || park_sec_[p.u] != p.ps || epoch_aborted() ||
+                unit_swap_protected(p.u)) {
+                if (acq) {
+                    if (!write_ok && !abort_all) park_sec_[p.u] = cur_now_sec + 90u;
+                    SetUnitIncompressible(p.u, false);
+                    UnlockUnit(p.u, p.w);
+                }
+                if (write_ok && blk != kFlexSlabMalloc) FreeSwapSlot(blk, sz_word);
+                residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const uint32_t sidx = AllocPackedSlot();
+            if (sidx == UINT32_MAX) {
+                SetUnitIncompressible(p.u, false);
+                UnlockUnit(p.u, p.w);
+                FreeSwapSlot(blk, sz_word);
+                continue;
+            }
+            SetUnitIncompressible(p.u, false);
+            packed_slots_[sidx].data = nullptr;
+            packed_slots_[sidx].slab_idx = blk;
+            packed_slots_[sidx].size = sz_word;
+            packed_slots_[sidx].idle_reserve = false;
+            (void)InitSlotMetaRef1(sidx);
+            packed_slots_[sidx].state.store(1u, std::memory_order_release);
+            park_sec_[p.u] = 0u;
+            SetUnitTexCold(p.u, false);
+            const uint64_t pw = (static_cast<uint64_t>(sidx) << kPhysShift) |
+                                static_cast<uint64_t>(UnitState::Packed);
+            packed_units_.fetch_add(1, std::memory_order_relaxed);
+            total_packed_units_.fetch_add(1, std::memory_order_relaxed);
+            packed_swap_units_.fetch_add(1, std::memory_order_relaxed);
+            residency_.codec_tier_counts[static_cast<size_t>(p.tier)].fetch_add(1u, std::memory_order_relaxed);
+            UnlockUnit(p.u, pw);
+            FreePhys64K(p.phys);
+            ++out_pass_packed;
+            ++out_pass_comp_packed;
+            if (is_helper) residency_.burst_packed_units.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
+    size_t attempts = 0u;
+    uint64_t last_poll_ns = 0u;
+    while (!epoch_aborted()) {
+        const uint32_t cid = burst_work_->next_chunk.fetch_add(1u, std::memory_order_acq_rel);
+        if (cid >= tot_chunks) break;
+        const uint32_t* p_it = std::upper_bound(
+            burst_work_->range_chunk_prefix, burst_work_->range_chunk_prefix + rcnt + 1u, cid);
+        const size_t ri = static_cast<size_t>(p_it - burst_work_->range_chunk_prefix) - 1u;
+        if (ri >= rcnt) break;
+        const LazyRangeSnap& r = burst_work_->ranges[ri];
+        const uint32_t local_c = cid - burst_work_->range_chunk_prefix[ri];
+        const size_t rel_begin = static_cast<size_t>(local_c) * kBurstChunkUnits;
+        const size_t rel_end = std::min(r.count, rel_begin + kBurstChunkUnits);
+
+        for (size_t rel = rel_begin; rel < rel_end && !epoch_aborted(); ++rel) {
+            const size_t u = r.first_unit + rel;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (rel + 1u < rel_end) {
+                const uint64_t nw = unit_table_[u + 1u].load(std::memory_order_relaxed);
+                if (static_cast<UnitState>(nw & kStateMask) == UnitState::Parked) {
+                    const uint8_t* npv = PhysViewPtr(static_cast<int64_t>(nw >> kPhysShift) << kUnitShift);
+                    if (npv != nullptr) {
+                        _mm_prefetch(reinterpret_cast<const char*>(npv), _MM_HINT_NTA);
+                        _mm_prefetch(reinterpret_cast<const char*>(npv + 64u), _MM_HINT_NTA);
+                    }
+                }
+            }
+#endif
+            if ((attempts++ & 63u) == 0u) {
+                cur_now_ns = platform::NowNs();
+                if (last_poll_ns == 0u || cur_now_ns >= last_poll_ns + 5'000'000ull) {
+                    last_poll_ns = cur_now_ns;
+                    cur_now_sec = static_cast<uint32_t>(
+                        (cur_now_ns > launch_ns_ ? (cur_now_ns - launch_ns_) : 0ull) / 1'000'000'000ull) + 1u;
+                    (void)sceKernelAvailableFlexibleMemorySize(&flex_avail);
+                    refresh_flex_holes();
+                    if (ps5_memory_query(&ms)) {
+                        have_ms = true;
+                        platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
+                    }
+                }
+            }
+
+            const uint64_t w_peek = unit_table_[u].load(std::memory_order_relaxed);
+            if (static_cast<UnitState>(w_peek & kStateMask) != UnitState::Parked) continue;
+            const uint32_t ps = park_sec_[u].load(std::memory_order_relaxed);
+            if (IsUnitPinned(u) || ps == 0u || ps == UINT32_MAX) continue;
+            if (cur_transition && external_dm_waiters_.load(std::memory_order_relaxed) == 0u && ps > trans_sec) {
+                continue;
+            }
+
+            const bool ext_wait_now = external_dm_waiters_.load(std::memory_order_relaxed) != 0u;
+            const bool cur_emerg = ext_wait_now || (emergency_reclaim_waiters_.load(std::memory_order_relaxed) != 0u);
+            const bool swap_ready = swap_preallocated_.load(std::memory_order_relaxed);
+            const bool large_fat_or_pro = have_ms && ms.total_bytes >= (6144ull * mib);
+            const uint32_t old_scene_live_thresh =
+                (large_fat_or_pro && ms.free_bytes < (2560ull * mib)) ? 1280u : 2304u;
+            const uint64_t flex_headroom_bytes =
+                ((flex_avail > 224ull * mib) ? (flex_avail - 224ull * mib) : 0ull) + flex_hole_bytes;
+
+            auto can_spill = [&](bool reuse, bool for_compressed = false) {
+                if (!swap_ready && !cur_emerg) return false;
+                const bool old_scene = cur_transition && ps <= trans_sec &&
+                    dm_blocks_live_.load(std::memory_order_relaxed) >= old_scene_live_thresh;
+                if (cur_transition && !ext_wait_now && !old_scene) return false;
+                if (unit_swap_protected(u)) return false;
+                const bool tight = have_ms && ms.free_bytes < 256u * mib;
+                if (!for_compressed && !ext_wait_now && !tight && have_ms && ms.free_bytes >= (512ull << 20)) {
+                    const uint64_t total_w = residency_.writes.load(std::memory_order_relaxed);
+                    const uint64_t total_w_cap = (large_fat_or_pro && ms.free_bytes < (1408ull << 20)) ? 64000u : 28500u;
+                    if (old_scene) {
+                        uint32_t ep = trans_uncomp_epoch_.load(std::memory_order_relaxed);
+                        if (ep != trans_sec) {
+                            if (trans_uncomp_epoch_.compare_exchange_strong(ep, trans_sec, std::memory_order_acq_rel)) {
+                                trans_uncomp_writes_.store(0u, std::memory_order_release);
+                            }
+                        }
+                        if (ms.free_bytes >= (3072ull << 20) ||
+                            trans_uncomp_writes_.load(std::memory_order_relaxed) >= 500u ||
+                            uncomp_writes_total_.load(std::memory_order_relaxed) >= 3000u ||
+                            total_w >= total_w_cap) {
+                            return false;
+                        }
+                    } else {
+                        const uint64_t live_uncomp = live_uncomp_swap_units_.load(std::memory_order_relaxed);
+                        const uint64_t uncomp_cap = (large_fat_or_pro && ms.free_bytes < (1408ull << 20)) ? 20000u : 1500u;
+                        const uint64_t uncomp_total_cap =
+                            (large_fat_or_pro && ms.free_bytes < (1408ull << 20)) ? 24000u : 6000u;
+                        if (live_uncomp >= uncomp_cap ||
+                            uncomp_writes_total_.load(std::memory_order_relaxed) >= uncomp_total_cap ||
+                            total_w >= total_w_cap) {
+                            return false;
+                        }
+                    }
+                }
+                if (reuse) {
+                    if (!swap_cache_) return false;
+                    const auto block = swap_cache_->by_owner[u % SwapCache::kLines];
+                    const auto& candidate = swap_cache_->retired[block % SwapCache::kLines];
+                    return candidate.block == block && (candidate.tag & SwapCache::kOwnerMask) == u + 1;
+                }
+                const uint64_t t = platform::NowNs();
+                const unsigned limit = swap_ready ? (old_scene ? 64u : 32u) : 8u;
+                const uint64_t cur_win = swap_budget_window_ns_.load(std::memory_order_relaxed);
+                const bool win_ok = (t >= cur_win + 16'000'000ull) ||
+                                    (swap_budget_spent_.load(std::memory_order_relaxed) < limit);
+                return win_ok && BackgroundWriteAllowed(t, have_ms ? ms.free_bytes : 0ull, cur_transition, false);
+            };
+
+            const bool known_incomp = IsUnitIncompressible(u);
+            const bool is_texcold = IsUnitTexCold(u);
+            const bool is_clean_ro_hint = (clean_ro_ != nullptr) && IsUnitCleanRo(u);
+            const bool clean_ro_no_swap_ok =
+                ext_wait_now || is_texcold || cur_emerg || cur_transition ||
+                (history_[u].no_swap_until.load(std::memory_order_relaxed) <= cur_now_sec);
+            const bool can_clean_ro = is_clean_ro_hint && clean_ro_no_swap_ok;
+            const bool want_comp_swap = swap_ready && can_spill(false, true);
+            const bool unit_swap_blocked = unit_swap_protected(u);
+            const bool ext_fast_dm_ram = ext_wait_now && have_ms && ms.free_bytes >= (128ull * mib);
+            const uint64_t dm_cur_limit =
+                ext_wait_now ? (ext_fast_dm_ram ? (128ull * mib) : 0ull)
+                             : (!swap_ready ? (192ull * mib) : (cur_transition ? (48ull * mib) : (16ull * mib)));
+            const uint64_t packed_dm = packed_dm_bytes_.load(std::memory_order_relaxed);
+            const bool can_ram_now =
+                (flex_avail >= 228ull * mib) || (flex_hole_bytes >= 2ull * mib) ||
+                ((!ext_wait_now || ext_fast_dm_ram) && packed_dm < dm_cur_limit);
+            if (!can_clean_ro) {
+                if (known_incomp) {
+                    if (!can_spill(true) && !can_spill(false)) continue;
+                } else if (!can_ram_now && !want_comp_swap && !can_spill(true) && !can_spill(false)) {
+                    const int64_t peek_phys = static_cast<int64_t>(w_peek >> kPhysShift) << kUnitShift;
+                    const uint8_t* pv = PhysViewPtr(peek_phys);
+                    bool maybe_zero = false;
+                    if (pv != nullptr) {
+                        uint64_t q0 = 1, q1 = 1;
+                        std::memcpy(&q0, pv, sizeof(q0));
+                        std::memcpy(&q1, pv + (kUnitSize / 2u), sizeof(q1));
+                        maybe_zero = (q0 == 0ull && q1 == 0ull);
+                    }
+                    if (!maybe_zero) continue;
+                }
+            }
+
+            uint64_t w = 0;
+            if (!TryLockForPack(u, w)) continue;
+            if (static_cast<UnitState>(w & kStateMask) != UnitState::Parked ||
+                IsUnitPinned(u) || park_sec_[u] != ps || epoch_aborted()) {
+                UnlockUnit(u, w);
+                continue;
+            }
+            const int64_t phys = static_cast<int64_t>(w >> kPhysShift) << kUnitShift;
+            const uint8_t* src_page = PhysViewPtr(phys);
+            void* priv_map = nullptr;
+            if (src_page == nullptr) {
+                if (sceKernelMapDirectMemory(&priv_map, kUnitSize, PS5_KERNEL_PROT_CPU_READ,
+                                             0, phys, kUnitSize) != 0 || priv_map == nullptr) {
+                    UnlockUnit(u, w);
+                    continue;
+                }
+                src_page = static_cast<const uint8_t*>(priv_map);
+            }
+            CopyColdSourceToSnapshot(snapshot, src_page);
+            const CleanRoMeta ro_meta =
+                (clean_ro_ != nullptr && is_clean_ro_hint && clean_ro_no_swap_ok) ? clean_ro_[u] : CleanRoMeta{};
+            if (priv_map != nullptr) {
+                sceKernelMunmap(priv_map, kUnitSize);
+            }
+
+            unit_table_[u].store(w | kSnapshotBit, std::memory_order_release);
+            bool incompressible = known_incomp;
+            uint32_t comp_sz = 0u;
+            uint8_t* dst_buf = nullptr;
+            uint16_t dst_slab = kFlexSlabMalloc;
+            bool got_dst = false;
+            bool tried_swap = false;
+            bool clear_stale_ro = false;
+            PageCodec::Tier encoded_tier = PageCodec::Tier::Incompressible;
+            PageCodec::Digest128 ksm_hash{};
+            bool have_ksm_hash = false;
+
+            if (IsAllZero64K(snapshot)) {
+                incompressible = false;
+                comp_sz = 0u;
+                got_dst = true;
+                encoded_tier = PageCodec::Tier::Zero;
+            } else {
+                if (ro_meta.tag_off != 0ull) {
+                    const PageCodec::Digest128 sh = PageCodec::Hash128(snapshot);
+                    if (sh.lo == ro_meta.hash_lo && sh.hi == ro_meta.hash_hi) {
+                        incompressible = false;
+                        comp_sz = kCleanRoMarker;
+                        dst_slab = static_cast<uint16_t>((ro_meta.tag_off >> 56) - 1u);
+                        dst_buf = reinterpret_cast<uint8_t*>(
+                            static_cast<uintptr_t>(ro_meta.tag_off & 0x00FFFFFFFFFFFFFFull));
+                        got_dst = true;
+                    } else {
+                        residency_.ro_changed.fetch_add(1, std::memory_order_relaxed);
+                        clear_stale_ro = true;
+                    }
+                }
+                const bool ram_budget_ok =
+                    !got_dst && !known_incomp &&
+                    (packed_bytes_.load(std::memory_order_relaxed) < kMaxPackedRamBytes);
+                if (ram_budget_ok && (can_ram_now || want_comp_swap)) {
+                    const PageCodec::EntropySample sample = PageCodec::EstimateEntropy(snapshot);
+                    if (sample.high_entropy) {
+                        incompressible = true;
+                        encoded_tier = PageCodec::Tier::Incompressible;
+                        residency_.codec_tier_counts[0].fetch_add(1u, std::memory_order_relaxed);
+                    } else {
+                        const uint64_t direct_flex_thresh =
+                            (have_ms && ms.free_bytes < (2304ull * mib)) ? (160ull * mib) : (96ull * mib);
+                        const bool prefer_swap_early =
+                            want_comp_swap && !unit_swap_blocked &&
+                            ((large_fat_or_pro && (flex_avail < (256ull * mib) || ms.free_bytes < (1792ull * mib))) ||
+                             flex_headroom_bytes < direct_flex_thresh);
+                        if (can_ram_now && !prefer_swap_early) {
+                            ksm_hash = PageCodec::Hash128(snapshot);
+                            have_ksm_hash = true;
+                            uint32_t ksm_slot = UINT32_MAX;
+                            uint32_t ksm_sz = 0u;
+                            if (TryAttachKsmSlot(ksm_hash, snapshot, dec_ctx, gather_tmp, verify_buf,
+                                                 ksm_slot, ksm_sz)) {
+                                uint64_t exp = w | kSnapshotBit;
+                                const bool acq = unit_table_[u].compare_exchange_strong(
+                                    exp, w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
+                                if (!acq || IsUnitPinned(u) || park_sec_[u] != ps || epoch_aborted()) {
+                                    if (acq) UnlockUnit(u, w);
+                                    ReleasePackedSlotRef(ksm_slot);
+                                    residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
+                                    continue;
+                                }
+                                SetUnitIncompressible(u, false);
+                                park_sec_[u] = 0u;
+                                SetUnitTexCold(u, false);
+                                const uint64_t packed_w = (static_cast<uint64_t>(ksm_slot) << kPhysShift) |
+                                                          static_cast<uint64_t>(UnitState::Packed);
+                                packed_units_.fetch_add(1, std::memory_order_relaxed);
+                                total_packed_units_.fetch_add(1, std::memory_order_relaxed);
+                                residency_.ksm_hits.fetch_add(1, std::memory_order_relaxed);
+                                residency_.ksm_saved_bytes.fetch_add(ksm_sz, std::memory_order_relaxed);
+                                UnlockUnit(u, packed_w);
+                                FreePhys64K(phys);
+                                ++out_pass_packed;
+                                if (is_helper) residency_.burst_packed_units.fetch_add(1, std::memory_order_relaxed);
+                                continue;
+                            }
+                        }
+
+                        const PageCodec::Mode codec_mode =
+                            (ext_wait_now || cur_emerg)
+                                ? PageCodec::Mode::FastLatency
+                                : ((cur_transition || want_comp_swap)
+                                       ? PageCodec::Mode::MaxRatio
+                                       : PageCodec::Mode::Balanced);
+                        const PageCodec::EncodeResult enc = PageCodec::EncodePage(
+                            snapshot, comp_tmp, comp_cap, enc_ctx, codec_mode, kMaxFlexBlock);
+                        encoded_tier = enc.tier;
+                        if (enc.tier == PageCodec::Tier::Zero) {
+                            incompressible = false;
+                            comp_sz = 0u;
+                            got_dst = true;
+                        } else if (enc.tier == PageCodec::Tier::Incompressible) {
+                            incompressible = true;
+                            residency_.codec_tier_counts[0].fetch_add(1u, std::memory_order_relaxed);
+                        } else if (enc.encoded_size > 0u && enc.encoded_size <= kMaxFlexBlock) {
+                            incompressible = false;
+                            const uint32_t zsz = enc.encoded_size;
+                            const uint32_t dm_max_zsz = ext_wait_now ? 24576u : 45056u;
+                            const bool dm_cap_ok =
+                                (!ext_wait_now || ext_fast_dm_ram) &&
+                                (packed_dm_bytes_.load(std::memory_order_relaxed) < dm_cur_limit) &&
+                                (!swap_ready || zsz <= dm_max_zsz);
+                            const bool allow_burst = dm_cap_ok && (zsz <= kMaxFlexBlock);
+                            const uint64_t cur_w = residency_.writes.load(std::memory_order_relaxed);
+                            const uint32_t swap_max_zsz =
+                                (cur_emerg || cur_transition || (have_ms && ms.free_bytes < (1536ull << 20)) ||
+                                 cur_w >= 15000u)
+                                    ? kMaxFlexBlock
+                                    : 40960u;
+                            const bool high_roi_comp_swap = want_comp_swap && (zsz <= swap_max_zsz);
+                            const bool prefer_direct_comp_swap =
+                                !(ext_fast_dm_ram && allow_burst) &&
+                                high_roi_comp_swap && !unit_swap_blocked &&
+                                ((large_fat_or_pro && (flex_avail < (256ull * mib) || ms.free_bytes < (1792ull * mib))) ||
+                                 flex_headroom_bytes < direct_flex_thresh);
+                            dst_buf = prefer_direct_comp_swap
+                                          ? nullptr
+                                          : FlexPackAlloc(u, comp_tmp, zsz, &dst_slab, &flex_avail,
+                                                          allow_burst ? SlabGrowth::Regular : SlabGrowth::FlexOnly);
+                            if (dst_buf != nullptr) {
+                                comp_sz = zsz;
+                                got_dst = true;
+                            } else if (high_roi_comp_swap && !epoch_aborted() &&
+                                       unit_table_[u].load(std::memory_order_acquire) == (w | kSnapshotBit)) {
+                                const uint32_t aligned = (zsz + 15u) & ~15u;
+                                if (comp_stream_off + aligned > eff_comp_stream_cap ||
+                                    pending_comp_cnt >= kCompSwapItemCap) {
+                                    flush_comp_swap_batch();
+                                }
+                                const uint8_t blk_idx = static_cast<uint8_t>(comp_stream_off >> kUnitShift);
+                                const uint32_t off = static_cast<uint32_t>(comp_stream_off & (kUnitSize - 1u));
+                                uint8_t* cdst = comp_swap_buf + comp_stream_off;
+                                if (zsz >= 512u) PageCodec::StreamCopyCold(cdst, comp_tmp, zsz);
+                                else std::memcpy(cdst, comp_tmp, zsz);
+                                if (aligned > zsz) std::memset(cdst + zsz, 0, aligned - zsz);
+                                pending_comp[pending_comp_cnt++] = {u, w, phys, ps, blk_idx, off, zsz, encoded_tier};
+                                comp_stream_off += aligned;
+                                if (pending_comp_cnt >= kCompSwapItemCap) {
+                                    flush_comp_swap_batch();
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if (!got_dst && !epoch_aborted() &&
+                    unit_table_[u].load(std::memory_order_acquire) == (w | kSnapshotBit)) {
+                    const uint16_t reuse = can_spill(true) ? TryReuseSwap(u, snapshot) : kFlexSlabMalloc;
+                    if (reuse != kFlexSlabMalloc) {
+                        comp_sz = kSwapSizeMarker;
+                        dst_slab = reuse;
+                        got_dst = true;
+                    } else if ((incompressible || !swap_ready || cur_emerg || cur_transition) && can_spill(false)) {
+                        if (swap_ready && !cur_emerg) {
+                            if (pending_cnt >= eff_swap_batch) {
+                                flush_swap_batch();
+                            }
+                            if (charge_swap_budget(1u, 64u)) {
+                                PageCodec::StreamCopyCold(swap_batch_buf + pending_cnt * kUnitSize, snapshot, kUnitSize);
+                                pending_swaps[pending_cnt++] = {u, w, phys, ps, incompressible};
+                                if (pending_cnt >= eff_swap_batch) {
+                                    flush_swap_batch();
+                                }
+                                continue;
+                            }
+                        }
+                        if (charge_swap_budget(1u, 64u)) {
+                            const uint16_t swap_blk = AllocSwapBlock();
+                            if (swap_blk != kFlexSlabMalloc) {
+                                tried_swap = true;
+                                if (WriteSwap(swap_blk, u, snapshot)) {
+                                    uncomp_writes_total_.fetch_add(1, std::memory_order_relaxed);
+                                    comp_sz = kSwapSizeMarker;
+                                    dst_slab = swap_blk;
+                                    got_dst = true;
+                                } else {
+                                    FreeSwapBlock(swap_blk);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            uint64_t expected = w | kSnapshotBit;
+            const bool acquired = unit_table_[u].compare_exchange_strong(
+                expected, w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
+            if (!acquired || IsUnitPinned(u) || park_sec_[u] != ps || epoch_aborted() ||
+                ((comp_sz == kSwapSizeMarker || comp_sz == kCleanRoMarker) && unit_swap_protected(u))) {
+                if (acquired) {
+                    if (clear_stale_ro && clean_ro_ != nullptr) {
+                        clean_ro_[u].tag_off = 0ull;
+                        SetUnitCleanRo(u, false);
+                    }
+                    UnlockUnit(u, w);
+                }
+                if (comp_sz == kSwapSizeMarker) FreeSwapBlock(dst_slab);
+                if (dst_buf && comp_sz != kCleanRoMarker) FlexPackFree(dst_buf, dst_slab, comp_sz);
+                residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (clear_stale_ro && clean_ro_ != nullptr) {
+                clean_ro_[u].tag_off = 0ull;
+                SetUnitCleanRo(u, false);
+            }
+            SetUnitIncompressible(u, incompressible);
+            if (!got_dst) {
+                if (tried_swap) park_sec_[u] = cur_now_sec + 90u;
+                UnlockUnit(u, w);
+                continue;
+            }
+            const uint32_t slot_idx = AllocPackedSlot();
+            if (slot_idx == UINT32_MAX) {
+                UnlockUnit(u, w);
+                if (comp_sz == kSwapSizeMarker) FreeSwapBlock(dst_slab);
+                if (dst_buf && comp_sz != kCleanRoMarker) FlexPackFree(dst_buf, dst_slab, comp_sz);
+                break;
+            }
+            packed_slots_[slot_idx].data = dst_buf;
+            packed_slots_[slot_idx].slab_idx = dst_slab;
+            packed_slots_[slot_idx].size = comp_sz;
+            packed_slots_[slot_idx].idle_reserve = false;
+            const uint32_t cur_gen = InitSlotMetaRef1(slot_idx);
+            packed_slots_[slot_idx].state.store(1u, std::memory_order_release);
+
+            park_sec_[u] = 0u;
+            SetUnitTexCold(u, false);
+            const uint64_t packed_w = (static_cast<uint64_t>(slot_idx) << kPhysShift) |
+                                      static_cast<uint64_t>(UnitState::Packed);
+            packed_units_.fetch_add(1, std::memory_order_relaxed);
+            total_packed_units_.fetch_add(1, std::memory_order_relaxed);
+            if (comp_sz == 0u) {
+                packed_zero_units_.fetch_add(1, std::memory_order_relaxed);
+                residency_.codec_tier_counts[static_cast<size_t>(PageCodec::Tier::Zero)].fetch_add(
+                    1u, std::memory_order_relaxed);
+            } else if (comp_sz == kCleanRoMarker) {
+                packed_clean_ro_units_.fetch_add(1, std::memory_order_relaxed);
+                residency_.clean_ro_discards.fetch_add(1, std::memory_order_relaxed);
+            } else if (comp_sz == kSwapSizeMarker) {
+                packed_swap_units_.fetch_add(1, std::memory_order_relaxed);
+                live_uncomp_swap_units_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                packed_bytes_.fetch_add(comp_sz, std::memory_order_relaxed);
+                residency_.codec_tier_counts[static_cast<size_t>(encoded_tier)].fetch_add(
+                    1u, std::memory_order_relaxed);
+                ++out_pass_comp_packed;
+            }
+            UnlockUnit(u, packed_w);
+            FreePhys64K(phys);
+            if (have_ksm_hash && dst_buf != nullptr && comp_sz > 0u && comp_sz != kCleanRoMarker &&
+                !IsAnySwapSize(comp_sz)) {
+                InsertKsmSlot(ksm_hash, slot_idx, cur_gen, comp_sz);
+            }
+            ++out_pass_packed;
+            if (is_helper) residency_.burst_packed_units.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    flush_swap_batch();
+    flush_comp_swap_batch();
+}
+
+void GuestMemory::PackWorkerLoop() {
+    auto alloc_aligned_4k = [](size_t sz) -> uint8_t* {
+        void* p = nullptr;
+        return (posix_memalign(&p, 4096u, sz) == 0) ? static_cast<uint8_t*>(p) : nullptr;
+    };
+    const size_t comp_cap = std::max<size_t>(ZSTD_compressBound(kUnitSize), PageCodec::kEncodeScratchBytes);
+    PageCodec::EncoderContext enc_ctx;
+    PageCodec::DecoderContext dec_ctx;
+    auto* comp_tmp = static_cast<uint8_t*>(std::malloc(comp_cap));
+    auto* gather_tmp = static_cast<uint8_t*>(std::malloc(kUnitSize));
+    auto* snapshot = alloc_aligned_4k(kUnitSize);
+    auto* verify_buf = alloc_aligned_4k(kUnitSize);
     constexpr size_t kSwapBatchMax = 8u; // 512 KiB sequential NVMe writes
     auto* swap_batch_buf = alloc_aligned_4k(kSwapBatchMax * kUnitSize);
     auto* comp_swap_buf = alloc_aligned_4k(kSwapBatchMax * kUnitSize);
-    if (cctx == nullptr || dctx == nullptr || comp_tmp == nullptr || gather_tmp == nullptr ||
-        snapshot == nullptr || swap_batch_buf == nullptr || comp_swap_buf == nullptr) {
+    if (!enc_ctx.Init() || !dec_ctx.Init() || comp_tmp == nullptr || gather_tmp == nullptr ||
+        snapshot == nullptr || verify_buf == nullptr || swap_batch_buf == nullptr || comp_swap_buf == nullptr) {
         std::free(comp_swap_buf);
         std::free(swap_batch_buf);
+        std::free(verify_buf);
         std::free(snapshot);
         std::free(gather_tmp);
-        if (dctx) ZSTD_freeDCtx(dctx);
-        if (cctx) ZSTD_freeCCtx(cctx);
         std::free(comp_tmp);
+        enc_ctx.Shutdown();
         return;
     }
 
@@ -4628,6 +6544,15 @@ void GuestMemory::PackWorkerLoop() {
     constexpr size_t kPreallocChunkBytes = 4u * 1024u * 1024u;
     uint8_t* prealloc_zeros = nullptr;
     while (!stop_stock_.load(std::memory_order_acquire)) {
+        // A checkpoint can borrow the packer's allocator only between passes.
+        if (state_transfer_.load(std::memory_order_acquire)) {
+            DrainBurstWorkers();
+            unsigned draining = 1;
+            state_transfer_.compare_exchange_strong(draining, 2, std::memory_order_acq_rel);
+            while (state_transfer_.load(std::memory_order_acquire) == 2 &&
+                   !stop_stock_.load(std::memory_order_acquire)) usleep(2000);
+            continue;
+        }
         // Incrementally finish one-time cold_swap.bin extent allocation without ever blocking PackWorkerLoop.
         if (swap_prealloc_blocks_.load(std::memory_order_relaxed) < kPreallocSwapBlocks &&
             emergency_reclaim_waiters_.load(std::memory_order_relaxed) == 0u &&
@@ -4661,6 +6586,11 @@ void GuestMemory::PackWorkerLoop() {
         if (range_cnt == 0u) {
             usleep(2000);
             continue;
+        }
+        if (external_dm_waiters_.load(std::memory_order_acquire) != 0u &&
+            ranges[range_rr % range_cnt].count < 4096u && ranges[0].count >= 4096u) {
+            range_rr = 0u;
+            same_range_streak = 0u;
         }
         const LazyRangeSnap& cur_r = ranges[range_rr % range_cnt];
         const uint64_t lva = cur_r.va;
@@ -4703,6 +6633,19 @@ void GuestMemory::PackWorkerLoop() {
         const uint32_t now_sec = elapsed_sec + 1u; // Keep 0 reserved for "not parked"
         if (now_sec >= last_residency_log + 10u) {
             last_residency_log = now_sec;
+#ifndef MARIACHII_PUBLIC_BUILD
+            if (have_ms) {
+                const auto inv = CountColdUnits(now_sec);
+                platform::Log("memory: idle 64k elapsed_s=%u sim_mib=%u free_kib=%llu largest_kib=%llu "
+                              "target_mib=%u mapped=%u parked=%u protected=%u young=%u poor_fit=%u "
+                              "candidates=%u file_hints=%u reserve_live=%u all_packed_dm_kib=%llu",
+                              elapsed_sec, SimDmBallastMiB(), static_cast<unsigned long long>(ms.free_bytes >> 10),
+                              static_cast<unsigned long long>(ms.largest_bytes >> 10),
+                              static_cast<unsigned>(ColdReserve::kTarget >> 20), inv.mapped, inv.parked,
+                              inv.protected_units, inv.too_recent, inv.poor_fit, inv.candidates,
+                              inv.file_hints, inv.reserve_live, static_cast<unsigned long long>(PackedDmBytes() >> 10));
+            }
+#endif
             LogResidency();
         }
         const uint32_t pmode = packer_mode_.load(std::memory_order_acquire);
@@ -4737,10 +6680,15 @@ void GuestMemory::PackWorkerLoop() {
             gov_refaults = cur_ref;
             gov_unpacks = cur_unp;
             gov_reads = cur_rds;
-            // Below 1.5 GiB DM Free, never let normal unpacks freeze cold reclaim for 30s;
-            // above 1.5 GiB (both Pro and Fat/Slim gameplay), back off immediately on live churn.
-            const bool below_low_dm = have_ms && ms.free_bytes < (1536ull * mib);
-            if (delta_ref > 8u || (!below_low_dm && (delta_unp > 32u || delta_rds > 8u))) {
+            const bool below_low_dm = have_ms &&
+                ms.free_bytes < ((ms.total_bytes >= 6144ull * mib ? 1792ull : 1536ull) * mib);
+            const bool below_reclaim_target = have_ms && ms.total_bytes >= (6144ull * mib) &&
+                                              ms.free_bytes < (1408ull * mib);
+            if (below_reclaim_target) {
+                cold_maint_extra_age = std::min<uint32_t>(4u, cold_maint_extra_age);
+                swap_backoff_until = 0u;
+                cold_maint_backoff_until = 0u;
+            } else if (delta_ref > 8u || (!below_low_dm && (delta_unp > 32u || delta_rds > 8u))) {
                 cold_maint_extra_age = std::min<uint32_t>(below_low_dm ? 10u : 40u, cold_maint_extra_age + 15u);
                 swap_backoff_until = now_sec + (below_low_dm ? 8u : 30u);
                 cold_maint_backoff_until = now_sec + (below_low_dm ? 8u : 30u);
@@ -4751,19 +6699,18 @@ void GuestMemory::PackWorkerLoop() {
                 cold_maint_extra_age = (cold_maint_extra_age >= 5u) ? (cold_maint_extra_age - 5u) : 0u;
             }
         }
+        const bool large_dm = have_ms && ms.total_bytes >= (6144ull * mib);
+        const bool steady_active = steady_rendering_.load(std::memory_order_relaxed);
         const uint64_t eff_cold_maint_water = gameplay ? kGameplayColdWater : kColdMaintWater;
         const uint64_t eff_clean_ro_water = gameplay ? kGameplayColdExitWater : kCleanRoWater;
         const bool gameplay_cold_needed = UpdateGameplayColdBand(ms.free_bytes, gameplay);
-        // Fragmentation alone justifies compaction, not parking the live working set.
-        const uint64_t park_water = (transition ? 5120u : gameplay ? 320u : aggressive_pack ? 4096u : 2304u) * mib;
-        const uint64_t pack_water = (transition ? 4096u : gameplay ? 320u : aggressive_pack ? 2048u : 1792u) * mib;
-        const uint64_t high_water = (transition ? 4352u : gameplay ? 320u : aggressive_pack ? 2304u : 2048u) * mib;
+        const uint64_t park_water = (transition ? 5120u : gameplay ? 320u : aggressive_pack ? 4096u : (large_dm && !steady_active ? 4096u : 2304u)) * mib;
+        const uint64_t pack_water = (transition ? 4096u : gameplay ? 320u : aggressive_pack ? 2048u : (large_dm && !steady_active ? 3584u : 1792u)) * mib;
+        const uint64_t high_water = (transition ? 4352u : gameplay ? 320u : aggressive_pack ? 2304u : (large_dm && !steady_active ? 4096u : 2048u)) * mib;
         const bool upper_dm_full = (dm_lower_blocks_live_.load(std::memory_order_relaxed) > 16u);
         const bool low_contig = (ms.largest_bytes < 24ull * 1024 * 1024);
         const uint32_t pool_free_subs_init = dm_free_subunits_.load(std::memory_order_relaxed);
         uint32_t pool_free_subs = pool_free_subs_init;
-        // Only run Pass 0 compaction when pool fragmentation is genuinely high, DM/largest is tight,
-        // or a loading-screen scene transition is actively compacting old-map blocks.
         const uint32_t waiters = emergency_reclaim_waiters_.load(std::memory_order_acquire);
         const uint32_t ext_waiters = external_dm_waiters_.load(std::memory_order_acquire);
         const bool emerg = (waiters != 0u) || (ext_waiters != 0u);
@@ -4773,30 +6720,38 @@ void GuestMemory::PackWorkerLoop() {
         }
         size_t flex_avail_pre = 0;
         (void)sceKernelAvailableFlexibleMemorySize(&flex_avail_pre);
+        bool reuse_dm = false;
         auto calc_flex_holes = [&]() -> uint64_t {
             uint64_t holes = 0ull;
+            reuse_dm = false;
+            if (mutexes_ready_) pthread_mutex_lock(&flex_alloc_mtx_);
             for (size_t fi = 0; fi < kMaxFlexPackSlabs; ++fi) {
                 const auto& sl = flex_slabs_[fi];
-                if (sl.pool.Base() && sl.dm_phys < 0 && sl.dm_sub_count == 0u) {
+                if (!sl.pool.Base()) continue;
+                if (sl.dm_phys < 0 && sl.dm_sub_count == 0u) {
                     holes += sl.pool.FreeBytes();
+                } else if (sl.pool.FreeBytes() >= ColdReserve::kMaxPayload) {
+                    reuse_dm = true;
                 }
             }
+            if (mutexes_ready_) pthread_mutex_unlock(&flex_alloc_mtx_);
             return holes;
         };
         uint64_t flex_hole_bytes = calc_flex_holes();
-        const uint64_t flex_free_above_floor = (flex_avail_pre > 32ull * mib) ? (flex_avail_pre - 32ull * mib) : 0ull;
+        const uint64_t flex_free_above_floor = (flex_avail_pre > 224ull * mib) ? (flex_avail_pre - 224ull * mib) : 0ull;
         uint64_t flex_headroom_bytes = flex_free_above_floor + flex_hole_bytes;
-        // Use Flex first, retaining the same headroom for shader compilation and heap fallback.
         const bool boot_flex_precool =
             have_ms && !emerg && !transition && !gameplay && elapsed_sec >= 15u &&
             dm_blocks_live_.load(std::memory_order_relaxed) >= 1792u &&
-            flex_avail_pre >= 128ull * mib;
-        // When writes are capped, reclaim old, unmapped content without inducing new
-        // storage traffic. A recently faulted page or a demand read yields the worker.
+            flex_avail_pre >= 256ull * mib;
+        const bool boot_ram_precool =
+            have_ms && !emerg && !transition && !gameplay && !steady_active &&
+            large_dm && elapsed_sec >= 18u && ms.free_bytes < (4096ull * mib);
+        const bool gameplay_ram_precool =
+            have_ms && !emerg && !transition && gameplay && large_dm &&
+            ms.free_bytes < (1536ull * mib);
         const uint64_t write_count = residency_.writes.load(std::memory_order_relaxed);
         const uint64_t last_read = last_swap_read_ns_.load(std::memory_order_relaxed);
-        const bool storage_capped = gameplay && (ms.free_bytes >= kGameplaySwapCapWater ||
-                                                 ColdReserve::StorageCapped(ms.free_bytes, write_count));
         const bool idle = reserve.Update(have_ms && gameplay, ms.free_bytes, now_ns,
                                          unpack_faults_.load(std::memory_order_relaxed),
                                          residency_.reserve_faults.load(std::memory_order_relaxed)) &&
@@ -4804,48 +6759,87 @@ void GuestMemory::PackWorkerLoop() {
             now_ns >= last_read && now_ns - last_read >= ColdReserve::kQuietNs &&
             !swap_readers_.load(std::memory_order_acquire) &&
             !host_io_active_.load(std::memory_order_acquire);
-        if (idle && now_ns >= next_slab_compaction && packed_dm_bytes_.load(std::memory_order_relaxed)) {
+        const bool returning = have_ms && gameplay && !emerg &&
+                               ms.free_bytes >= std::max<uint64_t>(park_water, 1664ull * mib) &&
+                               reserve.Returning(now_ns);
+        const bool writes_quiet =
+            !swap_readers_.load(std::memory_order_acquire) &&
+            (ext_waiters != 0u || now_ns >= write_after_ns_.load(std::memory_order_relaxed)) &&
+            (last_read == 0u || now_ns < last_read || now_ns - last_read >= 25'000'000ull);
+        const bool below_reclaim_floor = large_dm && ms.free_bytes < (1408ull * mib) && write_count < 64000u && writes_quiet;
+        const bool storage_capped = gameplay && !below_reclaim_floor &&
+                                    (returning || ms.free_bytes >= kGameplaySwapCapWater ||
+                                     ColdReserve::StorageCapped(ms.free_bytes, write_count));
+        const bool regroup = returning && ms.free_bytes < kGameplayColdExitWater &&
+                             packed_dm_bytes_.load(std::memory_order_relaxed);
+        int regroup_delay_ms = 3;
+        if (regroup || (idle && now_ns >= next_slab_compaction && packed_dm_bytes_.load(std::memory_order_relaxed))) {
             const auto before = packed_dm_bytes_.load(std::memory_order_relaxed);
-            const size_t moved = CompactPackedDm(gather_tmp, ranges.data(), range_cnt, ColdReserve::kBatch);
+            const size_t moved = CompactPackedDm(gather_tmp, ranges.data(), range_cnt, ColdReserve::kBatch, regroup);
             const auto after = packed_dm_bytes_.load(std::memory_order_relaxed);
             residency_.ram_relocated.fetch_add(moved, std::memory_order_relaxed);
-            if (after < before) residency_.ram_returned.fetch_add(before - after, std::memory_order_relaxed);
+            if (after < before) {
+                residency_.ram_returned.fetch_add(before - after, std::memory_order_relaxed);
+                regroup_delay_ms = 1;
+            }
             next_slab_compaction = now_ns + (moved ? 50'000'000ull : ColdReserve::kQuietNs);
         }
+        const auto held_slabs = packed_dm_bytes_.load(std::memory_order_relaxed);
+        const auto slab_budget = ColdReserve::SlabBudget(ms.free_bytes);
+        const bool recover_holes = idle && storage_capped && held_slabs &&
+            held_slabs + 2 * kFlexPackSlabBytes >= slab_budget && pool_free_subs > kDmBlockUnits;
         const bool reserve_only = idle && storage_capped &&
-            (flex_headroom_bytes >= 2ull * mib ||
-             packed_dm_bytes_.load(std::memory_order_relaxed) < ColdReserve::SlabBudget(ms.free_bytes));
+            (flex_headroom_bytes >= 2ull * mib || reuse_dm || held_slabs < slab_budget || recover_holes);
         const bool normal_maint =
             have_ms && !emerg && !transition && !storage_capped && elapsed_sec >= 8u &&
-            now_sec >= cold_maint_backoff_until &&
-            (gameplay ? gameplay_cold_needed : (ms.free_bytes < kCleanRoWater || boot_flex_precool));
+            (now_sec >= cold_maint_backoff_until || (large_dm && ms.free_bytes < (1536ull * mib)) || ext_waiters != 0u) &&
+            (gameplay ? gameplay_cold_needed : (ms.free_bytes < kCleanRoWater || boot_flex_precool || boot_ram_precool));
         const bool cold_maint = normal_maint || reserve_only;
         const uint64_t flex_rot_thresh = (ms.free_bytes < eff_clean_ro_water) ? (96ull * mib) : (80ull * mib);
+        const bool urgent_flex_reclaim =
+            large_dm &&
+            swap_preallocated_.load(std::memory_order_relaxed) &&
+            (flex_avail_pre < 192ull * mib) &&
+            (flex_slab_bytes_.load(std::memory_order_relaxed) > 0u);
+        const bool host_io_quiet_or_bypass =
+            (host_io_active_.load(std::memory_order_acquire) == 0u) ||
+            (!reserve_only && ((large_dm && ms.free_bytes < (1792ull * mib)) || urgent_flex_reclaim || ext_waiters != 0u));
+        const bool swap_backoff_bypass =
+            (now_sec >= swap_backoff_until) || (large_dm && ms.free_bytes < (1536ull * mib)) || ext_waiters != 0u;
         const bool need_flex_rotate =
-            have_ms && !emerg && !transition &&
-            swap_preallocated_.load(std::memory_order_relaxed) &&
-            ms.free_bytes < eff_cold_maint_water &&
-            flex_headroom_bytes < flex_rot_thresh &&
-            now_sec >= swap_backoff_until &&
-            host_io_active_.load(std::memory_order_acquire) == 0u;
+            urgent_flex_reclaim ||
+            (have_ms && !emerg && !transition &&
+             swap_preallocated_.load(std::memory_order_relaxed) &&
+             ms.free_bytes < eff_cold_maint_water &&
+             flex_headroom_bytes < flex_rot_thresh &&
+             swap_backoff_bypass &&
+             host_io_quiet_or_bypass);
+        const uint64_t pdm_drain_floor =
+            gameplay_ram_precool ? ((ms.free_bytes < (1344ull * mib)) ? (256ull * mib) : (320ull * mib)) : 0ull;
         const bool need_dm_drain =
-            have_ms && !emerg && !transition && !reserve_only &&
-            BackgroundWriteAllowed(now_ns, ms.free_bytes, false, gameplay) &&
-            swap_preallocated_.load(std::memory_order_relaxed) &&
-            (packed_dm_bytes_.load(std::memory_order_relaxed) > 0u || need_flex_rotate) &&
-            now_sec >= swap_backoff_until &&
-            host_io_active_.load(std::memory_order_acquire) == 0u;
+            urgent_flex_reclaim ||
+            (have_ms && (!emerg || ext_waiters != 0u) && !transition && !reserve_only && !returning &&
+             BackgroundWriteAllowed(now_ns, ms.free_bytes, false, gameplay) &&
+             swap_preallocated_.load(std::memory_order_relaxed) &&
+             (packed_dm_bytes_.load(std::memory_order_relaxed) > pdm_drain_floor || need_flex_rotate) &&
+             swap_backoff_bypass &&
+             host_io_quiet_or_bypass);
         const bool texcold_flex_only = false;
         const bool frag_danger = (ms.largest_bytes < 16ull * 1024 * 1024 && ms.free_bytes < 768ull * 1024 * 1024);
-        // Give sequential reserve sweeps time to empty adjacent blocks.
-        // Repacking each handful of holes moves the very next pages to
-        // be compressed. Keep the pressure and transition triggers intact.
+        const bool tight_dm_or_frag =
+            ext_waiters != 0u || (large_dm && (ms.free_bytes < (1536ull * mib) || ms.largest_bytes < (32ull * mib)));
         const uint32_t cold_compact_at = reserve_only ? 512u : 128u;
-        const bool pool_bloated = (pool_free_subs >= 2048u) ||
+        const bool fat_gameplay_frag =
+            have_ms && ms.total_bytes >= (6144ull * mib) &&
+            (ms.free_bytes < (1792ull * mib) || ms.largest_bytes < (64ull * mib)) &&
+            pool_free_subs >= 128u;
+        const bool pool_bloated = recover_holes || (pool_free_subs >= 2048u) ||
                                   (pool_free_subs >= 1024u && (ms.free_bytes < 512ull * 1024 * 1024 || ms.largest_bytes < 32ull * 1024 * 1024)) ||
                                   (upper_dm_full && pool_free_subs >= 512u) ||
                                   (emerg && pool_free_subs >= (ext_waiters != 0u ? 1u : 512u)) ||
+                                  (tight_dm_or_frag && pool_free_subs >= 16u) ||
                                   (frag_danger && pool_free_subs >= 128u) ||
+                                  fat_gameplay_frag ||
                                   (cold_maint && pool_free_subs >= cold_compact_at) ||
                                   (transition && pool_free_subs >= 64u);
         if (!emerg) retry_emergency = false;
@@ -4854,7 +6848,12 @@ void GuestMemory::PackWorkerLoop() {
             range_rr = 0u;
             same_range_streak = 0u;
             idle_ranges_swept = 0u;
-            for (int sl = 0; sl < 50 && !stop_stock_.load(std::memory_order_acquire) &&
+            const int idle_ms = (large_dm && ms.free_bytes < (1536ull * mib))
+                                    ? 1
+                                    : ((large_dm && ms.free_bytes < (1792ull * mib))
+                                           ? 4
+                                           : (regroup ? regroup_delay_ms : 50));
+            for (int sl = 0; sl < idle_ms && !stop_stock_.load(std::memory_order_acquire) &&
                              emergency_reclaim_waiters_.load(std::memory_order_acquire) == 0u &&
                              external_dm_waiters_.load(std::memory_order_acquire) == 0u &&
                              scene_transition_reclaim_.load(std::memory_order_acquire) == 0u; ++sl) {
@@ -4866,8 +6865,11 @@ void GuestMemory::PackWorkerLoop() {
         const bool urgent = emerg || transition || ms.free_bytes < urgent_water;
         const bool critical = emerg || transition || ms.free_bytes < 128u * mib ||
                               (ms.free_bytes < 256u * mib && ms.largest_bytes < 8u * mib);
-        const bool force_cold = emerg && retry_emergency;
-        if (!emerg && !transition && !critical && host_io_active_.load(std::memory_order_acquire) != 0u) {
+        const bool force_cold =
+            ((ext_waiters != 0u) && (!steady_active || ms.free_bytes < (384ull * mib))) ||
+            (emerg && retry_emergency);
+        if (!emerg && !transition && !critical && !(large_dm && ms.free_bytes < (1792ull * mib)) &&
+            !(large_dm && flex_avail_pre < (192ull * mib)) && host_io_active_.load(std::memory_order_acquire) != 0u) {
             usleep(2000);
             continue;
         }
@@ -4878,8 +6880,6 @@ void GuestMemory::PackWorkerLoop() {
             }
             pool_free_subs = dm_free_subunits_.load(std::memory_order_relaxed);
         }
-        // Strictly below Guest CPU (600) and GPU (384) during normal play; elevate to 600 on CCX-1
-        // during loading-screen transitions and 590 while a faulting guest thread waits on OOM reclaim.
         const int base_pack_prio = emerg ? 590 : (transition ? 600 : (critical ? 610 : (urgent ? 660 : 720)));
         scePthreadSetprio(pthread_self(), base_pack_prio);
         uint64_t pass_parked = 0;
@@ -4893,34 +6893,47 @@ void GuestMemory::PackWorkerLoop() {
             return KeepActiveMappings(gameplay, emerg, ms.free_bytes, ms.largest_bytes, reserve_mib);
         };
 
-        // Spill Direct Memory packed slabs first (kind=1), and automatically fall through to
-        // oldest cold Flex slabs (kind=2, >= 20s old) whenever Flex headroom < 80 MiB so pinned
-        // DM slabs can never deadlock Flex rotation and swap-protected pages always fit in Flex RAM.
-        if (need_dm_drain && !keep_warm() && !stop_stock_.load(std::memory_order_acquire)) {
+        const uint64_t min_flex_compact_holes = (flex_avail_pre < (192ull * mib)) ? (4ull * mib) : (16ull * mib);
+        if (have_ms && flex_hole_bytes >= min_flex_compact_holes && flex_avail_pre < (224ull * mib) &&
+            packed_bytes_.load(std::memory_order_relaxed) > 0u && !stop_stock_.load(std::memory_order_acquire)) {
+            const size_t moved_flex = CompactPackedDm(
+                gather_tmp, ranges.data(), range_cnt, ColdReserve::kBatch, /*returning=*/false, /*compact_flex=*/true);
+            if (moved_flex > 0u) {
+                residency_.ram_relocated.fetch_add(moved_flex, std::memory_order_relaxed);
+                (void)sceKernelAvailableFlexibleMemorySize(&flex_avail_pre);
+                flex_hole_bytes = calc_flex_holes();
+                flex_headroom_bytes =
+                    ((flex_avail_pre > 224ull * mib) ? (flex_avail_pre - 224ull * mib) : 0ull) + flex_hole_bytes;
+            }
+        }
+
+        if (need_dm_drain && (urgent_flex_reclaim || !keep_warm()) && !stop_stock_.load(std::memory_order_acquire)) {
             const uint64_t dm_now_ns = platform::NowNs();
             const uint64_t dm_last_rd = last_swap_read_ns_.load(std::memory_order_relaxed);
             const uint64_t pdm_cur = packed_dm_bytes_.load(std::memory_order_relaxed);
             const bool reads_quiet = (dm_last_rd == 0u || dm_now_ns < dm_last_rd ||
                                       dm_now_ns - dm_last_rd >= 50'000'000ull);
             const bool allow_drain_now =
-                (reads_quiet || flex_headroom_bytes < (64ull * mib) || pdm_cur > (64ull * mib) ||
-                 ms.free_bytes < (1024ull * mib)) &&
-                BackgroundWriteAllowed(dm_now_ns, ms.free_bytes, false, gameplay);
+                (urgent_flex_reclaim && residency_.writes.load(std::memory_order_relaxed) < kSpeculativeWriteLimit) ||
+                ((reads_quiet || flex_headroom_bytes < (64ull * mib) || pdm_cur > (64ull * mib) ||
+                  ms.free_bytes < (1024ull * mib)) &&
+                 BackgroundWriteAllowed(dm_now_ns, ms.free_bytes, false, gameplay));
             if (allow_drain_now && (pdm_cur > 0u || need_flex_rotate)) {
                 const size_t drained = DrainPackedDmToSwapStep(
-                    dctx, gather_tmp, comp_tmp, comp_swap_buf, kSwapBatchMax,
+                    &dec_ctx, gather_tmp, comp_tmp, comp_swap_buf, kSwapBatchMax,
                     ranges.data(), range_cnt, now_sec, ms.free_bytes,
-                    /*max_slabs=*/need_flex_rotate ? 8u : 4u,
-                    /*max_units=*/(pdm_cur > (48ull * mib) || flex_headroom_bytes < (80ull * mib)) ? 192u : 64u,
-                    /*pace_sleep=*/true,
-                    /*allow_flex_rotate=*/need_flex_rotate,
-                    /*gameplay=*/gameplay);
+                    urgent_flex_reclaim ? 32u : (need_flex_rotate ? 8u : 4u),
+                    urgent_flex_reclaim ? 512u : ((pdm_cur > (48ull * mib) || flex_headroom_bytes < (80ull * mib)) ? 192u : 64u),
+                    !urgent_flex_reclaim,
+                    need_flex_rotate,
+                    gameplay,
+                    urgent_flex_reclaim);
                 pass_packed += drained;
                 if (drained > 0u) {
                     (void)sceKernelAvailableFlexibleMemorySize(&flex_avail_pre);
                     flex_hole_bytes = calc_flex_holes();
                     flex_headroom_bytes =
-                        ((flex_avail_pre > 32ull * mib) ? (flex_avail_pre - 32ull * mib) : 0ull) + flex_hole_bytes;
+                        ((flex_avail_pre > 224ull * mib) ? (flex_avail_pre - 224ull * mib) : 0ull) + flex_hole_bytes;
                     if (ps5_memory_query(&ms)) {
                         platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
                     }
@@ -4928,37 +6941,39 @@ void GuestMemory::PackWorkerLoop() {
             }
         }
 
-        // Pass 0: Gently defragment nearly-empty 2 MiB DmBlocks per pass (only touching Warm pages when critical)
-        // so contiguous chunks return to PS5 DM without vm_map TLB-shootdown bursts!
-        if (pool_bloated) {
-            // Coalesce fragmented 2 MiB DmBlocks via dm_phys_view_base_ (zero syscalls on Parked units!),
-            // scaling aggressively when hundreds of MiB of free sub-units are trapped across dense blocks.
-            const uint32_t compact_max = emerg ? ((pool_free_subs >= 1024u) ? 32u : 8u)
+        if (pool_bloated || ext_waiters != 0u) {
+            const uint32_t tight_compact_max = (pool_free_subs >= 1024u) ? 64u : 32u;
+            const uint32_t fat_compact_max = (ms.largest_bytes < (32ull * mib) || ms.free_bytes < (1536ull * mib)) ? 32u : 16u;
+            const uint32_t compact_max = (ext_waiters != 0u) ? 64u
+                                               : (emerg ? ((pool_free_subs >= 1024u) ? 64u : 32u)
                                                : (transition ? 384u
-                                               : (critical ? ((pool_free_subs >= 4096u) ? 128u : ((pool_free_subs >= 1024u) ? 64u : 24u))
-                                                           : (urgent ? ((pool_free_subs >= 4096u) ? 64u : 24u)
-                                                                     : (pool_free_subs >= 4096u ? 16u : 4u))));
+                                               : (critical ? ((pool_free_subs >= 4096u) ? 128u : ((pool_free_subs >= 1024u) ? 64u : 32u))
+                                                           : (tight_dm_or_frag ? tight_compact_max
+                                                           : (urgent ? ((pool_free_subs >= 4096u) ? 64u : 32u)
+                                                                     : (fat_gameplay_frag ? fat_compact_max
+                                                                                          : (pool_free_subs >= 4096u ? 16u : 4u)))))));
             pass_compacted = CompactNearlyEmptyDmBlocks(
                 reserve_only ? 16u : compact_max,
-                !reserve_only && (critical || (urgent && pool_free_subs >= 1024u) || upper_dm_full || low_contig) &&
-                    (emerg || transition || host_io_active_.load(std::memory_order_acquire) == 0u),
-                critical);
+                !reserve_only && (ext_waiters != 0u || critical || (urgent && pool_free_subs >= 1024u) || upper_dm_full || low_contig || tight_dm_or_frag) &&
+                    (emerg || transition || tight_dm_or_frag || host_io_active_.load(std::memory_order_acquire) == 0u),
+                critical || tight_dm_or_frag);
             if (pass_compacted > 0u && ps5_memory_query(&ms)) {
                 platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
             }
-            // When anchored (pinned / non-lazy) DmBlocks hold free sub-units that cannot coalesce into
-            // whole 2 MiB blocks, return those free 64 KiB sub-ranges directly to PS5 Direct Memory.
-            if (!transition && (ext_waiters != 0u || emerg || frag_danger || cold_maint || ms.free_bytes < 768ull * 1024 * 1024) &&
-                dm_free_subunits_.load(std::memory_order_relaxed) > (ext_waiters != 0u ? 0u : (emerg ? 64u : ((frag_danger || cold_maint) ? 128u : 512u)))) {
-                const size_t rel_s = ReleaseTrappedDmSubunits(
-                    (ext_waiters != 0u || emerg) ? 8192u : (critical || frag_danger ? 4096u : 1024u),
-                    ext_waiters != 0u ? 0u : (emerg ? 64u : ((frag_danger || cold_maint) ? 128u : 512u)));
+            const size_t keep = (ext_waiters != 0u) ? 0u
+                                : tight_dm_or_frag ? 0u
+                                : emerg ? 64u : recover_holes ? kDmBlockUnits
+                                : (frag_danger || cold_maint || fat_gameplay_frag) ? 128u : 512u;
+            if (!transition && (ext_waiters != 0u || emerg || tight_dm_or_frag || frag_danger || cold_maint || fat_gameplay_frag || ms.free_bytes < 768ull * 1024 * 1024) &&
+                dm_free_subunits_.load(std::memory_order_relaxed) > keep) {
+                const size_t limit = (ext_waiters != 0u || emerg || tight_dm_or_frag) ? 8192u : recover_holes ? ColdReserve::kBatch
+                                                        : (critical || frag_danger || fat_gameplay_frag) ? 4096u : 1024u;
+                const size_t rel_s = ReleaseTrappedDmSubunits(limit, keep);
                 if (rel_s > 0u && ps5_memory_query(&ms)) {
                     platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
                 }
             }
         }
-        // The reserve pass only visits parked units. It never revokes active mappings.
         if (!emerg && ((!cold_maint && !need_dm_drain) || (!pool_bloated && !reserve_only && keep_warm())) &&
             (!transition || transition_pass_done_.load(std::memory_order_relaxed) != 0u) &&
             ms.free_bytes >= park_water) {
@@ -4977,7 +6992,7 @@ void GuestMemory::PackWorkerLoop() {
                               static_cast<unsigned long long>(packed_swap_units_.load(std::memory_order_relaxed)),
                               static_cast<unsigned long long>(unpack_faults_.load(std::memory_order_relaxed)));
             }
-            for (int sl = 0; sl < 60 && !stop_stock_.load(std::memory_order_acquire) &&
+            for (int sl = 0; sl < (regroup ? regroup_delay_ms : 60) && !stop_stock_.load(std::memory_order_acquire) &&
                              emergency_reclaim_waiters_.load(std::memory_order_acquire) == 0u &&
                              external_dm_waiters_.load(std::memory_order_acquire) == 0u &&
                              (scene_transition_reclaim_.load(std::memory_order_acquire) == 0u ||
@@ -4988,28 +7003,35 @@ void GuestMemory::PackWorkerLoop() {
         }
 
         // Pass 1: Park Warm lazy-heap units below park_water in batched 8 MiB runs.
-        // Skip Pass 1 during normal loading-screen transitions because BeginSceneTransitionReclaim()
-        // already batch-parked 100% of old-map units, so every remaining Warm unit belongs to the
-        // incoming map and must stay Warm in RAM!
-        const bool low_load_reclaim = !gameplay ? (ms.free_bytes < (2560ull * mib)) : (ms.free_bytes < (1280ull * mib));
-        const size_t max_park_chunks = (reserve_only || keep_warm()) ? 0u : emerg ? (force_cold ? 1u : 8u)
+        const bool instant_reclaim = (ext_waiters != 0u) || (large_dm && ms.free_bytes < (1536ull * mib));
+        const bool low_load_reclaim = !gameplay ? (boot_ram_precool || ms.free_bytes < (2560ull * mib))
+                                                : (large_dm ? (ms.free_bytes < (1792ull * mib)) : (ms.free_bytes < (1280ull * mib)));
+        const size_t max_park_chunks = (ext_waiters != 0u) ? 64u
+                                             : ((reserve_only || keep_warm()) ? 0u
+                                             : (instant_reclaim ? 32u
+                                             : (emerg ? (force_cold ? 1u : 8u)
                                              : (transition ? ((ms.free_bytes < 512ull * 1024 * 1024) ? 16u : 0u)
-                                                           : (critical ? 12u
-                                                                       : (urgent ? 8u : ((gameplay && !low_load_reclaim) ? 2u : 4u))));
+                                                           : (critical ? 16u
+                                                                       : (boot_ram_precool ? 48u
+                                                                       : (urgent || low_load_reclaim ? 12u : 4u)))))));
+        const size_t park_start_rel = (park_cursor >= lcount) ? 0u : park_cursor;
         size_t park_scanned = 0;
         size_t park_chunks = 0;
         while (park_chunks < max_park_chunks && park_scanned < lcount && !stop_stock_.load(std::memory_order_acquire) &&
-               host_io_active_.load(std::memory_order_acquire) == 0u) {
+               ((large_dm && ms.free_bytes < (1792ull * mib)) || ext_waiters != 0u || host_io_active_.load(std::memory_order_acquire) == 0u)) {
             pthread_mutex_lock(&park_io_mtx_);
             packer_parking_.store(1u, std::memory_order_seq_cst);
-            if (host_io_active_.load(std::memory_order_seq_cst) != 0u) {
+            if (!(large_dm && ms.free_bytes < (1792ull * mib)) && ext_waiters == 0u &&
+                host_io_active_.load(std::memory_order_seq_cst) != 0u) {
                 packer_parking_.store(0u, std::memory_order_release);
                 pthread_mutex_unlock(&park_io_mtx_);
                 break;
             }
             if (park_cursor >= lcount) park_cursor = 0;
             const size_t rel0 = park_cursor;
-            const size_t cap_run = (!emerg && !transition && !critical && cold_maint) ? 16u : 128u;
+            const size_t cap_run = (!instant_reclaim && !emerg && !transition && !critical && cold_maint)
+                                       ? (boot_ram_precool ? 64u : 16u)
+                                       : 128u;
             const size_t max_run = (lcount - rel0 < cap_run) ? (lcount - rel0) : cap_run;
             park_cursor += max_run;
             park_scanned += max_run;
@@ -5034,8 +7056,6 @@ void GuestMemory::PackWorkerLoop() {
                 }
                 const bool bump_prio = (base_pack_prio > 599);
                 if (bump_prio) {
-                    // Allow CPU 5 backup strictly during the ~50 us TryLockUnit critical section so
-                    // gpu_thread waking on CPU 12 never delays kBusyBit release, while staying off Guest Cores 4-5.
                     scePthreadSetaffinity(pthread_self(), (1ull << 12) | (1ull << 5));
                     scePthreadSetprio(pthread_self(), 599);
                 }
@@ -5078,7 +7098,6 @@ void GuestMemory::PackWorkerLoop() {
                     if (parked) {
                         park_sec_[u0 + k] = now_sec;
                         RecordPrefetchWasted(u0 + k);
-                        // Any Warm page was mapped RW in fastmem, so prior compressibility is stale.
                         SetUnitIncompressible(u0 + k, false);
                         const uint64_t pw = (run_words[k] & ~kStateMask) | static_cast<uint64_t>(UnitState::Parked);
                         UnlockUnit(u0 + k, pw);
@@ -5098,39 +7117,84 @@ void GuestMemory::PackWorkerLoop() {
             pthread_mutex_unlock(&park_io_mtx_);
             if (parked_any) {
                 ++park_chunks;
-                if (!emerg && !transition && emergency_reclaim_waiters_.load(std::memory_order_relaxed) == 0u) {
+                if (!instant_reclaim && !emerg && !transition &&
+                    emergency_reclaim_waiters_.load(std::memory_order_relaxed) == 0u) {
                     const bool fast_cold = cold_maint && ms.free_bytes < eff_clean_ro_water;
                     usleep(critical ? 1500 : (fast_cold ? 1500 : (urgent ? 2500 : 6000)));
                 }
             }
         }
 
-        // Pass 2: Pack cold Parked pages into PS5 Flexible Memory + 2 MiB Zstd DM slabs
-        // in paced batches (or unthrottled zero-syscall sweeps during loading-screen transitions).
-        if (transition && transition_reset_cursor_.exchange(0u, std::memory_order_acq_rel) != 0u) {
-            for (size_t& pc : pack_cursors) pc = 0;
-        }
+        // Pass 2: Burst-parallel (during transition / external-DM) or steady single-packer Pass 2.
         const uint32_t trans_sec = transition_start_sec_.load(std::memory_order_acquire);
-        const bool pure_boot_precool = boot_flex_precool && ms.free_bytes >= eff_cold_maint_water;
-        const uint32_t cold_maint_gen_age =
-            ((gameplay && !low_load_reclaim) ? 24u : (low_load_reclaim ? 6u : (pure_boot_precool ? 25u : 10u))) +
-            cold_maint_extra_age;
-        const uint32_t pack_age = (emerg || transition) ? 0u : (critical ? 5u : (cold_maint ? cold_maint_gen_age : (gameplay ? 50u : (urgent ? 8u : 15u))));
-        const size_t max_attempts = reserve_only ? ColdReserve::kBatch : transition ? 32768u : (emerg ? 4096u : (critical ? 2048u : (urgent ? 1024u : (cold_maint ? ((gameplay && !low_load_reclaim) ? 4096u : ((ms.free_bytes < eff_clean_ro_water) ? 8192u : 4096u)) : 384u))));
-        const size_t pace_mask = (cold_maint && ms.free_bytes < eff_clean_ro_water) ? 255u : ((urgent || cold_maint) ? 127u : 7u);
         bool cur_emerg = emerg;
         const bool cur_transition = transition;
+        size_t scanned_total = 0;
+        size_t attempts = 0;
+        size_t max_attempts = 0;
+        size_t flex_avail = 0;
+        (void)sceKernelAvailableFlexibleMemorySize(&flex_avail);
         auto transition_changed = [&] {
             return (scene_transition_reclaim_.load(std::memory_order_acquire) != 0) != cur_transition ||
                    (cur_transition && (transition_start_sec_.load(std::memory_order_acquire) != trans_sec ||
                                        transition_reset_cursor_.load(std::memory_order_acquire) != 0u));
         };
+
+        if (IsBurstEligible()) {
+            bool should_arm = (ext_waiters != 0u);
+            if (cur_transition && transition_reset_cursor_.exchange(0u, std::memory_order_acq_rel) != 0u) {
+                for (size_t& pc : pack_cursors) pc = 0;
+                should_arm = true;
+            } else if (ext_waiters != 0u && pass_parked > 0u) {
+                pack_cursor = park_start_rel;
+            }
+            if (should_arm || burst_work_ == nullptr || burst_work_->total_chunks.load(std::memory_order_acquire) == 0u) {
+                ArmBurstWork(cur_transition, ext_waiters != 0u, should_arm && cur_transition);
+                WakeBurstHelpers();
+            }
+            if (burst_work_ != nullptr &&
+                burst_work_arming_.load(std::memory_order_acquire) == 0u) {
+                burst_work_readers_.fetch_add(1u, std::memory_order_seq_cst);
+                if (burst_work_arming_.load(std::memory_order_seq_cst) == 0u &&
+                    burst_work_->next_chunk.load(std::memory_order_acquire) <
+                        burst_work_->total_chunks.load(std::memory_order_acquire)) {
+                    const uint64_t my_epoch = burst_work_->epoch.load(std::memory_order_acquire);
+                    RunBurstChunks(my_epoch, /*is_helper=*/false, enc_ctx, dec_ctx, comp_tmp, comp_cap,
+                                   gather_tmp, snapshot, verify_buf, swap_batch_buf, comp_swap_buf,
+                                   pass_packed, pass_comp_packed);
+                }
+                burst_work_readers_.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+            DrainBurstWorkers();
+            scePthreadSetprio(pthread_self(), base_pack_prio);
+            scanned_total = lcount;
+        } else {
+        if (transition && transition_reset_cursor_.exchange(0u, std::memory_order_acq_rel) != 0u) {
+            for (size_t& pc : pack_cursors) pc = 0;
+        } else if (ext_waiters != 0u && pass_parked > 0u) {
+            pack_cursor = park_start_rel;
+        }
+        const bool pure_boot_precool = boot_flex_precool && !boot_ram_precool && ms.free_bytes >= eff_cold_maint_water;
+        const bool zero_age_reclaim = (ext_waiters != 0u) || emerg ||
+                                      (large_dm && ms.free_bytes < (256ull * mib)) ||
+                                      (large_dm && !steady_active && ms.free_bytes < (512ull * mib));
+        const uint32_t cold_maint_gen_age =
+            zero_age_reclaim
+                ? 0u
+                : ((large_dm && ms.free_bytes < (512ull * mib))
+                       ? 2u
+                       : ((large_dm && ms.free_bytes < (1024ull * mib))
+                              ? 3u
+                              : ((large_dm && ms.free_bytes < (1792ull * mib))
+                                     ? 5u
+                                     : (boot_ram_precool
+                                            ? 5u
+                                            : (((gameplay && !low_load_reclaim) ? 24u : (low_load_reclaim ? 6u : (pure_boot_precool ? 25u : 10u))) + cold_maint_extra_age)))));
+        const uint32_t pack_age = (emerg || transition || zero_age_reclaim) ? 0u : (critical ? 1u : (cold_maint ? cold_maint_gen_age : (gameplay ? 50u : (urgent ? 8u : 15u))));
+        max_attempts = (ext_waiters != 0u) ? 32768u : reserve_only ? ColdReserve::kBatch : transition ? 32768u : (emerg ? 4096u : (critical ? 2048u : (urgent ? 1024u : (cold_maint ? ((gameplay && !low_load_reclaim) ? 4096u : ((ms.free_bytes < eff_clean_ro_water) ? 8192u : 4096u)) : 384u))));
+        const size_t pace_mask = (cold_maint && ms.free_bytes < eff_clean_ro_water) ? 255u : ((urgent || cold_maint) ? 127u : 7u);
         uint32_t cur_now_sec = now_sec;
-        size_t attempts = 0;
         size_t last_query_attempts = 0;
-        size_t flex_avail = 0;
-        (void)sceKernelAvailableFlexibleMemorySize(&flex_avail);
-        size_t scanned_total = 0;
         struct PendingSwap {
             size_t u = 0;
             uint64_t w = 0;
@@ -5149,21 +7213,28 @@ void GuestMemory::PackWorkerLoop() {
             uint8_t blk_idx = 0;
             uint32_t off = 0;
             uint32_t len = 0;
+            PageCodec::Tier tier = PageCodec::Tier::Zstd;
         };
         PendingCompSwap pending_comp[kCompSwapItemCap]{};
         size_t pending_comp_cnt = 0u;
         size_t comp_stream_off = 0u;
-        const bool cur_high_writes = residency_.writes.load(std::memory_order_relaxed) >= 20000u;
-        const size_t eff_swap_batch = (!cur_emerg && !cur_transition && cur_high_writes) ? 4u : kSwapBatchMax;
+        const uint64_t pass2_writes = residency_.writes.load(std::memory_order_relaxed);
+        const bool cur_high_writes = pass2_writes >= 20000u;
+        const bool fat_recovery_pace = large_dm && ms.free_bytes < (1408ull * mib) && pass2_writes < 64000u;
+        const size_t eff_swap_batch =
+            (!cur_emerg && !cur_transition && cur_high_writes)
+                ? ((pass2_writes >= 30500u && !fat_recovery_pace) ? 2u : 4u)
+                : kSwapBatchMax;
         const size_t eff_comp_stream_cap = eff_swap_batch * kUnitSize;
-        auto alloc_packed_slot = [&]() -> uint32_t {
-            for (uint32_t tries = 0; tries < 256u; ++tries) {
-                const uint32_t cand = (packed_cursor_++) & (kMaxPackedSlots - 1u);
-                if (packed_slots_[cand].state.load(std::memory_order_acquire) == 0u) {
-                    return cand;
-                }
+        auto unit_swap_protected = [&](size_t uid) -> bool {
+            if (history_[uid].no_swap_until.load(std::memory_order_relaxed) <= cur_now_sec) return false;
+            if (external_dm_waiters_.load(std::memory_order_relaxed) != 0u &&
+                ms.free_bytes < (128ull * mib)) {
+                const uint32_t ts = history_[uid].touch_sec.load(std::memory_order_relaxed);
+                return ts > trans_sec && cur_now_sec < ts + 20u;
             }
-            return UINT32_MAX;
+            if (force_cold) return false;
+            return true;
         };
         auto flush_swap_batch = [&]() {
             if (pending_cnt == 0u) return;
@@ -5186,12 +7257,14 @@ void GuestMemory::PackWorkerLoop() {
                     if (WriteSwapRun(run_blk, run_units, n, swap_batch_buf)) {
                         for (size_t k = 0; k < n; ++k) write_ok[k] = true;
                         uncomp_writes += n;
+                        uncomp_writes_total_.fetch_add(n, std::memory_order_relaxed);
                         if (cur_transition) trans_uncomp_writes += static_cast<uint32_t>(n);
-                        // Gentle breath after a full 512 KiB batch lets FreeBSD UFS bufdaemon drain
-                        // continuously without hitting synchronous bwillwrite() or reader collisions.
                         if (!cur_emerg && n >= eff_swap_batch) {
-                            const bool sustained = residency_.writes.load(std::memory_order_relaxed) >= 16384u;
-                            usleep(cur_transition ? 2000 : (sustained ? 4000 : 2000));
+                            const uint64_t cur_tw = residency_.writes.load(std::memory_order_relaxed);
+                            const unsigned pace_us = cur_transition ? 2000u
+                                                   : (cur_tw >= 30500u ? (fat_recovery_pace ? 2500u : 6000u)
+                                                   : (cur_tw >= 16384u ? 4000u : 2000u));
+                            usleep(pace_us);
                         }
                     } else {
                         for (size_t k = 0; k < n; ++k) {
@@ -5209,6 +7282,7 @@ void GuestMemory::PackWorkerLoop() {
                             blks[k] = sb;
                             write_ok[k] = true;
                             ++uncomp_writes;
+                            uncomp_writes_total_.fetch_add(1, std::memory_order_relaxed);
                         } else {
                             FreeSwapBlock(sb);
                         }
@@ -5221,7 +7295,7 @@ void GuestMemory::PackWorkerLoop() {
                 const bool acq = unit_table_[p.u].compare_exchange_strong(
                     exp, p.w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
                 if (!acq || !write_ok[k] || IsUnitPinned(p.u) || park_sec_[p.u] != p.ps || transition_changed() ||
-                    (!force_cold && history_[p.u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec)) {
+                    unit_swap_protected(p.u)) {
                     if (acq) {
                         if (!write_ok[k] && !abort_all) park_sec_[p.u] = cur_now_sec + 90u;
                         SetUnitIncompressible(p.u, p.incompressible);
@@ -5231,7 +7305,7 @@ void GuestMemory::PackWorkerLoop() {
                     residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                const uint32_t sidx = alloc_packed_slot();
+                const uint32_t sidx = AllocPackedSlot();
                 if (sidx == UINT32_MAX) {
                     SetUnitIncompressible(p.u, p.incompressible);
                     UnlockUnit(p.u, p.w);
@@ -5243,6 +7317,7 @@ void GuestMemory::PackWorkerLoop() {
                 packed_slots_[sidx].slab_idx = blks[k];
                 packed_slots_[sidx].size = kSwapSizeMarker;
                 packed_slots_[sidx].idle_reserve = false;
+                (void)InitSlotMetaRef1(sidx);
                 packed_slots_[sidx].state.store(1u, std::memory_order_release);
                 park_sec_[p.u] = 0u;
                 SetUnitTexCold(p.u, false);
@@ -5251,6 +7326,7 @@ void GuestMemory::PackWorkerLoop() {
                 packed_units_.fetch_add(1, std::memory_order_relaxed);
                 total_packed_units_.fetch_add(1, std::memory_order_relaxed);
                 packed_swap_units_.fetch_add(1, std::memory_order_relaxed);
+                live_uncomp_swap_units_.fetch_add(1, std::memory_order_relaxed);
                 UnlockUnit(p.u, pw);
                 FreePhys64K(p.phys);
                 ++pass_packed;
@@ -5284,7 +7360,7 @@ void GuestMemory::PackWorkerLoop() {
                 if (p.off + p.len > kUnitSize) ++blk_items[p.blk_idx + 1u];
             }
             if (!abort_all) {
-                run_blk = AllocSwapRun(nblks);
+                run_blk = AllocSwapRun(nblks, blk_items);
                 if (run_blk != kFlexSlabMalloc) {
                     size_t comp_units[kSwapBatchMax]{};
                     for (size_t b = 0; b < nblks; ++b) comp_units[b] = kSwapCompUnitSentinel;
@@ -5292,16 +7368,17 @@ void GuestMemory::PackWorkerLoop() {
                         residency_.image_spills.fetch_add(nblks, std::memory_order_relaxed);
                     if (WriteSwapRun(run_blk, comp_units, nblks, comp_swap_buf)) {
                         write_ok = true;
-                        for (size_t b = 0; b < nblks; ++b) {
-                            swap_block_refcnt_[run_blk + b] = blk_items[b];
-                        }
                         budget_spent += static_cast<uint32_t>(nblks);
                         if (!cur_emerg && !cur_transition && nblks >= eff_swap_batch) {
-                            const bool sustained = residency_.writes.load(std::memory_order_relaxed) >= 16384u;
-                            usleep(sustained ? 4000 : 2000);
+                            const uint64_t cur_tw = residency_.writes.load(std::memory_order_relaxed);
+                            usleep(cur_tw >= 30500u ? (fat_recovery_pace ? 2500u : 6000u) : (cur_tw >= 16384u ? 4000u : 2000u));
                         }
                     } else {
-                        for (size_t b = 0; b < nblks; ++b) FreeSwapBlock(static_cast<uint16_t>(run_blk + b));
+                        for (size_t b = 0; b < nblks; ++b) {
+                            for (uint16_t r = 0; r < blk_items[b]; ++r) {
+                                FreeSwapBlock(static_cast<uint16_t>(run_blk + b));
+                            }
+                        }
                         run_blk = kFlexSlabMalloc;
                     }
                 }
@@ -5314,7 +7391,7 @@ void GuestMemory::PackWorkerLoop() {
                 const bool acq = unit_table_[p.u].compare_exchange_strong(
                     exp, p.w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
                 if (!acq || !write_ok || IsUnitPinned(p.u) || park_sec_[p.u] != p.ps || transition_changed() ||
-                    (!force_cold && history_[p.u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec)) {
+                    unit_swap_protected(p.u)) {
                     if (acq) {
                         if (!write_ok && !abort_all) park_sec_[p.u] = cur_now_sec + 90u;
                         SetUnitIncompressible(p.u, false);
@@ -5324,7 +7401,7 @@ void GuestMemory::PackWorkerLoop() {
                     residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                const uint32_t sidx = alloc_packed_slot();
+                const uint32_t sidx = AllocPackedSlot();
                 if (sidx == UINT32_MAX) {
                     SetUnitIncompressible(p.u, false);
                     UnlockUnit(p.u, p.w);
@@ -5336,6 +7413,7 @@ void GuestMemory::PackWorkerLoop() {
                 packed_slots_[sidx].slab_idx = blk;
                 packed_slots_[sidx].size = sz_word;
                 packed_slots_[sidx].idle_reserve = false;
+                (void)InitSlotMetaRef1(sidx);
                 packed_slots_[sidx].state.store(1u, std::memory_order_release);
                 park_sec_[p.u] = 0u;
                 SetUnitTexCold(p.u, false);
@@ -5344,6 +7422,7 @@ void GuestMemory::PackWorkerLoop() {
                 packed_units_.fetch_add(1, std::memory_order_relaxed);
                 total_packed_units_.fetch_add(1, std::memory_order_relaxed);
                 packed_swap_units_.fetch_add(1, std::memory_order_relaxed);
+                residency_.codec_tier_counts[static_cast<size_t>(p.tier)].fetch_add(1u, std::memory_order_relaxed);
                 UnlockUnit(p.u, pw);
                 FreePhys64K(p.phys);
                 ++pass_packed;
@@ -5353,6 +7432,7 @@ void GuestMemory::PackWorkerLoop() {
         if (cur_emerg || cur_transition || ms.free_bytes < pack_water || cold_maint)
         for (size_t scanned = 0; scanned < lcount && attempts < max_attempts && !stop_stock_.load(std::memory_order_acquire); ++scanned) {
             if ((scanned & 255u) == 0u && transition_changed()) break;
+            if ((scanned & 63u) == 0u && IsBurstEligible()) break;
             if (reserve_only && (scanned & 63u) == 0u &&
                 (unpack_faults_.load(std::memory_order_relaxed) != reserve.last_faults ||
                  swap_readers_.load(std::memory_order_acquire) ||
@@ -5361,7 +7441,9 @@ void GuestMemory::PackWorkerLoop() {
             if (cur_emerg && external_dm_waiters_.load(std::memory_order_acquire) == 0u &&
                 dm_free_subunits_.load(std::memory_order_relaxed) >=
                     emergency_reclaim_waiters_.load(std::memory_order_acquire)) break;
-            if (!cur_emerg && !cur_transition && !critical && host_io_active_.load(std::memory_order_acquire) != 0u) break;
+            if (!cur_emerg && !cur_transition && !critical &&
+                !(ms.total_bytes >= (6144ull * mib) && (ms.free_bytes < (1792ull * mib) || flex_avail < (192ull * mib))) &&
+                host_io_active_.load(std::memory_order_acquire) != 0u) break;
             scanned_total = scanned + 1u;
             if (attempts >= last_query_attempts + (cur_transition ? 256u : 64u)) {
                 last_query_attempts = attempts;
@@ -5371,7 +7453,6 @@ void GuestMemory::PackWorkerLoop() {
                     scePthreadSetprio(pthread_self(), 590);
                 }
                 if (!cur_transition && scene_transition_reclaim_.load(std::memory_order_acquire) != 0u) {
-                    // Abort throttled gameplay pass immediately so next iteration resets pack_cursor=0 with max_attempts=32768!
                     break;
                 }
                 const uint64_t t_now = platform::NowNs();
@@ -5380,94 +7461,125 @@ void GuestMemory::PackWorkerLoop() {
                 (void)sceKernelAvailableFlexibleMemorySize(&flex_avail);
                 flex_hole_bytes = calc_flex_holes();
                 flex_headroom_bytes =
-                    ((flex_avail > 32ull * mib) ? (flex_avail - 32ull * mib) : 0ull) + flex_hole_bytes;
+                    ((flex_avail > 224ull * mib) ? (flex_avail - 224ull * mib) : 0ull) + flex_hole_bytes;
                 if (ps5_memory_query(&ms)) {
                     platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
                     if (!cur_emerg && !cur_transition && !cold_maint && ms.free_bytes >= high_water) {
                         break;
                     }
                     if (cold_maint && !cur_emerg && ms.free_bytes >= eff_clean_ro_water &&
-                        flex_avail < 128ull * mib) {
+                        flex_avail < 240ull * mib) {
                         break;
                     }
                 }
             }
             if (pack_cursor >= lcount) pack_cursor = 0;
             const size_t u = lfirst + pack_cursor++;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (pack_cursor < lcount) {
+                const uint64_t nw = unit_table_[lfirst + pack_cursor].load(std::memory_order_relaxed);
+                if (static_cast<UnitState>(nw & kStateMask) == UnitState::Parked) {
+                    const uint8_t* npv = PhysViewPtr(static_cast<int64_t>(nw >> kPhysShift) << kUnitShift);
+                    if (npv != nullptr) {
+                        _mm_prefetch(reinterpret_cast<const char*>(npv), _MM_HINT_NTA);
+                        _mm_prefetch(reinterpret_cast<const char*>(npv + 64u), _MM_HINT_NTA);
+                    }
+                }
+            }
+#endif
             const bool is_texcold = IsUnitTexCold(u);
             const uint64_t w_peek = unit_table_[u].load(std::memory_order_relaxed);
             if (static_cast<UnitState>(w_peek & kStateMask) != UnitState::Parked) continue;
             const uint32_t ps = park_sec_[u];
+            const bool large_fat_or_pro = have_ms && ms.total_bytes >= (6144ull * mib);
+            const uint32_t scene_live_thresh =
+                (large_fat_or_pro && ms.free_bytes < (2560ull * mib)) ? 1280u : 2048u;
+            const uint32_t old_scene_live_thresh =
+                (large_fat_or_pro && ms.free_bytes < (2560ull * mib)) ? 1280u : 2304u;
             const bool stale_prev_scene =
                 !cur_transition && !cur_emerg && trans_sec != 0u && ps != 0u && ps <= trans_sec &&
                 cur_now_sec >= trans_sec + 4u &&
-                dm_blocks_live_.load(std::memory_order_relaxed) >= 2048u;
+                dm_blocks_live_.load(std::memory_order_relaxed) >= scene_live_thresh;
             const uint32_t cur_pack_age =
                 (cur_emerg || cur_transition) ? 0u
-                : (stale_prev_scene ? 4u : (is_texcold ? (flex_avail >= 36ull * mib ? 2u : 4u) : pack_age));
+                : (stale_prev_scene ? 4u : (is_texcold ? (flex_avail >= 228ull * mib ? 2u : 4u) : pack_age));
             if (IsUnitPinned(u) || ps == 0u || ps == UINT32_MAX || cur_now_sec < ps + cur_pack_age) continue;
             if (cur_transition && !cur_emerg && ps > trans_sec) continue;
             if (reserve_only && !ColdReserve::Eligible(
                     cur_now_sec, ps, history_[u].no_swap_until.load(std::memory_order_relaxed))) continue;
+            if (reserve_only && flex_headroom_bytes < 2ull * mib && IsolatedParkedPage(w_peek)) continue;
 
-            // One background writer, no write queue. Count attempts across passes,
-            // including cancelled snapshots. Emergency reclaim is the only override.
             const bool swap_ready = swap_preallocated_.load(std::memory_order_relaxed);
             auto can_spill = [&](bool reuse, bool for_compressed = false) {
                 if (reserve_only) return false;
                 if ((texcold_flex_only || (!swap_ready && cold_maint && ms.free_bytes >= urgent_water)) && !cur_emerg)
                     return false;
-                if (!cur_emerg && !cur_transition && !stale_prev_scene &&
+                const bool pass2_large_dm = have_ms && ms.total_bytes >= (6144ull * mib);
+                const bool pass2_ext_wait = external_dm_waiters_.load(std::memory_order_relaxed) != 0u;
+                const bool pass2_zero_age = pass2_ext_wait || cur_emerg ||
+                                            (pass2_large_dm && !steady_rendering_.load(std::memory_order_relaxed) &&
+                                             ms.free_bytes < (512ull * mib));
+                const bool pass2_instant = pass2_ext_wait || (pass2_large_dm && ms.free_bytes < (1536ull * mib));
+                if (!cur_emerg && !cur_transition && !stale_prev_scene && !pass2_instant &&
                     cur_now_sec < swap_backoff_until && ms.free_bytes >= urgent_water)
                     return false;
                 const bool tex = IsUnitTexCold(u);
                 const bool old_scene = cur_transition && ps <= trans_sec &&
-                    dm_blocks_live_.load(std::memory_order_relaxed) >= 2304u;
-                // Give RAM and zero pages the first chance even at real exhaustion.
-                if (cur_emerg) return force_cold && emergency_reclaim_waiters_.load(std::memory_order_acquire);
+                    dm_blocks_live_.load(std::memory_order_relaxed) >= old_scene_live_thresh;
+                if (cur_emerg) {
+                    if (pass2_ext_wait) {
+                    } else {
+                        return force_cold && emergency_reclaim_waiters_.load(std::memory_order_acquire);
+                    }
+                }
                 if (cur_transition && !old_scene) return false;
-                if (!force_cold && history_[u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec)
-                    return false;
+                if (unit_swap_protected(u)) return false;
                 const bool tight = ms.free_bytes < 256 * mib;
-                // Prioritize high-ROI stream-packed compressed swap (150-220 KiB DM freed per 64 KiB
-                // write vs 64 KiB for 1:1 uncompressed spills) across the 30.5k PS5 fast-write budget.
-                // Base the 1:1 cap on LIVE uncompressed swap blocks (not lifetime monotonic count) so
-                // multi-map transitions never permanently lock out incompressible spills, while bounding
-                // per-transition 1:1 spills so compressible pages stream-pack first.
-                if (!for_compressed && !tight && ms.free_bytes >= (512ull << 20)) {
+                if (!for_compressed && !pass2_ext_wait && !tight && ms.free_bytes >= (512ull << 20)) {
                     const uint64_t total_w = residency_.writes.load(std::memory_order_relaxed);
+                    const uint64_t total_w_cap = (pass2_large_dm && ms.free_bytes < (1408ull << 20)) ? 64000u : 28500u;
                     if (old_scene) {
                         if (trans_uncomp_epoch != trans_sec) {
                             trans_uncomp_epoch = trans_sec;
                             trans_uncomp_writes = 0u;
                         }
                         if (ms.free_bytes >= (3072ull << 20) || trans_uncomp_writes >= 500u ||
-                            uncomp_writes >= 3000u || total_w >= 28500u) {
+                            uncomp_writes >= 3000u || total_w >= total_w_cap) {
                             return false;
                         }
                     } else {
                         const uint64_t live_uncomp = live_uncomp_swap_units_.load(std::memory_order_relaxed);
                         const uint64_t uncomp_cap =
-                            (elapsed_sec >= 115u && comp_idle_streak >= 3u &&
-                             ms.free_bytes < (5888ull << 20) && total_w < 28500u)
-                                ? 6000u
-                                : 1500u;
-                        if (live_uncomp >= uncomp_cap || uncomp_writes >= 6000u || total_w >= 28500u) {
+                            (pass2_large_dm && ms.free_bytes < (1408ull << 20))
+                                ? 20000u
+                                : ((elapsed_sec >= 115u && comp_idle_streak >= 3u &&
+                                    ms.free_bytes < (5888ull << 20) && total_w < 28500u)
+                                       ? 6000u
+                                       : 1500u);
+                        if (live_uncomp >= uncomp_cap || uncomp_writes >= ((pass2_large_dm && ms.free_bytes < (1408ull << 20)) ? 24000u : 6000u) || total_w >= total_w_cap) {
                             return false;
                         }
                     }
                 }
-                const uint32_t base_age = for_compressed ? (ms.free_bytes < (2560ull << 20) ? 8u : 16u) : 28u;
-                // Give old-scene parked pages a 2s survival window before SSD spill so hot shared
-                // engine/allocator pages fault back to Warm with 0 SSD writes & 0 cooldown lockout.
-                // Pages parked at <= trans_sec that survived untouched past trans_sec + 4s belong to
-                // the unloaded previous scene and drain via 2.4x compressed swap immediately without
-                // wasting 1:1 uncompressed writes or blowing PS5's ~30k UFS fast-write budget.
+                const bool comfortable_gameplay_dm =
+                    gameplay && !cur_emerg && !cur_transition && !stale_prev_scene &&
+                    !tex && pass2_large_dm && ms.free_bytes >= (1792ull * mib) &&
+                    ms.largest_bytes >= (64ull * mib);
+                const uint32_t base_age = comfortable_gameplay_dm
+                                              ? (for_compressed ? 36u : 45u)
+                                              : (pass2_zero_age
+                                                     ? 0u
+                                                     : ((pass2_large_dm && ms.free_bytes < (1792ull << 20))
+                                                            ? (for_compressed ? 5u : 8u)
+                                                            : (for_compressed ? (ms.free_bytes < (2560ull << 20) ? 8u : 16u) : 28u)));
                 const bool fast_stale_comp = stale_prev_scene && for_compressed;
+                const uint32_t eff_extra_age =
+                    (pass2_zero_age || pass2_instant) ? 0u
+                    : ((pass2_large_dm && ms.free_bytes < (1792ull << 20)) ? std::min<uint32_t>(cold_maint_extra_age, 2u) : cold_maint_extra_age);
                 const uint32_t age = old_scene ? 2u
                                                : (fast_stale_comp ? 4u
-                                                                  : (tex ? (for_compressed ? 24u : 36u)
-                                                                         : (tight ? 10u : (base_age + cold_maint_extra_age))));
+                                                                  : (tex ? (pass2_zero_age ? 0u : ((pass2_large_dm && ms.free_bytes < (1792ull << 20)) ? (for_compressed ? 4u : 6u) : (for_compressed ? 24u : 36u)))
+                                                                         : ((tight || pass2_zero_age) ? 0u : (base_age + eff_extra_age))));
                 if (cur_now_sec < ps + age) return false;
                 if (reuse) {
                     if (!swap_cache_) return false;
@@ -5480,8 +7592,14 @@ void GuestMemory::PackWorkerLoop() {
                     budget_start = t;
                     budget_spent = 0;
                 }
-                const unsigned limit = swap_ready ? (old_scene ? 64u : (fast_stale_comp ? 48u : ((tight || tex) ? 32u : 24u)))
-                                                  : (old_scene ? 8u : (fast_stale_comp ? 6u : (tight ? 4u : 2u)));
+                const unsigned base_limit =
+                    swap_ready ? (old_scene ? 64u : (fast_stale_comp ? 48u : ((tight || tex) ? 32u : 24u)))
+                               : (old_scene ? 8u : (fast_stale_comp ? 6u : (tight ? 4u : 2u)));
+                const unsigned limit =
+                    (!cur_emerg && residency_.writes.load(std::memory_order_relaxed) >= 30500u &&
+                     !fat_recovery_pace && base_limit > 8u)
+                        ? 8u
+                        : base_limit;
                 return budget_spent < limit && !keep_warm() &&
                        BackgroundWriteAllowed(t, ms.free_bytes, cur_transition, gameplay);
             };
@@ -5498,35 +7616,40 @@ void GuestMemory::PackWorkerLoop() {
             const uint64_t last_rd_ns = last_swap_read_ns_.load(std::memory_order_relaxed);
             const bool swap_active_reads = (last_rd_ns != 0u && cur_t_ns >= last_rd_ns &&
                                             cur_t_ns - last_rd_ns < 250'000'000ull);
-            // can_spill(false, true) already enforces BackgroundWriteAllowed (100 ms reader priority).
-            // Allow stream-packed compressed swap during transitions too (~2.2-2.6x higher write ROI
-            // than 1:1 spills and avoids dumping 300+ MiB into fragmented packed_dm!).
+            const bool ext_comp_allow =
+                external_dm_waiters_.load(std::memory_order_relaxed) != 0u;
             const bool want_comp_swap =
-                swap_ready && !cur_emerg && can_spill(false, true);
-            const bool unit_swap_blocked =
-                (!force_cold && history_[u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec);
-            // Only compact, cold pages may exceed the transient DM allowance.
+                swap_ready && (!cur_emerg || ext_comp_allow) && can_spill(false, true);
+            const bool unit_swap_blocked = unit_swap_protected(u);
+            const bool ext_wait_now = external_dm_waiters_.load(std::memory_order_relaxed) != 0u;
+            const bool ext_fast_dm_ram = ext_wait_now && ms.free_bytes >= (128ull * mib);
             const bool dm_burst_mode = !swap_ready || cur_emerg || cur_transition || swap_active_reads;
             const bool write_budget_left =
                 residency_.writes.load(std::memory_order_relaxed) < 30200u;
+            const uint64_t boot_dm_cap = boot_ram_precool
+                                             ? std::min<uint64_t>(384ull * mib, ColdReserve::SlabBudget(ms.free_bytes))
+                                             : 0ull;
+            const uint64_t gameplay_dm_cap = gameplay_ram_precool ? (448ull * mib) : 0ull;
             const uint64_t dm_cur_limit =
-                (!swap_ready || cur_emerg) ? (192ull * mib)
+                ext_wait_now ? (ext_fast_dm_ram ? (128ull * mib) : 0ull)
+                : (!swap_ready ? (192ull * mib)
+                : cur_emerg ? (16ull * mib)
                 : cur_transition ? (48ull * mib)
+                : (boot_dm_cap > 0ull) ? boot_dm_cap
+                : (gameplay_dm_cap > 0ull) ? gameplay_dm_cap
                 : (dm_burst_mode && !unit_swap_blocked && write_budget_left) ? (16ull * mib)
-                : 0ull;
+                : 0ull);
             const uint64_t packed_dm = packed_dm_bytes_.load(std::memory_order_relaxed);
             const uint64_t page_bit = 1ull << (u & 63u);
             if (reserve_only && (large_payload_bits_[u >> 6].load(std::memory_order_relaxed) & page_bit)) continue;
-            const bool slab_room = reserve_only && packed_dm < ColdReserve::SlabBudget(ms.free_bytes);
+            const bool slab_room = reserve_only && (reuse_dm || packed_dm < ColdReserve::SlabBudget(ms.free_bytes));
             const bool can_ram_now =
-                (flex_avail >= 36ull * mib) || (flex_hole_bytes >= 2ull * mib) || slab_room ||
-                (!reserve_only && (!swap_ready || cur_emerg || packed_dm < dm_cur_limit));
+                (flex_avail >= 228ull * mib) || (flex_hole_bytes >= 2ull * mib) || slab_room ||
+                (!reserve_only && (!ext_wait_now || ext_fast_dm_ram) && packed_dm < dm_cur_limit);
             if (!can_clean_ro) {
                 if (known_incomp) {
                     if (!can_spill(true) && !can_spill(false)) continue;
                 } else if (!can_ram_now && !want_comp_swap && !can_spill(true) && !can_spill(false)) {
-                    // Fast lockless peek: still catch zero-cost all-zero pages during write backoffs,
-                    // while skipping non-zero pages that cannot enter Flex/DM or swap yet.
                     const int64_t peek_phys = static_cast<int64_t>(w_peek >> kPhysShift) << kUnitShift;
                     const uint8_t* pv = PhysViewPtr(peek_phys);
                     bool maybe_zero = false;
@@ -5540,12 +7663,12 @@ void GuestMemory::PackWorkerLoop() {
                 }
             }
             ++attempts;
-            if (!urgent && !critical && !cur_emerg && !cur_transition && (attempts & pace_mask) == 0u) {
+            if (!instant_reclaim && !urgent && !critical && !cur_emerg && !cur_transition && (attempts & pace_mask) == 0u) {
                 usleep(1000);
             }
 
             uint64_t w = 0;
-            if (!TryLockUnit(u, w)) continue;
+            if (!TryLockForPack(u, w)) continue;
             if (static_cast<UnitState>(w & kStateMask) != UnitState::Parked ||
                 IsUnitPinned(u) || park_sec_[u] != ps || transition_changed()) {
                 UnlockUnit(u, w);
@@ -5564,24 +7687,13 @@ void GuestMemory::PackWorkerLoop() {
                 src_page = pack_staging_;
                 used_pack_staging = true;
             }
-            uint32_t slot_idx = alloc_packed_slot();
-            if (slot_idx == UINT32_MAX) {
-                if (used_pack_staging) {
-                    void* unmap_va = pack_staging_;
-                    sceKernelReserveVirtualRange(&unmap_va, kUnitSize, PS5_KERNEL_MAP_FIXED, kUnitSize);
-                }
-                UnlockUnit(u, w);
-                break;
-            }
-
-            std::memcpy(snapshot, src_page, kUnitSize);
+            CopyColdSourceToSnapshot(snapshot, src_page);
             const CleanRoMeta ro_meta =
                 (clean_ro_ != nullptr && is_clean_ro_hint && clean_ro_no_swap_ok) ? clean_ro_[u] : CleanRoMeta{};
             if (used_pack_staging) {
                 void* unmap_va = pack_staging_;
                 sceKernelReserveVirtualRange(&unmap_va, kUnitSize, PS5_KERNEL_MAP_FIXED, kUnitSize);
             }
-            // No unit, DM or eviction lock spans Zstd, slab allocation or storage I/O.
             unit_table_[u].store(w | kSnapshotBit, std::memory_order_release);
             bool incompressible = known_incomp;
             uint32_t comp_sz = 0;
@@ -5591,17 +7703,20 @@ void GuestMemory::PackWorkerLoop() {
             bool tried_swap = false;
             bool clear_stale_ro = false;
             bool large_payload = false;
+            bool reserve_full = false;
+            PageCodec::Tier encoded_tier = PageCodec::Tier::Incompressible;
+            PageCodec::Digest128 ksm_hash{};
+            bool have_ksm_hash = false;
             constexpr uint64_t kMaxPackedRamBytes = 3072ull * 1024 * 1024;
             constexpr uint32_t kMaxFlexBlock = PackedSlab::kMaxPayload;
             if (IsAllZero64K(snapshot)) {
                 incompressible = false;
                 comp_sz = 0;
                 got_dst = true;
+                encoded_tier = PageCodec::Tier::Zero;
             } else {
-                // Clean read-only discard-and-reload (0 DM, 0 Flex RAM, 0 SSD writes!):
-                // verify 128-bit content digest against the raw NUP/spill read before discarding.
                 if (ro_meta.tag_off != 0ull) {
-                    const Hash128 sh = HashCleanRo64K(snapshot);
+                    const PageCodec::Digest128 sh = PageCodec::Hash128(snapshot);
                     if (sh.lo == ro_meta.hash_lo && sh.hi == ro_meta.hash_hi) {
                         incompressible = false;
                         comp_sz = kCleanRoMarker;
@@ -5618,85 +7733,144 @@ void GuestMemory::PackWorkerLoop() {
                     !got_dst && !known_incomp &&
                     (packed_bytes_.load(std::memory_order_relaxed) < kMaxPackedRamBytes);
                 if (reserve_only && ram_budget_ok && can_ram_now) {
-                    // Optional reclaim must never add a full Zstd decode to a
-                    // demand fault. Leave expensive pages alone.
                     static_assert(IdlePage::kLimit + IdlePage::kMaskBytes <= kUnitSize);
                     const uint32_t size = IdlePage::Store(snapshot, comp_tmp, comp_tmp + IdlePage::kLimit);
                     large_payload = !size;
                     if (size) {
-                        dst_buf = FlexPackAlloc(comp_tmp, size, &dst_slab, &flex_avail, slab_room);
+                        dst_buf = FlexPackAlloc(u, comp_tmp, size, &dst_slab, &flex_avail,
+                                                slab_room ? SlabGrowth::Reserve : SlabGrowth::FlexOnly);
+                        reserve_full = dst_buf == nullptr;
                         if (dst_buf) {
                             comp_sz = size;
                             got_dst = true;
                         }
                     }
                 } else if (!reserve_only && ram_budget_ok && (can_ram_now || want_comp_swap)) {
-                    // Use Zstd level 1 during emergency, transitions, and cold maintenance (4-6x faster
-                    // on isolated CPU 12 with ~3% size delta) and level 2 for quiet idle sweeps.
-                    const int zlevel = (cur_emerg || cur_transition || cold_maint) ? 1 : 2;
-                    const size_t zrc = ZSTD_compressCCtx(cctx, comp_tmp, ZSTD_compressBound(kUnitSize),
-                                                         snapshot, kUnitSize, zlevel);
-                    if (!ZSTD_isError(zrc) && zrc > 0 && zrc <= kMaxFlexBlock) {
-                        incompressible = false;
-                        const uint32_t zsz = static_cast<uint32_t>(zrc);
-                        const uint32_t dm_max_zsz = dm_burst_mode ? 45056u : 20480u;
-                        const bool dm_cap_ok =
-                            !swap_ready || cur_emerg ||
-                            (packed_dm_bytes_.load(std::memory_order_relaxed) < dm_cur_limit && zsz <= dm_max_zsz);
-                        const uint32_t cold_dm_max =
-                            (!swap_ready || ms.free_bytes < 3584ull * mib) ? 45056u : 36864u;
-                        const bool allow_burst =
-                            !texcold_flex_only && dm_cap_ok &&
-                            (zsz <= kMaxFlexBlock &&
-                             (cur_emerg || cur_transition ||
-                              (cold_maint && ms.free_bytes < eff_cold_maint_water && zsz <= cold_dm_max) ||
-                              (ms.free_bytes < high_water &&
-                               (ms.free_bytes >= 512ull * 1024 * 1024 || zsz <= 32768u))));
-                        // Reserve the last 96 MiB of zero-DM Flex headroom exclusively for swap-protected
-                        // or freshly-parked pages: already-cold swappable pages go straight to 99%-dense
-                        // compressed swap (zero double-handling!). Prioritize <= 40 KiB (>= 1.6x) pages
-                        // first, then open to all Zstd-compressible pages once high-ROI sweeps finish.
-                        const uint64_t cur_w = residency_.writes.load(std::memory_order_relaxed);
-                        const uint32_t swap_max_zsz =
-                            (cur_emerg || cur_transition || ms.free_bytes < (1536ull << 20) ||
-                             cur_w >= 15000u || comp_idle_streak >= 2u)
-                                ? kMaxFlexBlock
-                                : 40960u;
-                        const bool high_roi_comp_swap = want_comp_swap && (zsz <= swap_max_zsz);
+                    const PageCodec::EntropySample sample = PageCodec::EstimateEntropy(snapshot);
+                    if (sample.high_entropy) {
+                        incompressible = true;
+                        encoded_tier = PageCodec::Tier::Incompressible;
+                        residency_.codec_tier_counts[0].fetch_add(1u, std::memory_order_relaxed);
+                    } else {
                         const uint64_t direct_flex_thresh =
                             (ms.free_bytes < eff_clean_ro_water) ? (160ull * mib) : (96ull * mib);
-                        const bool prefer_direct_comp_swap =
-                            high_roi_comp_swap && !unit_swap_blocked &&
-                            (stale_prev_scene || flex_headroom_bytes < direct_flex_thresh);
-                        dst_buf = prefer_direct_comp_swap
-                                      ? nullptr
-                                      : FlexPackAlloc(comp_tmp, zsz, &dst_slab, &flex_avail, allow_burst);
-                        if (dst_buf != nullptr) {
-                            comp_sz = zsz;
-                            got_dst = true;
-                        } else if (high_roi_comp_swap && !transition_changed() &&
-                                   unit_table_[u].load(std::memory_order_acquire) == (w | kSnapshotBit)) {
-                            // Continuous stream-packing across 512 KiB contiguous swap runs (~99% density):
-                            // even 34-56 KiB compressed pages pack back-to-back across 64 KiB boundaries
-                            // with zero container-tail waste (cutting compressed SSD writes nearly in half!).
-                            const uint32_t aligned = (zsz + 15u) & ~15u;
-                            if (comp_stream_off + aligned > eff_comp_stream_cap || pending_comp_cnt >= kCompSwapItemCap) {
-                                flush_comp_swap_batch();
+                        const bool ksm_prefer_swap =
+                            want_comp_swap && !unit_swap_blocked &&
+                            (stale_prev_scene ||
+                             (large_fat_or_pro && (flex_avail < (256ull * mib) || ms.free_bytes < (1792ull * mib))) ||
+                             flex_headroom_bytes < direct_flex_thresh);
+                        if (can_ram_now && !ksm_prefer_swap) {
+                            ksm_hash = PageCodec::Hash128(snapshot);
+                            have_ksm_hash = true;
+                            uint32_t ksm_slot = UINT32_MAX;
+                            uint32_t ksm_sz = 0u;
+                            if (TryAttachKsmSlot(ksm_hash, snapshot, dec_ctx, gather_tmp, verify_buf,
+                                                 ksm_slot, ksm_sz)) {
+                                uint64_t exp = w | kSnapshotBit;
+                                const bool acq = unit_table_[u].compare_exchange_strong(
+                                    exp, w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
+                                if (!acq || IsUnitPinned(u) || park_sec_[u] != ps || transition_changed()) {
+                                    if (acq) UnlockUnit(u, w);
+                                    ReleasePackedSlotRef(ksm_slot);
+                                    residency_.cancelled.fetch_add(1, std::memory_order_relaxed);
+                                    continue;
+                                }
+                                SetUnitIncompressible(u, false);
+                                park_sec_[u] = 0u;
+                                SetUnitTexCold(u, false);
+                                const uint64_t packed_w = (static_cast<uint64_t>(ksm_slot) << kPhysShift) |
+                                                          static_cast<uint64_t>(UnitState::Packed);
+                                packed_units_.fetch_add(1, std::memory_order_relaxed);
+                                total_packed_units_.fetch_add(1, std::memory_order_relaxed);
+                                residency_.ksm_hits.fetch_add(1, std::memory_order_relaxed);
+                                residency_.ksm_saved_bytes.fetch_add(ksm_sz, std::memory_order_relaxed);
+                                UnlockUnit(u, packed_w);
+                                FreePhys64K(phys);
+                                ++pass_packed;
+                                continue;
                             }
-                            const uint8_t blk_idx = static_cast<uint8_t>(comp_stream_off >> kUnitShift);
-                            const uint32_t off = static_cast<uint32_t>(comp_stream_off & (kUnitSize - 1u));
-                            uint8_t* cdst = comp_swap_buf + comp_stream_off;
-                            std::memcpy(cdst, comp_tmp, zsz);
-                            if (aligned > zsz) std::memset(cdst + zsz, 0, aligned - zsz);
-                            pending_comp[pending_comp_cnt++] = {u, w, phys, ps, blk_idx, off, zsz};
-                            comp_stream_off += aligned;
-                            if (pending_comp_cnt >= kCompSwapItemCap) {
-                                flush_comp_swap_batch();
-                            }
-                            continue;
                         }
-                    } else if (!ZSTD_isError(zrc) && zrc > kMaxFlexBlock) {
-                        incompressible = true;
+                        const PageCodec::Mode codec_mode =
+                            (ext_wait_now || cur_emerg)
+                                ? PageCodec::Mode::FastLatency
+                                : ((cur_transition || stale_prev_scene || want_comp_swap || cold_maint)
+                                       ? PageCodec::Mode::MaxRatio
+                                       : PageCodec::Mode::Balanced);
+                        const PageCodec::EncodeResult enc = PageCodec::EncodePage(
+                            snapshot, comp_tmp, comp_cap, enc_ctx, codec_mode, kMaxFlexBlock);
+                        encoded_tier = enc.tier;
+                        if (enc.tier == PageCodec::Tier::Zero) {
+                            incompressible = false;
+                            comp_sz = 0u;
+                            got_dst = true;
+                        } else if (enc.tier == PageCodec::Tier::Incompressible) {
+                            incompressible = true;
+                            residency_.codec_tier_counts[0].fetch_add(1u, std::memory_order_relaxed);
+                        } else if (enc.encoded_size > 0u && enc.encoded_size <= kMaxFlexBlock) {
+                            incompressible = false;
+                            const uint32_t zsz = enc.encoded_size;
+                            const uint32_t dm_max_zsz =
+                                ext_wait_now ? 24576u
+                                             : (dm_burst_mode ? 45056u
+                                                              : (boot_ram_precool ? 40960u
+                                                                                  : (gameplay_ram_precool ? 24576u : 20480u)));
+                            const bool dm_cap_ok =
+                                (!ext_wait_now || ext_fast_dm_ram) &&
+                                (packed_dm_bytes_.load(std::memory_order_relaxed) < dm_cur_limit) &&
+                                (!swap_ready || zsz <= dm_max_zsz);
+                            const uint32_t cold_dm_max =
+                                (!swap_ready || ms.free_bytes < 3584ull * mib) ? 45056u : 36864u;
+                            const bool allow_burst =
+                                !texcold_flex_only && dm_cap_ok &&
+                                (zsz <= kMaxFlexBlock &&
+                                 (cur_emerg || cur_transition ||
+                                  (boot_ram_precool && zsz <= dm_max_zsz) ||
+                                  (gameplay_ram_precool && zsz <= dm_max_zsz) ||
+                                  (cold_maint && ms.free_bytes < eff_cold_maint_water && zsz <= cold_dm_max) ||
+                                  (ms.free_bytes < high_water &&
+                                   (ms.free_bytes >= 512ull * 1024 * 1024 || zsz <= 32768u))));
+                            const uint64_t cur_w = residency_.writes.load(std::memory_order_relaxed);
+                            const uint32_t swap_max_zsz =
+                                (cur_emerg || cur_transition || ms.free_bytes < (1536ull << 20) ||
+                                 cur_w >= 15000u || comp_idle_streak >= 2u)
+                                    ? kMaxFlexBlock
+                                    : 40960u;
+                            const bool high_roi_comp_swap = want_comp_swap && (zsz <= swap_max_zsz);
+                            const bool prefer_direct_comp_swap =
+                                !(ext_fast_dm_ram && allow_burst) &&
+                                !(boot_ram_precool && allow_burst && ms.free_bytes >= (1792ull * mib)) &&
+                                !(gameplay_ram_precool && allow_burst) &&
+                                high_roi_comp_swap && !unit_swap_blocked &&
+                                (stale_prev_scene ||
+                                 (large_fat_or_pro && (flex_avail < (256ull * mib) || ms.free_bytes < (1792ull * mib))) ||
+                                 flex_headroom_bytes < direct_flex_thresh);
+                            dst_buf = prefer_direct_comp_swap
+                                          ? nullptr
+                                          : FlexPackAlloc(u, comp_tmp, zsz, &dst_slab, &flex_avail,
+                                                          allow_burst ? SlabGrowth::Regular : SlabGrowth::FlexOnly);
+                            if (dst_buf != nullptr) {
+                                comp_sz = zsz;
+                                got_dst = true;
+                            } else if (high_roi_comp_swap && !transition_changed() &&
+                                       unit_table_[u].load(std::memory_order_acquire) == (w | kSnapshotBit)) {
+                                const uint32_t aligned = (zsz + 15u) & ~15u;
+                                if (comp_stream_off + aligned > eff_comp_stream_cap || pending_comp_cnt >= kCompSwapItemCap) {
+                                    flush_comp_swap_batch();
+                                }
+                                const uint8_t blk_idx = static_cast<uint8_t>(comp_stream_off >> kUnitShift);
+                                const uint32_t off = static_cast<uint32_t>(comp_stream_off & (kUnitSize - 1u));
+                                uint8_t* cdst = comp_swap_buf + comp_stream_off;
+                                if (zsz >= 512u) PageCodec::StreamCopyCold(cdst, comp_tmp, zsz);
+                                else std::memcpy(cdst, comp_tmp, zsz);
+                                if (aligned > zsz) std::memset(cdst + zsz, 0, aligned - zsz);
+                                pending_comp[pending_comp_cnt++] = {u, w, phys, ps, blk_idx, off, zsz, encoded_tier};
+                                comp_stream_off += aligned;
+                                if (pending_comp_cnt >= kCompSwapItemCap) {
+                                    flush_comp_swap_batch();
+                                }
+                                continue;
+                            }
+                        }
                     }
                 }
                 if (!got_dst && !transition_changed() &&
@@ -5708,11 +7882,10 @@ void GuestMemory::PackWorkerLoop() {
                         got_dst = true;
                     } else if ((incompressible || !swap_ready || cur_emerg || cur_transition) && can_spill(false)) {
                         if (swap_ready && !cur_emerg) {
-                            // Pack sequential NVMe pwrite batches (512 KiB below 20k writes, 256 KiB above).
                             if (pending_cnt >= eff_swap_batch) {
                                 flush_swap_batch();
                             }
-                            std::memcpy(swap_batch_buf + pending_cnt * kUnitSize, snapshot, kUnitSize);
+                            PageCodec::StreamCopyCold(swap_batch_buf + pending_cnt * kUnitSize, snapshot, kUnitSize);
                             pending_swaps[pending_cnt++] = {u, w, phys, ps, incompressible};
                             ++budget_spent;
                             if (pending_cnt >= eff_swap_batch) {
@@ -5728,6 +7901,7 @@ void GuestMemory::PackWorkerLoop() {
                                 residency_.image_spills.fetch_add(1, std::memory_order_relaxed);
                             if (WriteSwap(swap_blk, u, snapshot)) {
                                 ++uncomp_writes;
+                                uncomp_writes_total_.fetch_add(1, std::memory_order_relaxed);
                                 comp_sz = kSwapSizeMarker;
                                 dst_slab = swap_blk;
                                 got_dst = true;
@@ -5739,14 +7913,12 @@ void GuestMemory::PackWorkerLoop() {
                 }
             }
 
-            // ABA-safe even if a fault reuses the same physical unit. No other
-            // thread can restore kSnapshotBit after taking the unit lock.
             uint64_t expected = w | kSnapshotBit;
             const bool acquired = unit_table_[u].compare_exchange_strong(
                 expected, w | kBusyBit, std::memory_order_acquire, std::memory_order_relaxed);
             if (!acquired || IsUnitPinned(u) || park_sec_[u] != ps || transition_changed() ||
-                (!force_cold && (comp_sz == kSwapSizeMarker || comp_sz == kCleanRoMarker) &&
-                 history_[u].no_swap_until.load(std::memory_order_relaxed) > cur_now_sec)) {
+                ((comp_sz == kSwapSizeMarker || comp_sz == kCleanRoMarker) &&
+                 unit_swap_protected(u))) {
                 if (acquired) {
                     if (clear_stale_ro && clean_ro_ != nullptr) {
                         clean_ro_[u].tag_off = 0ull;
@@ -5769,15 +7941,23 @@ void GuestMemory::PackWorkerLoop() {
                     large_payload_bits_[u >> 6].fetch_or(page_bit, std::memory_order_relaxed);
                 if (tried_swap) park_sec_[u] = cur_now_sec + 90u;
                 UnlockUnit(u, w);
+                if (reserve_full) break;
                 continue;
+            }
+            const uint32_t slot_idx = AllocPackedSlot();
+            if (slot_idx == UINT32_MAX) {
+                UnlockUnit(u, w);
+                if (comp_sz == kSwapSizeMarker) FreeSwapBlock(dst_slab);
+                if (dst_buf && comp_sz != kCleanRoMarker) FlexPackFree(dst_buf, dst_slab, comp_sz);
+                break;
             }
             packed_slots_[slot_idx].data = dst_buf;
             packed_slots_[slot_idx].slab_idx = dst_slab;
             packed_slots_[slot_idx].size = comp_sz;
             packed_slots_[slot_idx].idle_reserve = reserve_only;
+            const uint32_t cur_gen = InitSlotMetaRef1(slot_idx);
             packed_slots_[slot_idx].state.store(1u, std::memory_order_release);
 
-            // All virtual views (backing_base_, fastmem_base_, pack_staging_) are already reserved — return to 2 MiB DmBlock!
             park_sec_[u] = 0u;
             SetUnitTexCold(u, false);
             const uint64_t packed_w = (static_cast<uint64_t>(slot_idx) << kPhysShift) |
@@ -5787,6 +7967,10 @@ void GuestMemory::PackWorkerLoop() {
             total_packed_units_.fetch_add(1, std::memory_order_relaxed);
             if (comp_sz == 0) {
                 packed_zero_units_.fetch_add(1, std::memory_order_relaxed);
+                if (!reserve_only) {
+                    residency_.codec_tier_counts[static_cast<size_t>(PageCodec::Tier::Zero)].fetch_add(
+                        1u, std::memory_order_relaxed);
+                }
             } else if (comp_sz == kCleanRoMarker) {
                 packed_clean_ro_units_.fetch_add(1, std::memory_order_relaxed);
                 residency_.clean_ro_discards.fetch_add(1, std::memory_order_relaxed);
@@ -5795,16 +7979,23 @@ void GuestMemory::PackWorkerLoop() {
                 live_uncomp_swap_units_.fetch_add(1, std::memory_order_relaxed);
             } else {
                 packed_bytes_.fetch_add(comp_sz, std::memory_order_relaxed);
+                if (!reserve_only) {
+                    residency_.codec_tier_counts[static_cast<size_t>(encoded_tier)].fetch_add(
+                        1u, std::memory_order_relaxed);
+                }
                 ++pass_comp_packed;
             }
             UnlockUnit(u, packed_w);
             FreePhys64K(phys);
+            if (have_ksm_hash && dst_buf != nullptr && comp_sz > 0u && comp_sz != kCleanRoMarker &&
+                !IsAnySwapSize(comp_sz) && !reserve_only) {
+                InsertKsmSlot(ksm_hash, slot_idx, cur_gen, comp_sz);
+            }
             ++pass_packed;
             if (reserve_only) residency_.reserve_units.fetch_add(1, std::memory_order_relaxed);
             if (cur_emerg) {
                 residency_.emergency_packed.fetch_add(1, std::memory_order_relaxed);
                 if (comp_sz == kSwapSizeMarker) residency_.emergency_spills.fetch_add(1, std::memory_order_relaxed);
-                // A boosted packer must yield to the guest as soon as a batch is available.
                 if ((pass_packed & 7u) == 0) usleep(250);
             }
             if (cur_transition && (pass_packed & 255u) == 0u &&
@@ -5822,72 +8013,106 @@ void GuestMemory::PackWorkerLoop() {
             }
         }
 
-        // Second-chance DM drain / cold Flex rotation if Pass 2 did not hit a storage backoff.
         if (!reserve_only) {
             const uint64_t dm_now_ns = platform::NowNs();
             const uint64_t dm_last_rd = last_swap_read_ns_.load(std::memory_order_relaxed);
             const uint64_t pdm_cur = packed_dm_bytes_.load(std::memory_order_relaxed);
+            (void)sceKernelAvailableFlexibleMemorySize(&flex_avail);
             const bool reads_quiet = (dm_last_rd == 0u || dm_now_ns < dm_last_rd ||
                                       dm_now_ns - dm_last_rd >= 50'000'000ull);
-            const bool do_flex = ms.free_bytes < eff_cold_maint_water &&
-                                 flex_headroom_bytes < (80ull * mib);
-            const bool allow_drain_now =
-                (reads_quiet || flex_headroom_bytes < (64ull * mib) || pdm_cur > (32ull * mib) ||
-                 ms.free_bytes < (1024ull * mib)) &&
-                BackgroundWriteAllowed(dm_now_ns, ms.free_bytes, false, gameplay);
-            if (allow_drain_now && !keep_warm() && !stop_stock_.load(std::memory_order_acquire) &&
-                !cur_emerg && !cur_transition && !transition_changed() &&
+            const bool sec_urgent_flex =
+                large_dm && !transition_changed() &&
                 swap_preallocated_.load(std::memory_order_relaxed) &&
-                (pdm_cur > 0u || do_flex) &&
-                cur_now_sec >= swap_backoff_until &&
-                host_io_active_.load(std::memory_order_acquire) == 0u &&
-                emergency_reclaim_waiters_.load(std::memory_order_acquire) == 0u &&
-                external_dm_waiters_.load(std::memory_order_acquire) == 0u) {
+                (flex_avail < 192ull * mib) &&
+                (flex_slab_bytes_.load(std::memory_order_relaxed) > 0u);
+            const bool sec_ext_wait = external_dm_waiters_.load(std::memory_order_acquire) != 0u;
+            const bool sec_ext_drain = sec_ext_wait && (ms.free_bytes < (128ull * mib) || pdm_cur > (128ull * mib));
+            const bool sec_io_ok =
+                (host_io_active_.load(std::memory_order_acquire) == 0u) ||
+                (large_dm && ms.free_bytes < (1792ull * mib)) || sec_urgent_flex || sec_ext_drain;
+            const bool do_flex = sec_urgent_flex ||
+                                 (ms.free_bytes < eff_cold_maint_water &&
+                                  flex_headroom_bytes < (80ull * mib));
+            const bool allow_drain_now =
+                (sec_urgent_flex && residency_.writes.load(std::memory_order_relaxed) < kSpeculativeWriteLimit) ||
+                ((sec_ext_drain || reads_quiet || flex_headroom_bytes < (64ull * mib) || pdm_cur > (32ull * mib) ||
+                  ms.free_bytes < (1024ull * mib)) &&
+                 BackgroundWriteAllowed(dm_now_ns, ms.free_bytes, false, gameplay));
+            const uint64_t sec_pdm_floor =
+                (gameplay_ram_precool && !sec_urgent_flex && !sec_ext_drain)
+                    ? ((ms.free_bytes < (1344ull * mib)) ? (256ull * mib) : (320ull * mib))
+                    : 0ull;
+            if (allow_drain_now && (sec_urgent_flex || sec_ext_drain || !keep_warm()) && !stop_stock_.load(std::memory_order_acquire) &&
+                !transition_changed() &&
+                swap_preallocated_.load(std::memory_order_relaxed) &&
+                (pdm_cur > sec_pdm_floor || do_flex) &&
+                (sec_urgent_flex || (sec_ext_drain && pdm_cur > 0u) ||
+                 (!cur_emerg && !cur_transition && cur_now_sec >= swap_backoff_until &&
+                  emergency_reclaim_waiters_.load(std::memory_order_acquire) == 0u &&
+                  !sec_ext_wait)) &&
+                sec_io_ok) {
                 const size_t drained = DrainPackedDmToSwapStep(
-                    dctx, gather_tmp, comp_tmp, comp_swap_buf, kSwapBatchMax,
+                    &dec_ctx, gather_tmp, comp_tmp, comp_swap_buf, kSwapBatchMax,
                     ranges.data(), range_cnt, cur_now_sec, ms.free_bytes,
-                    /*max_slabs=*/do_flex ? 8u : 4u,
-                    /*max_units=*/(pdm_cur > (48ull * mib) || flex_headroom_bytes < (80ull * mib)) ? 192u : 64u,
-                    /*pace_sleep=*/true,
-                    /*allow_flex_rotate=*/do_flex,
-                    /*gameplay=*/gameplay);
+                    sec_urgent_flex ? 32u : (sec_ext_wait ? 16u : (do_flex ? 8u : 4u)),
+                    (sec_urgent_flex || sec_ext_wait) ? 512u : ((pdm_cur > (48ull * mib) || flex_headroom_bytes < (80ull * mib)) ? 192u : 64u),
+                    !(sec_urgent_flex || sec_ext_wait),
+                    do_flex,
+                    gameplay,
+                    sec_urgent_flex);
                 pass_packed += drained;
             }
         }
+        } // end steady Pass 2
 
-        // Only override working-set protection after a failed reclaim pass with
-        // real allocation waiters. Hardware aliases and active pins always win.
         const bool cur_ext_wait = external_dm_waiters_.load(std::memory_order_acquire) != 0u;
         retry_emergency = cur_emerg && pass_packed == 0 &&
                           (emergency_reclaim_waiters_.load(std::memory_order_acquire) != 0u || cur_ext_wait);
         if (transition_changed()) continue;
 
-        // Immediately coalesce newly freed 64 KiB sub-units from Pass 2 into released 2 MiB DM blocks
-        // during transitions, critical pressure, or cold_maint instead of leaving hundreds of MiB trapped.
-        // During gentle cold_maint (>= 512 MiB free & >= 24 MiB largest), avoid touching Warm units
-        // (allow_warm=false) to eliminate guest CPU lock contention; ReleaseTrappedDmSubunits frees 64K holes.
         const bool batch_done = reserve_only && scanned_total >= lcount && attempts < max_attempts;
-        if (((!reserve_only && pass_packed >= 16u) || batch_done || cur_transition || cur_ext_wait) &&
-            (cur_transition || critical || cur_emerg || cold_maint) &&
-            dm_free_subunits_.load(std::memory_order_relaxed) >= (cur_ext_wait ? 1u : (cur_transition ? 32u : (cold_maint ? 128u : 512u)))) {
+        const bool pass2_tight_dm =
+            cur_ext_wait || (large_dm && (ms.free_bytes < (1536ull * mib) || ms.largest_bytes < (32ull * mib)));
+        const bool fat_parked_compact =
+            have_ms && ms.total_bytes >= (6144ull * mib) &&
+            (boot_ram_precool || ms.free_bytes < (1792ull * mib) || ms.largest_bytes < (64ull * mib)) &&
+            dm_free_subunits_.load(std::memory_order_relaxed) >= (pass2_tight_dm ? 16u : 128u);
+        const uint32_t fat_pass2_compact =
+            (pass2_tight_dm || ms.largest_bytes < (32ull * mib) || ms.free_bytes < (1536ull * mib)) ? 32u : 16u;
+        const size_t fat_pass2_keep = pass2_tight_dm ? 0u : ((ms.free_bytes < (1408ull * mib)) ? 64u : 128u);
+        if (cur_ext_wait) {
+            for (int cpass = 0; cpass < 4 && dm_free_subunits_.load(std::memory_order_relaxed) >= kDmBlockUnits &&
+                                !stop_stock_.load(std::memory_order_acquire); ++cpass) {
+                const size_t crel = CompactNearlyEmptyDmBlocks(256u, !reserve_only, true);
+                pass_compacted += crel;
+                if (ps5_memory_query(&ms)) {
+                    platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
+                }
+                if (crel == 0u || ms.largest_bytes >= (16ull * mib)) break;
+            }
+        } else if (((!reserve_only && pass_packed >= 16u) || batch_done || cur_transition || fat_parked_compact || pass2_tight_dm) &&
+                   (cur_transition || critical || cur_emerg || cold_maint || fat_parked_compact || pass2_tight_dm) &&
+                   dm_free_subunits_.load(std::memory_order_relaxed) >= (pass2_tight_dm ? 1u : (cur_transition ? 32u : ((cold_maint || fat_parked_compact) ? 128u : 512u)))) {
             const bool allow_warm_compact =
-                cur_transition || cur_emerg || critical || ms.free_bytes < 512ull * mib ||
+                cur_transition || cur_emerg || critical || pass2_tight_dm || ms.free_bytes < 512ull * mib ||
                 ms.largest_bytes < 24ull * mib;
             pass_compacted += CompactNearlyEmptyDmBlocks(
-                cur_transition ? 256u : (cold_maint ? 8u : 64u),
-                !reserve_only && allow_warm_compact && (cur_transition || cur_emerg || host_io_active_.load(std::memory_order_acquire) == 0u),
-                cur_transition || critical || cur_emerg);
+                cur_transition ? 256u : ((fat_parked_compact || pass2_tight_dm) ? fat_pass2_compact : (cold_maint ? 8u : 64u)),
+                !reserve_only && allow_warm_compact && (cur_transition || cur_emerg || pass2_tight_dm || host_io_active_.load(std::memory_order_acquire) == 0u),
+                cur_transition || critical || cur_emerg || pass2_tight_dm);
         }
+        const bool large_fat_dm = have_ms && ms.total_bytes >= (6144ull * mib);
         const bool trans_heavy_pool =
-            cur_transition && dm_blocks_live_.load(std::memory_order_relaxed) >= 2304u &&
+            cur_transition &&
+            dm_blocks_live_.load(std::memory_order_relaxed) >= (large_fat_dm ? 1280u : 2304u) &&
             ms.free_bytes < 3328ull * 1024 * 1024;
         if (((!cur_transition && (cur_ext_wait || cur_emerg || critical || (cold_maint && (!reserve_only || batch_done)) ||
-                                   ms.free_bytes < 768ull * 1024 * 1024)) ||
+                                   fat_parked_compact || pass2_tight_dm || ms.free_bytes < 768ull * 1024 * 1024)) ||
              trans_heavy_pool) &&
-            dm_free_subunits_.load(std::memory_order_relaxed) > (cur_ext_wait ? 0u : (cur_emerg ? 64u : ((trans_heavy_pool || cold_maint) ? 128u : 512u)))) {
+            dm_free_subunits_.load(std::memory_order_relaxed) > ((cur_ext_wait || pass2_tight_dm) ? 0u : (cur_emerg ? 64u : (fat_parked_compact ? fat_pass2_keep : ((trans_heavy_pool || cold_maint) ? 128u : 512u))))) {
             (void)ReleaseTrappedDmSubunits(
-                (cur_ext_wait || cur_emerg || trans_heavy_pool) ? 8192u : 4096u,
-                cur_ext_wait ? 0u : (cur_emerg ? 64u : ((trans_heavy_pool || cold_maint) ? 128u : 512u)));
+                (cur_ext_wait || cur_emerg || trans_heavy_pool || pass2_tight_dm) ? 8192u : 4096u,
+                (cur_ext_wait || pass2_tight_dm) ? 0u : (cur_emerg ? 64u : (fat_parked_compact ? fat_pass2_keep : ((trans_heavy_pool || cold_maint) ? 128u : 512u))));
         }
         if (transition && transition_reset_cursor_.load(std::memory_order_acquire) == 0u &&
             (scanned_total >= lcount || (pass_packed == 0u && pass_compacted == 0u))) {
@@ -5936,10 +8161,9 @@ void GuestMemory::PackWorkerLoop() {
                           static_cast<unsigned long long>(uncomp_writes),
                           static_cast<unsigned long long>(unpack_faults_.load(std::memory_order_relaxed)));
         }
-        if (pass_parked > 0u || pass_packed > 0u || pass_compacted > 0u) {
+        if (pass_parked > 0u || pass_packed > 0u || pass_compacted > 0u ||
+            (cur_ext_wait && cur_r.count >= 4096u)) {
             idle_ranges_swept = 0u;
-            // Give multi-GiB primary heaps proportional turns instead of spending 55s cycling
-            // through hundreds of tiny 1-4 MiB MapPhysicalMemory ranges at 80 ms each.
             const size_t max_streak = (cur_r.count >= 16384u) ? 64u : ((cur_r.count >= 4096u) ? 16u : 1u);
             if (same_range_streak + 1u < max_streak) {
                 ++same_range_streak;
@@ -5947,7 +8171,6 @@ void GuestMemory::PackWorkerLoop() {
                 ++range_rr;
                 same_range_streak = 0u;
             }
-            // Do not incur an 80 ms stall after touching a tiny (< 16 MiB) range with few units.
             if (cur_r.count < 256u && pass_parked + pass_packed < 64u) {
                 usleep(1000);
                 continue;
@@ -5962,11 +8185,12 @@ void GuestMemory::PackWorkerLoop() {
             }
             idle_ranges_swept = 0u;
         }
+        const bool fat_reclaim_nap = large_dm && ms.free_bytes < (1536ull * mib);
         const int sleep_ticks = (emerg || transition) ? 0
                               : (critical ? 2
                               : (urgent ? 3
-                              : (cold_maint ? ((pass_parked > 0u || pass_packed > 0u || pass_compacted > 0u) ? 2 : 30)
-                                            : 16)));
+                              : (cold_maint ? ((pass_parked > 0u || pass_packed > 0u || pass_compacted > 0u || fat_reclaim_nap) ? 2 : 30)
+                                            : (fat_reclaim_nap ? 2 : 16))));
         for (int sl = 0; sl < sleep_ticks && !stop_stock_.load(std::memory_order_acquire) &&
                          emergency_reclaim_waiters_.load(std::memory_order_acquire) == 0u &&
                          external_dm_waiters_.load(std::memory_order_acquire) == 0u &&
@@ -5977,12 +8201,11 @@ void GuestMemory::PackWorkerLoop() {
     std::free(prealloc_zeros);
     std::free(comp_swap_buf);
     std::free(swap_batch_buf);
-
-    ZSTD_freeDCtx(dctx);
-    ZSTD_freeCCtx(cctx);
+    std::free(verify_buf);
     std::free(gather_tmp);
     std::free(comp_tmp);
     std::free(snapshot);
+    enc_ctx.Shutdown();
 }
 
 bool GuestMemory::AllocateDirectUnitFallback(int64_t* out_phys) {
@@ -6011,10 +8234,22 @@ bool GuestMemory::AllocateDirectUnitFallback(int64_t* out_phys) {
             *out_phys = phys;
             return true;
         }
-        if (rc == EAGAIN && attempt < 200) {
-            const struct timespec ts{0, 50000};
-            nanosleep(&ts, nullptr);
-            continue;
+        if (rc == EAGAIN) {
+            // Refill lock contention (not Direct Memory exhaustion). Under strict SCHED_FIFO, if
+            // guest-stock was preempted while holding dm_refill_busy_, transiently boost it above
+            // FrameCritical (384) so it completes AllocPhys64KBatch immediately instead of starving
+            // faulting guest cores into a false OOM SIGSEGV.
+            if (attempt >= 20 && stock_thread_running_ && !stop_stock_.load(std::memory_order_acquire) &&
+                !stock_refill_boosted_.exchange(true, std::memory_order_acq_rel)) {
+                (void)scePthreadSetprio(stock_thread_, 380);
+            }
+            const uint64_t now_eagain = platform::NowNs();
+            if (now_eagain - start < 12'000'000'000ull) {
+                progress = now_eagain;
+                const struct timespec ts{0, attempt < 200 ? 50000L : 250000L};
+                nanosleep(&ts, nullptr);
+                continue;
+            }
         }
         // Only count a Direct Memory shortage on real ENOMEM, never on refill lock contention (EAGAIN).
         if (!armed_emerg && rc != EAGAIN) {
@@ -6037,8 +8272,9 @@ bool GuestMemory::AllocateDirectUnitFallback(int64_t* out_phys) {
         const struct timespec wait{0, now - progress < 50'000'000ull ? 250000L : 5000000L};
         nanosleep(&wait, nullptr);
     }
-    if (armed_emerg) {
-        emergency_reclaim_waiters_.fetch_sub(1u, std::memory_order_release);
+    if (armed_emerg &&
+        emergency_reclaim_waiters_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        NotifyDemandQuiet();
     }
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -6060,7 +8296,14 @@ bool GuestMemory::AllocateDirectUnitFallback(int64_t* out_phys) {
     return false;
 }
 
-void GuestMemory::ProtectFromSwap(size_t u, uint32_t until_sec) {
+void GuestMemory::ProtectFromSwap(size_t u, uint32_t until_sec, uint32_t touch_now_sec) {
+    uint32_t ts = touch_now_sec;
+    if (ts == 0u) {
+        const uint64_t t_now = platform::NowNs();
+        ts = static_cast<uint32_t>((t_now > launch_ns_ ? (t_now - launch_ns_) : 0ull) / 1'000'000'000ull) + 1u;
+    }
+    uint32_t old_ts = history_[u].touch_sec.load(std::memory_order_relaxed);
+    while (old_ts < ts && !history_[u].touch_sec.compare_exchange_weak(old_ts, ts, std::memory_order_relaxed)) {}
     auto& deadline = history_[u].no_swap_until;
     uint32_t old = deadline.load(std::memory_order_relaxed);
     while (old < until_sec && !deadline.compare_exchange_weak(old, until_sec, std::memory_order_relaxed)) {}
@@ -6073,7 +8316,7 @@ void GuestMemory::NoteHostIo(size_t u, uint32_t now_sec) {
     const uint32_t prev = stamp & 0x7fffffffu;
     const bool reused = prev && prev + 30u >= now_sec;
     stamp = now_sec | (reused ? 0x80000000u : 0u);
-    ProtectFromSwap(u, now_sec + (reused ? 90u : 12u));
+    ProtectFromSwap(u, now_sec + (reused ? 90u : 12u), now_sec);
     if (park_sec_[u] < now_sec + 25u) park_sec_[u] = now_sec + 25u;
     if (clean_ro_ != nullptr) {
         clean_ro_[u].tag_off = 0ull;
@@ -6085,15 +8328,17 @@ bool GuestMemory::EnsureWarm(size_t unit_index, uint64_t fastmem_gva, WarmTiming
     return WarmUnit(unit_index, fastmem_gva, timings, nullptr);
 }
 
-namespace {
-struct FaultActiveGuard {
-    std::atomic<uint32_t>& cnt;
-    explicit FaultActiveGuard(std::atomic<uint32_t>& c) : cnt(c) {
-        cnt.fetch_add(1u, std::memory_order_acq_rel);
+struct GuestMemory::FaultActiveGuard {
+    GuestMemory* owner;
+    explicit FaultActiveGuard(GuestMemory* o) : owner(o) {
+        owner->fault_active_.fetch_add(1u, std::memory_order_acq_rel);
     }
-    ~FaultActiveGuard() { cnt.fetch_sub(1u, std::memory_order_release); }
+    ~FaultActiveGuard() {
+        if (owner->fault_active_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+            owner->NotifyDemandQuiet();
+        }
+    }
 };
-}
 
 // Called only for explicit contiguous requests within one registered fastmem range.
 // Contention, discontinuities and unsupported mappings take the scalar fault path.
@@ -6101,7 +8346,7 @@ bool GuestMemory::TryWarmStockRun(size_t first, uint64_t gva, size_t count, Warm
     count = std::min<size_t>(count, HOT_PARAM(warm_run_units));
     if (count < 2 || first > kTotalUnits - count || !gva || (gva & (kUnitSize - 1)) ||
         gva > kFastmemSize - count * kUnitSize) return false;
-    FaultActiveGuard fault_guard(fault_active_);
+    FaultActiveGuard fault_guard(this);
     const uint64_t start = platform::NowNs();
     size_t locked = 0;
     for (; locked < count; ++locked) {
@@ -6161,7 +8406,8 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
                            const uint8_t* full_unit, bool primary_fault) {
     if (unit_index >= kTotalUnits || (fastmem_gva & (kUnitSize - 1)) ||
         fastmem_gva > kFastmemSize - kUnitSize) return false;
-    FaultActiveGuard fault_guard(fault_active_);
+    FaultActiveGuard fault_guard(this);
+    const auto hint_epoch = prefetch_epoch_.load(std::memory_order_relaxed);
     const uint64_t t0 = platform::NowNs();
     const uint64_t word = LockUnit(unit_index);
     const auto state = static_cast<UnitState>(word & kStateMask);
@@ -6263,7 +8509,8 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
             std::memset(staging, 0, kUnitSize);
         } else if (ps->size == kCleanRoMarker) {
             restored = ReadCleanRo(ps->slab_idx, reinterpret_cast<uintptr_t>(ps->data),
-                                   static_cast<uint8_t*>(staging), kUnitSize, false);
+                                   static_cast<uint8_t*>(staging), kUnitSize, false) &&
+                       VerifyCleanRoUnit(unit_index, static_cast<const uint8_t*>(staging));
             if (timings) {
                 ++timings->swap_units;
                 timings->swap_ns += platform::NowNs() - mark;
@@ -6328,7 +8575,7 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
     if (state == UnitState::Parked) {
         if (full_unit && fastmem_ok) std::memcpy(va, full_unit, kUnitSize);
         rewarm_faults_.fetch_add(1, std::memory_order_relaxed);
-        ProtectFromSwap(unit_index, now_sec + (full_unit ? 15u : 45u));
+        ProtectFromSwap(unit_index, now_sec + (full_unit ? 15u : 45u), now_sec);
     } else if (packed) {
         if (full_unit) {
             residency_.overwritten.fetch_add(1, std::memory_order_relaxed);
@@ -6338,10 +8585,11 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
             platform::GlobalUnpackFaultCounter().fetch_add(1, std::memory_order_relaxed);
         }
         const uint32_t tr_sec = transition_start_sec_.load(std::memory_order_relaxed);
-        if (ps->size == 0u) {
-            packed_zero_units_.fetch_sub(1, std::memory_order_relaxed);
-        } else if (ps->size == kCleanRoMarker) {
-            packed_clean_ro_units_.fetch_sub(1, std::memory_order_relaxed);
+        const uint32_t ps_size = ps->size;
+        const bool ps_idle = ps->idle_reserve;
+        const size_t ps_slot_idx = static_cast<size_t>(ps - packed_slots_);
+        if (ps_size == 0u) {
+        } else if (ps_size == kCleanRoMarker) {
             auto& last = history_[unit_index].last_swap_sec;
             const bool same_scene_prev = (last != 0u && last > tr_sec);
             const bool repeated = same_scene_prev && now_sec <= last + 600u;
@@ -6349,17 +8597,12 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
                 residency_.refaults.fetch_add(1, std::memory_order_relaxed);
             last = now_sec;
             ProtectFromSwap(unit_index,
-                            now_sec + (full_unit ? 30u : (repeated ? 360u : 120u)));
+                            now_sec + (full_unit ? 30u : (repeated ? 360u : 120u)), now_sec);
             if (repeated && clean_ro_ != nullptr) {
                 clean_ro_[unit_index].tag_off = 0ull;
                 SetUnitCleanRo(unit_index, false);
             }
-        } else if (IsAnySwapSize(ps->size)) {
-            packed_swap_units_.fetch_sub(1, std::memory_order_relaxed);
-            if (ps->size == kSwapSizeMarker) {
-                const uint64_t prev_lu = live_uncomp_swap_units_.load(std::memory_order_relaxed);
-                if (prev_lu > 0u) live_uncomp_swap_units_.fetch_sub(1, std::memory_order_relaxed);
-            }
+        } else if (IsAnySwapSize(ps_size)) {
             auto& last = history_[unit_index].last_swap_sec;
             const bool same_scene_prev = (last != 0u && last > tr_sec);
             const bool repeated = same_scene_prev && now_sec <= last + 600u;
@@ -6367,21 +8610,25 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
                 residency_.refaults.fetch_add(1, std::memory_order_relaxed);
             last = now_sec;
             ProtectFromSwap(unit_index,
-                            now_sec + (full_unit ? 30u : (repeated ? 360u : 120u)));
+                            now_sec + (full_unit ? 30u : (repeated ? 360u : 120u)), now_sec);
         } else {
-            packed_bytes_.fetch_sub(ps->size, std::memory_order_relaxed);
-            ProtectFromSwap(unit_index, now_sec + (full_unit ? 30u : 75u));
+            ProtectFromSwap(unit_index, now_sec + (full_unit ? 30u : 75u), now_sec);
         }
         packed_units_.fetch_sub(1, std::memory_order_relaxed);
-        reserve_return = ps->idle_reserve && !full_unit;
+        reserve_return = ps_idle && !full_unit;
         if (reserve_return) residency_.reserve_faults.fetch_add(1, std::memory_order_relaxed);
-        RetirePackedSlot(*ps);
+        ReleasePackedSlotRef(ps_slot_idx);
     } else {
         backing_faults_.fetch_add(1, std::memory_order_relaxed);
     }
     uint64_t cached_dm_free = UINT64_MAX;
-    const bool low_dm_load = platform::GetCachedDmStats(&cached_dm_free) && cached_dm_free < (2560ull << 20);
-    const uint32_t fresh_cd = low_dm_load ? 5u : 15u;
+    const bool have_cached_dm = platform::GetCachedDmStats(&cached_dm_free);
+    const bool steady_gameplay = steady_rendering_.load(std::memory_order_relaxed);
+    const bool above_1g = !have_cached_dm || cached_dm_free >= (1024ull << 20);
+    const uint32_t fresh_cd = (steady_gameplay && above_1g) ? 15u : 5u;
+    if (steady_gameplay && above_1g && !packed && state != UnitState::Parked && !full_unit) {
+        ProtectFromSwap(unit_index, now_sec + 45u, now_sec);
+    }
     // The packer owns the slot again as soon as it is retired.
     const uint32_t cooldown = packed ? (full_unit ? 15u : 60u)
                                      : (state == UnitState::Parked ? (full_unit ? 15u : 35u) : fresh_cd);
@@ -6395,15 +8642,16 @@ bool GuestMemory::WarmUnit(size_t unit_index, uint64_t fastmem_gva, WarmTimings*
                               ((!fastmem_ok || !fastmem_gva) ? kMissingFastmemBit : 0u);
     UnlockUnit(unit_index, new_word);
     if (!full_unit && (state == UnitState::Parked || state == UnitState::Packed)) {
-        const size_t prev_u = last_fault_unit_.exchange(unit_index, std::memory_order_relaxed);
-        if (prev_u != SIZE_MAX && unit_index == prev_u + 1u) {
+        const auto key = (hint_epoch << 32) | unit_index;
+        const auto prev = last_fault_unit_.exchange(key, std::memory_order_relaxed);
+        if (unit_index && prev == key - 1) {
             const uint32_t streak = stride_streak_.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (unit_index + 1u < kTotalUnits && (!reserve_return || (streak & 7u) == 1u)) {
-                PushSignalSafeStrideHint(unit_index + 1u, reserve_return ? 12u : 4u, reserve_return);
+                PushSignalSafeStrideHint(unit_index + 1u, reserve_return ? 12u : 4u, reserve_return, hint_epoch);
             }
         } else {
             stride_streak_.store(0u, std::memory_order_relaxed);
-            if (reserve_return && (word & kReserveRamBit)) NoteReserveReturn(unit_index, t0);
+            if (reserve_return && (word & kReserveRamBit)) NoteReserveReturn(unit_index, t0, hint_epoch);
         }
     }
     const uint64_t dt = platform::NowNs() - t0;
@@ -6779,6 +9027,7 @@ size_t GuestMemory::DebugPoke(uint64_t guest_va, const uint8_t* src, size_t len)
         const size_t n = (len - done < kUnitSize - in_unit) ? (len - done) : (kUnitSize - in_unit);
         if (!WithDebugUnit(u, [&](uint8_t* p) {
             std::memcpy(p + in_unit, src + done, n);
+            if (clean_ro_ != nullptr) clean_ro_[u].tag_off = 0ull;
             SetUnitCleanRo(u, false);
             SetUnitIncompressible(u, false);
         })) break;
@@ -6874,7 +9123,52 @@ FaultStats GuestMemory::GetFaultStats() const {
     s.prefetch_cancelled = residency_.prefetch_cancelled.load(std::memory_order_relaxed);
     s.prefetch_preempted = residency_.prefetch_preempted.load(std::memory_order_relaxed);
     s.prefetch_throttled = residency_.prefetch_throttled.load(std::memory_order_relaxed);
+    s.ksm_hits = residency_.ksm_hits.load(std::memory_order_relaxed);
+    s.ksm_saved_bytes = residency_.ksm_saved_bytes.load(std::memory_order_relaxed);
+    s.ksm_collisions = residency_.ksm_collisions.load(std::memory_order_relaxed);
+    s.burst_packed_units = residency_.burst_packed_units.load(std::memory_order_relaxed);
     return s;
+}
+
+ResidencyStats GuestMemory::GetResidency() const {
+    ResidencyStats s{};
+    s.packed_units = packed_units_.load(std::memory_order_relaxed);
+    s.packed_zero_units = packed_zero_units_.load(std::memory_order_relaxed);
+    s.packed_swap_units = packed_swap_units_.load(std::memory_order_relaxed);
+    s.packed_clean_ro_units = packed_clean_ro_units_.load(std::memory_order_relaxed);
+    s.packed_bytes = packed_bytes_.load(std::memory_order_relaxed);
+    s.packed_dm_bytes = packed_dm_bytes_.load(std::memory_order_relaxed);
+    s.ksm_hits = residency_.ksm_hits.load(std::memory_order_relaxed);
+    s.ksm_saved_bytes = residency_.ksm_saved_bytes.load(std::memory_order_relaxed);
+    s.ksm_collisions = residency_.ksm_collisions.load(std::memory_order_relaxed);
+    s.burst_packed_units = residency_.burst_packed_units.load(std::memory_order_relaxed);
+    s.clean_ro_discards = residency_.clean_ro_discards.load(std::memory_order_relaxed);
+    s.clean_ro_reads = residency_.clean_ro_reads.load(std::memory_order_relaxed);
+    s.errors = residency_.errors.load(std::memory_order_relaxed);
+    for (size_t i = 0u; i < 7u; ++i) {
+        s.codec_tier_counts[i] = residency_.codec_tier_counts[i].load(std::memory_order_relaxed);
+    }
+    return s;
+}
+
+uint32_t GuestMemory::GetPackedSlotMetaRefCountForTest(size_t slot_idx) const {
+    if (slot_meta_ == nullptr || slot_idx >= kMaxPackedSlots) return 0u;
+    return static_cast<uint32_t>(slot_meta_[slot_idx].load(std::memory_order_acquire) & kSlotMetaRefMask);
+}
+
+uint32_t GuestMemory::GetPackedSlotMetaGenForTest(size_t slot_idx) const {
+    if (slot_meta_ == nullptr || slot_idx >= kMaxPackedSlots) return 0u;
+    return static_cast<uint32_t>(slot_meta_[slot_idx].load(std::memory_order_acquire) >> kSlotMetaGenShift);
+}
+
+bool GuestMemory::IsPackedSlotFrozenForTest(size_t slot_idx) const {
+    if (slot_meta_ == nullptr || slot_idx >= kMaxPackedSlots) return false;
+    return (slot_meta_[slot_idx].load(std::memory_order_acquire) & kSlotMetaFrozenBit) != 0ull;
+}
+
+bool GuestMemory::IsSlabKsmSharedForTest(size_t slab_idx) const {
+    if (slab_idx >= kMaxFlexPackSlabs) return false;
+    return slab_ksm_shared_[slab_idx].load(std::memory_order_acquire);
 }
 
 void GuestMemory::ResetFaultStats() {
@@ -7021,22 +9315,8 @@ void GuestMemory::ReleaseLazyUnits(size_t first_unit, size_t count) {
         } else if (st == UnitState::Packed) {
             const uint32_t slot = static_cast<uint32_t>(w >> kPhysShift);
             if (slot < kMaxPackedSlots) {
-                const uint32_t csz = packed_slots_[slot].size;
                 packed_units_.fetch_sub(1, std::memory_order_relaxed);
-                if (csz == 0u) {
-                    packed_zero_units_.fetch_sub(1, std::memory_order_relaxed);
-                } else if (csz == kCleanRoMarker) {
-                    packed_clean_ro_units_.fetch_sub(1, std::memory_order_relaxed);
-                } else if (IsAnySwapSize(csz)) {
-                    packed_swap_units_.fetch_sub(1, std::memory_order_relaxed);
-                    if (csz == kSwapSizeMarker) {
-                        const uint64_t prev_lu = live_uncomp_swap_units_.load(std::memory_order_relaxed);
-                        if (prev_lu > 0u) live_uncomp_swap_units_.fetch_sub(1, std::memory_order_relaxed);
-                    }
-                } else {
-                    packed_bytes_.fetch_sub(csz, std::memory_order_relaxed);
-                }
-                RetirePackedSlot(packed_slots_[slot]);
+                ReleasePackedSlotRef(slot);
             }
             if (park_sec_ != nullptr) park_sec_[u] = 0u;
             SetUnitIncompressible(u, false);
@@ -7186,7 +9466,7 @@ const uint8_t* GuestMemory::ReadFastmemNoUnpack(const uint8_t* fastmem_ptr, size
         const uint32_t prev = history_[u].source_sec.exchange(sec, std::memory_order_relaxed);
         // Distinguish a one-shot upload from a source being reconstructed again.
         // A later cold hint may still permit RAM compression, but not an immediate spill.
-        ProtectFromSwap(u, sec + (prev && prev + 30u >= sec ? 60u : 5u));
+        ProtectFromSwap(u, sec + (prev && prev + 30u >= sec ? 60u : 5u), sec);
         if (static_cast<UnitState>(unit_table_[u].load(std::memory_order_acquire) & kStateMask) != UnitState::Warm)
             all_warm = false;
         else
@@ -7266,7 +9546,8 @@ const uint8_t* GuestMemory::ReadFastmemNoUnpack(const uint8_t* fastmem_ptr, size
                         std::memset(dst_cur, 0, chunk_len);
                     } else if (csz == kCleanRoMarker) {
                         if (!self->ReadCleanRo(ps.slab_idx, reinterpret_cast<uintptr_t>(ps.data) + chunk_off,
-                                               dst_cur, chunk_len, true))
+                                               dst_cur, chunk_len, true) ||
+                            (chunk_off == 0u && chunk_len == kUnitSize && !self->VerifyCleanRoUnit(u, dst_cur)))
                             c->failed.store(true, std::memory_order_relaxed);
                     } else if (csz == kSwapSizeMarker) {
                         if (!self->ReadSwap(ps.slab_idx, chunk_off, dst_cur, chunk_len, true))
@@ -7330,6 +9611,167 @@ const uint8_t* GuestMemory::ReadFastmemNoUnpack(const uint8_t* fastmem_ptr, size
     // stale or fabricated data on a short read or invalid compressed payload.
     if (rctx.failed.load(std::memory_order_relaxed)) return fastmem_ptr;
     return dst_buf;
+}
+
+bool GuestMemory::ReadFastmemSnapshotNoUnpack(const uint8_t* fastmem_ptr, size_t len,
+                                              uint8_t* dst_buf, size_t dst_cap) {
+    if (len == 0u) return true;
+    if (dst_buf == nullptr || len > dst_cap) return false;
+    if (fastmem_ptr == nullptr || fastmem_base_ == nullptr) {
+        std::memset(dst_buf, 0, len);
+        return false;
+    }
+    const uintptr_t paddr = reinterpret_cast<uintptr_t>(fastmem_ptr);
+    const uintptr_t fbase = reinterpret_cast<uintptr_t>(fastmem_base_);
+    if (paddr < fbase || paddr >= fbase + kFastmemSize) {
+        std::memset(dst_buf, 0, len);
+        return false;
+    }
+    const uint64_t gva = static_cast<uint64_t>(paddr - fbase);
+    if (len > kFastmemSize || gva > kFastmemSize - len) {
+        std::memset(dst_buf, 0, len);
+        return false;
+    }
+    const uint64_t end_va = gva + len;
+    const size_t hi = std::min(lazy_range_hi_.load(std::memory_order_acquire), kMaxLazyRanges);
+    bool all_ok = true;
+    uint8_t tmp64k[kUnitSize];
+    size_t pos = 0u;
+    while (pos < len) {
+        const uint64_t cur = gva + pos;
+        LazyRangeSnap sub{};
+        if (unit_table_ != nullptr && FindLazyRangeForVa(cur, 1u, &sub)) {
+            const size_t u = sub.first_unit + static_cast<size_t>((cur - sub.va) >> kUnitShift);
+            const size_t chunk_off = static_cast<size_t>(cur & (kUnitSize - 1u));
+            const size_t take = std::min<size_t>(len - pos, kUnitSize - chunk_off);
+            uint8_t* dst_cur = dst_buf + pos;
+            if (u >= kTotalUnits) {
+                std::memset(dst_cur, 0, take);
+                all_ok = false;
+                pos += take;
+                continue;
+            }
+            const uint64_t w = LockUnit(u);
+            const auto st = static_cast<UnitState>(w & kStateMask);
+            if (st == UnitState::Warm && !(w & kMissingBackingBit) && backing_base_ != nullptr) {
+                std::memcpy(dst_cur, backing_base_ + u * kUnitSize + chunk_off, take);
+            } else if (st == UnitState::Unbacked) {
+                std::memset(dst_cur, 0, take);
+            } else if (st == UnitState::Parked || st == UnitState::Warm) {
+                const int64_t phys = static_cast<int64_t>(w >> kPhysShift) << kUnitShift;
+                if (const uint8_t* pview = PhysViewPtr(phys)) {
+                    std::memcpy(dst_cur, pview + chunk_off, take);
+                } else if (read_staging_ != nullptr) {
+                    pthread_mutex_lock(&read_staging_mtx_);
+                    void* rva = read_staging_;
+                    if (sceKernelMapDirectMemory(&rva, kUnitSize, PS5_KERNEL_PROT_CPU_READ,
+                                                 PS5_KERNEL_MAP_FIXED, phys, kUnitSize) == 0) {
+                        std::memcpy(dst_cur, read_staging_ + chunk_off, take);
+                        void* uva = read_staging_;
+                        sceKernelReserveVirtualRange(&uva, kUnitSize, PS5_KERNEL_MAP_FIXED, kUnitSize);
+                    } else {
+                        std::memset(dst_cur, 0, take);
+                        all_ok = false;
+                    }
+                    pthread_mutex_unlock(&read_staging_mtx_);
+                } else if (CanReadHostRange(fastmem_base_ + cur, take)) {
+                    std::memcpy(dst_cur, fastmem_base_ + cur, take);
+                } else {
+                    std::memset(dst_cur, 0, take);
+                    all_ok = false;
+                }
+            } else { // UnitState::Packed
+                const uint32_t slot = static_cast<uint32_t>(w >> kPhysShift);
+                bool ok_unit = false;
+                if (slot < kMaxPackedSlots) {
+                    const auto& ps = packed_slots_[slot];
+                    const uint32_t csz = ps.size;
+                    if (csz == 0u) {
+                        std::memset(dst_cur, 0, take);
+                        ok_unit = true;
+                    } else if (csz == kCleanRoMarker) {
+                        ok_unit = ReadCleanRo(ps.slab_idx, reinterpret_cast<uintptr_t>(ps.data) + chunk_off,
+                                              dst_cur, take, true) &&
+                                  !(chunk_off == 0u && take == kUnitSize && !VerifyCleanRoUnit(u, dst_cur));
+                    } else if (csz == kSwapSizeMarker) {
+                        ok_unit = ReadSwap(ps.slab_idx, chunk_off, dst_cur, take, true);
+                    } else if (IsSwapCompSize(csz)) {
+                        const uint32_t off = SwapCompOffset(csz);
+                        const uint32_t clen = SwapCompLen(csz);
+                        uint8_t* decomp_dst = (chunk_off == 0u && take == kUnitSize) ? dst_cur : tmp64k;
+                        FaultDecompScratch* sc = ClaimDecompScratch();
+                        size_t drc = 0;
+                        if (sc != nullptr) {
+                            const bool bounds_ok = (clen > 0u && clen <= sizeof(sc->gathered) && off < kUnitSize);
+                            const bool read_ok = bounds_ok && ReadSwapCompressed(ps.slab_idx, off, sc->gathered, clen, true);
+                            drc = read_ok ? sc->Restore(ps.idle_reserve, decomp_dst, sc->gathered, clen) : 0;
+                            sc->busy.store(false, std::memory_order_release);
+                        }
+                        if (drc == kUnitSize) {
+                            if (decomp_dst != dst_cur) std::memcpy(dst_cur, tmp64k + chunk_off, take);
+                            ok_unit = true;
+                        }
+                    } else {
+                        uint8_t* decomp_dst = (chunk_off == 0u && take == kUnitSize) ? dst_cur : tmp64k;
+                        FaultDecompScratch* sc = ClaimDecompScratch();
+                        size_t drc = 0;
+                        if (sc != nullptr) {
+                            const auto* source = PackedSource(ps, sc->gathered, sizeof(sc->gathered));
+                            drc = sc->Restore(ps.idle_reserve, decomp_dst, source, csz);
+                            sc->busy.store(false, std::memory_order_release);
+                        }
+                        if (drc == kUnitSize) {
+                            if (decomp_dst != dst_cur) std::memcpy(dst_cur, tmp64k + chunk_off, take);
+                            ok_unit = true;
+                        }
+                    }
+                }
+                if (!ok_unit) {
+                    std::memset(dst_cur, 0, take);
+                    all_ok = false;
+                }
+            }
+            UnlockUnit(u, w);
+            pos += take;
+            continue;
+        }
+        // Non-lazy span (eager mapping such as guest ELF/stack/TLS, or an unmapped/PROT_NONE hole).
+        uint64_t next_lo = end_va;
+        for (size_t ri = 0; ri < hi; ++ri) {
+            const uint64_t lsz = lazy_ranges_[ri].size.load(std::memory_order_acquire);
+            if (lsz == 0ull) continue;
+            const uint64_t rlo = lazy_ranges_[ri].va.load(std::memory_order_relaxed);
+            if (rlo > cur && rlo < next_lo) next_lo = rlo;
+        }
+        size_t span_rem = static_cast<size_t>(next_lo - cur);
+        while (span_rem > 0u) {
+            const uintptr_t cur_ptr = reinterpret_cast<uintptr_t>(fastmem_base_ + gva + pos);
+            void* seg_start = nullptr;
+            void* seg_end = nullptr;
+            uint32_t prot = 0u;
+            const int32_t qrc = sceKernelQueryMemoryProtection(
+                reinterpret_cast<void*>(cur_ptr), &seg_start, &seg_end, &prot);
+            if (qrc == 0 && (prot & PS5_KERNEL_PROT_CPU_READ) != 0u &&
+                reinterpret_cast<uintptr_t>(seg_end) > cur_ptr) {
+                const size_t seg_avail = static_cast<size_t>(reinterpret_cast<uintptr_t>(seg_end) - cur_ptr);
+                const size_t n = std::min<size_t>(span_rem, seg_avail);
+                std::memcpy(dst_buf + pos, fastmem_base_ + gva + pos, n);
+                pos += n;
+                span_rem -= n;
+            } else {
+                size_t skip_n = std::min<size_t>(span_rem, 4096u - static_cast<size_t>(cur_ptr & 4095u));
+                if (qrc == 0 && reinterpret_cast<uintptr_t>(seg_end) > cur_ptr) {
+                    const size_t seg_avail = static_cast<size_t>(reinterpret_cast<uintptr_t>(seg_end) - cur_ptr);
+                    skip_n = std::min<size_t>(span_rem, seg_avail);
+                }
+                std::memset(dst_buf + pos, 0, skip_n);
+                all_ok = false;
+                pos += skip_n;
+                span_rem -= skip_n;
+            }
+        }
+    }
+    return all_ok;
 }
 
 bool GuestMemory::HandleFault(void* fault_addr) {

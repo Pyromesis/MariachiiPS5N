@@ -13,6 +13,9 @@ dist/
 scratch/
 __pycache__/
 *.mframe
+*.mseq
+*.mcrash
+.upstream_radar_state
 
 # Private captures, device caches and test inputs
 *.spv

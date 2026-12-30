@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/texture_cache.h"
+#include "gpu/texture_codec.h"
 #include "memory/scene_residency.h"
 #include "gpu/astc_gpu_shaders.h"
 #include "gpu/astc_tiles.h"
@@ -23,118 +24,9 @@
 #include <span>
 #include <sys/mman.h>
 
-namespace Tegra::Texture::ASTC {
-void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, uint32_t depth,
-                uint32_t block_width, uint32_t block_height, std::span<uint8_t> output);
-}
-
 namespace mariachii::gpu {
 
 namespace {
-
-// Fast Waveren-style 4x4 RGBA8 -> BC3 (DXT5) block compressor:
-// Cuts ASTC decompressed VRAM & GPU texture bandwidth by 4.0x while preserving full RGB + 8-bit alpha.
-void EncodeRgba8ToBc3(const uint8_t* rgba, uint32_t width, uint32_t height, uint8_t* dst_bc3) {
-    const uint32_t bw = (width + 3u) >> 2;
-    const uint32_t bh = (height + 3u) >> 2;
-    // Maps linear 0..7 (0=min .. 7=max) to BC3 alpha selector (0=a0(max), 1=a1(min), 2..7 = 6/7..1/7)
-    static constexpr uint8_t kAlphaSel[8] = {1, 7, 6, 5, 4, 3, 2, 0};
-    // Maps linear 0..3 (0=min .. 3=max) to BC1 color selector (0=c0(max), 1=c1(min), 2=2/3, 3=1/3)
-    static constexpr uint8_t kColorSel[4] = {1, 3, 2, 0};
-
-    uint8_t* out = dst_bc3;
-    for (uint32_t by = 0; by < bh; ++by) {
-        const uint32_t py0 = by << 2;
-        for (uint32_t bx = 0; bx < bw; ++bx) {
-            const uint32_t px0 = bx << 2;
-            uint8_t blk[16][4];
-            uint8_t min_r = 255, min_g = 255, min_b = 255, min_a = 255;
-            uint8_t max_r = 0, max_g = 0, max_b = 0, max_a = 0;
-            for (uint32_t y = 0; y < 4u; ++y) {
-                const uint32_t sy = (py0 + y < height) ? (py0 + y) : (height - 1u);
-                const uint8_t* row = rgba + static_cast<size_t>(sy) * width * 4u;
-                for (uint32_t x = 0; x < 4u; ++x) {
-                    const uint32_t sx = (px0 + x < width) ? (px0 + x) : (width - 1u);
-                    const uint8_t* p = row + sx * 4u;
-                    const uint32_t idx = y * 4u + x;
-                    const uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
-                    blk[idx][0] = r; blk[idx][1] = g; blk[idx][2] = b; blk[idx][3] = a;
-                    if (r < min_r) min_r = r;
-                    if (r > max_r) max_r = r;
-                    if (g < min_g) min_g = g;
-                    if (g > max_g) max_g = g;
-                    if (b < min_b) min_b = b;
-                    if (b > max_b) max_b = b;
-                    if (a < min_a) min_a = a;
-                    if (a > max_a) max_a = a;
-                }
-            }
-
-            // 1. Alpha block (8 bytes): a0 = max_a, a1 = min_a
-            out[0] = max_a;
-            out[1] = min_a;
-            uint64_t a_bits = 0;
-            if (max_a > min_a) {
-                const uint32_t span = max_a - min_a;
-                const uint32_t half = span >> 1;
-                for (uint32_t i = 0; i < 16u; ++i) {
-                    uint32_t q = (static_cast<uint32_t>(blk[i][3] - min_a) * 7u + half) / span;
-                    if (q > 7u) q = 7u;
-                    a_bits |= static_cast<uint64_t>(kAlphaSel[q]) << (i * 3u);
-                }
-            }
-            for (uint32_t k = 0; k < 6u; ++k) {
-                out[2u + k] = static_cast<uint8_t>((a_bits >> (k * 8u)) & 0xFFu);
-            }
-
-            // 2. Color block (8 bytes): Waveren 1/16th inset bounding box
-            const uint8_t ir = static_cast<uint8_t>((max_r - min_r) >> 4);
-            const uint8_t ig = static_cast<uint8_t>((max_g - min_g) >> 4);
-            const uint8_t ib = static_cast<uint8_t>((max_b - min_b) >> 4);
-            const uint8_t hi_r = static_cast<uint8_t>(max_r - ir);
-            const uint8_t hi_g = static_cast<uint8_t>(max_g - ig);
-            const uint8_t hi_b = static_cast<uint8_t>(max_b - ib);
-            const uint8_t lo_r = static_cast<uint8_t>(min_r + ir);
-            const uint8_t lo_g = static_cast<uint8_t>(min_g + ig);
-            const uint8_t lo_b = static_cast<uint8_t>(min_b + ib);
-            uint16_t c0 = static_cast<uint16_t>(((hi_r >> 3) << 11) | ((hi_g >> 2) << 5) | (hi_b >> 3));
-            uint16_t c1 = static_cast<uint16_t>(((lo_r >> 3) << 11) | ((lo_g >> 2) << 5) | (lo_b >> 3));
-            if (c0 < c1) { const uint16_t t = c0; c0 = c1; c1 = t; }
-            out[8] = static_cast<uint8_t>(c0 & 0xFFu);
-            out[9] = static_cast<uint8_t>(c0 >> 8);
-            out[10] = static_cast<uint8_t>(c1 & 0xFFu);
-            out[11] = static_cast<uint8_t>(c1 >> 8);
-            uint32_t c_bits = 0;
-            if (c0 > c1) {
-                const int32_t r0 = ((c0 >> 11) & 31) * 255 / 31;
-                const int32_t g0 = ((c0 >> 5) & 63) * 255 / 63;
-                const int32_t b0 = (c0 & 31) * 255 / 31;
-                const int32_t r1 = ((c1 >> 11) & 31) * 255 / 31;
-                const int32_t g1 = ((c1 >> 5) & 63) * 255 / 63;
-                const int32_t b1 = (c1 & 31) * 255 / 31;
-                const int32_t dr = r0 - r1, dg = g0 - g1, db = b0 - b1;
-                const int32_t denom = dr * dr + dg * dg + db * db;
-                if (denom > 0) {
-                    const int32_t half = denom >> 1;
-                    for (uint32_t i = 0; i < 16u; ++i) {
-                        const int32_t dot = (static_cast<int32_t>(blk[i][0]) - r1) * dr +
-                                            (static_cast<int32_t>(blk[i][1]) - g1) * dg +
-                                            (static_cast<int32_t>(blk[i][2]) - b1) * db;
-                        int32_t q = (dot * 3 + half) / denom;
-                        if (q < 0) q = 0;
-                        if (q > 3) q = 3;
-                        c_bits |= static_cast<uint32_t>(kColorSel[q]) << (i * 2u);
-                    }
-                }
-            }
-            out[12] = static_cast<uint8_t>(c_bits & 0xFFu);
-            out[13] = static_cast<uint8_t>((c_bits >> 8) & 0xFFu);
-            out[14] = static_cast<uint8_t>((c_bits >> 16) & 0xFFu);
-            out[15] = static_cast<uint8_t>((c_bits >> 24) & 0xFFu);
-            out += 16;
-        }
-    }
-}
 
 struct TicFormatInfo {
     VkFormat vk_fmt = VK_FORMAT_UNDEFINED;
@@ -277,7 +169,9 @@ bool ParallelRecorder::CaptureTextures(MframeStream& stream, std::unordered_set<
         h.width = v.width;
         h.height = v.height;
         h.depth = v.depth;
-        h.tex_type = v.type == VK_IMAGE_VIEW_TYPE_3D ? 2u : 0u;
+        h.tex_type = (v.type == VK_IMAGE_VIEW_TYPE_3D)
+                         ? 2u
+                         : ((v.type == VK_IMAGE_VIEW_TYPE_1D || v.type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ? 1u : 0u);
         h.layers = v.layers;
         h.mips = v.mips;
         h.aspect = v.aspect;
@@ -386,6 +280,21 @@ struct StreamHash64 {
         return r;
     }
 };
+// Fast 3x64B probe (start, aligned middle, end) for demoted static block-linear BC/ASTC textures.
+static inline uint64_t ComputeFastProbeHash64(const uint8_t* ptr, size_t len) {
+    if (!ptr || len == 0u) return 0ull;
+    StreamHash64 sh{};
+    if (len <= 192u) {
+        sh.Update(ptr, len);
+    } else {
+        const size_t mid = (len / 2u) & ~size_t(63u);
+        sh.Update(ptr, 64u);
+        sh.Update(ptr + mid, 64u);
+        sh.Update(ptr + (len - 64u), 64u);
+    }
+    const uint64_t h = sh.Final();
+    return (h != 0ull) ? h : 1ull;
+}
 uint64_t HashPitchR8Stripe(const uint8_t* src, uint32_t width, size_t stride, uint32_t y, uint32_t h) {
     StreamHash64 sh{};
     if (stride == width) {
@@ -396,6 +305,78 @@ uint64_t HashPitchR8Stripe(const uint8_t* src, uint32_t width, size_t stride, ui
         }
     }
     return sh.Final();
+}
+
+uint64_t HashPitchR8StripeSpan(uint64_t gpu_va, uint32_t row_bytes, size_t stride, uint32_t y, uint32_t h,
+                               const uint8_t* fastmem,
+                               TextureCache::TranslateSpanFn translate_span,
+                               TextureCache::TranslateSpanWorkerFn translate_span_ts,
+                               uint32_t wid, void* tr_user) {
+    static const uint8_t kZeroPage[4096]{};
+    StreamHash64 sh{};
+    auto hash_range = [&](uint64_t off, size_t len) {
+        size_t done = 0;
+        while (done < len) {
+            uint64_t contig = 0ull;
+            const uint64_t gva = gpu_va + off + done;
+            const uint64_t cpu = translate_span_ts ? translate_span_ts(gva, &contig, wid, tr_user)
+                                                   : translate_span(gva, &contig, tr_user);
+            const size_t rem = len - done;
+            if (cpu >= 0x100000ull && cpu < 0x4000000000ull && contig > 0ull) {
+                const size_t take = (contig < rem) ? static_cast<size_t>(contig) : rem;
+                sh.Update(fastmem + cpu, take);
+                done += take;
+            } else {
+                size_t step = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
+                if (step > rem) step = rem;
+                sh.Update(kZeroPage, step);
+                done += step;
+            }
+        }
+    };
+    if (stride == row_bytes) {
+        hash_range(static_cast<uint64_t>(y) * stride, static_cast<size_t>(h) * row_bytes);
+    } else {
+        for (uint32_t r = 0; r < h; ++r) {
+            hash_range(static_cast<uint64_t>(y + r) * stride, row_bytes);
+        }
+    }
+    return sh.Final();
+}
+
+void ReadPitchR8StripeSpan(uint8_t* dst_packed, uint64_t gpu_va, uint32_t row_bytes, size_t stride,
+                           uint32_t y, uint32_t h, const uint8_t* fastmem,
+                           TextureCache::TranslateSpanFn translate_span, void* tr_user,
+                           platform::GuestParallelForFn pfor_fn, void* pfor_ctx) {
+    auto read_range = [&](uint64_t off, size_t len, uint8_t* out_p) {
+        size_t done = 0;
+        while (done < len) {
+            uint64_t contig = 0ull;
+            const uint64_t gva = gpu_va + off + done;
+            const uint64_t cpu = translate_span(gva, &contig, tr_user);
+            const size_t rem = len - done;
+            if (cpu >= 0x100000ull && cpu < 0x4000000000ull && contig > 0ull) {
+                const size_t take = (contig < rem) ? static_cast<size_t>(contig) : rem;
+                const uint8_t* rp = platform::ReadGuestRangeNoUnpack(
+                    fastmem + cpu, take, out_p + done, take, pfor_fn, pfor_ctx);
+                if (rp != out_p + done) std::memcpy(out_p + done, rp, take);
+                done += take;
+            } else {
+                size_t step = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
+                if (step > rem) step = rem;
+                std::memset(out_p + done, 0, step);
+                done += step;
+            }
+        }
+    };
+    if (stride == row_bytes) {
+        read_range(static_cast<uint64_t>(y) * stride, static_cast<size_t>(h) * row_bytes, dst_packed);
+    } else {
+        for (uint32_t r = 0; r < h; ++r) {
+            read_range(static_cast<uint64_t>(y + r) * stride, row_bytes,
+                       dst_packed + static_cast<size_t>(r) * row_bytes);
+        }
+    }
 }
 
 bool BufferHasNonZero(const uint8_t* p, size_t len) {
@@ -441,6 +422,7 @@ void TextureCache::ResetReplayTextures() {
     ReleaseEmptySlabs(false);
     has_pending_sparse_ = false;
     dirty_pitch_slots_.clear();
+    pending_inplace_linear_.clear();
     pending_free_slots_.clear();
     free_slots_.clear();
     entries_.resize(kReservedTextures);
@@ -456,6 +438,7 @@ void TextureCache::ResetReplayTextures() {
         vram_bytes_ += e.alloc_bytes;
     }
     ++generation_;
+    ++evict_epoch_;
     SyncMemoryAccount();
 }
 
@@ -465,6 +448,8 @@ bool ParallelRecorder::RestoreTextures(const MframeData& frame, bool incremental
         cache.entries_.size() < TextureCache::kReservedTextures ||
         frame.textures.size() > TextureCache::kMaxTextures - TextureCache::kReservedTextures) return false;
     if (!incremental) cache.ResetReplayTextures();
+    if (!incremental) replay_has_texture_history_ = !frame.textures.empty();
+    else if (!frame.textures.empty()) replay_has_texture_history_ = true;
     cache.cur_frame_ = static_cast<uint32_t>(wsi_frames_presented_);
     if (++desc_cache_epoch_ == 0) desc_cache_epoch_ = 1;
     uint32_t next_slot = TextureCache::kReservedTextures;
@@ -484,8 +469,11 @@ bool ParallelRecorder::RestoreTextures(const MframeData& frame, bool incremental
             (cube && (h.width != h.height || h.layers % 6 != 0)) ||
             (desc.view_type == VK_IMAGE_VIEW_TYPE_CUBE && h.layers != 6) ||
             (desc.view_type == VK_IMAGE_VIEW_TYPE_2D && h.layers != 1) ||
+            (desc.view_type == VK_IMAGE_VIEW_TYPE_1D && h.layers != 1) ||
             (h.tex_type == 2) != (desc.view_type == VK_IMAGE_VIEW_TYPE_3D) ||
-            (!cube && desc.view_type != VK_IMAGE_VIEW_TYPE_2D && desc.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+            (h.tex_type == 1) != (desc.view_type == VK_IMAGE_VIEW_TYPE_1D || desc.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ||
+            (!cube && desc.view_type != VK_IMAGE_VIEW_TYPE_1D && desc.view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
+             desc.view_type != VK_IMAGE_VIEW_TYPE_2D && desc.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
              desc.view_type != VK_IMAGE_VIEW_TYPE_3D) ||
             cache.Find(h.gpu_va, desc.width, desc.height, desc.view_key)) return false;
         next_slot = h.slot + 1;
@@ -513,7 +501,7 @@ bool ParallelRecorder::RestoreTextures(const MframeData& frame, bool incremental
             ici.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                          VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
         }
-        ici.imageType = h.tex_type == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        ici.imageType = (h.tex_type == 2) ? VK_IMAGE_TYPE_3D : ((h.tex_type == 1) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
         ici.format = static_cast<VkFormat>(h.format);
         ici.extent = {h.width, h.height, h.depth};
         ici.mipLevels = h.mips;
@@ -957,13 +945,15 @@ uint32_t TextureCache::DefragSparseSlabs(DefragCmdBufFn get_cb, void* cb_user,
             if (!e.gpu_va || e.slab_id != static_cast<int32_t>(src_si)) continue;
             const auto& v = views_[i];
             const bool is_3d = (v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_3D));
+            const bool is_1d = (v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_1D) ||
+                                v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_1D_ARRAY));
             const bool is_cube = (v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_CUBE) ||
                                   v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY));
 
             VkImageCreateInfo ici{};
             ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             ici.flags = is_cube ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) : 0u;
-            ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+            ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : (is_1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
             ici.format = v.format;
             ici.extent = {v.width, v.height, is_3d ? static_cast<uint32_t>(v.depth) : 1u};
             ici.mipLevels = v.mips;
@@ -1126,6 +1116,7 @@ uint32_t TextureCache::DefragSparseSlabs(DefragCmdBufFn get_cb, void* cb_user,
 
     if (migrated > 0u) {
         ++generation_;
+        ++evict_epoch_;
         SyncMemoryAccount();
     }
     return migrated;
@@ -1236,17 +1227,21 @@ bool TextureCache::AllocImageMem(const VkMemoryRequirements& ireq, VkDeviceMemor
             }
             if (free < (256ull << 20) && ReleaseUnusedAstcWorkspace() &&
                 platform::MemoryAccount::QueryImageHeadroom(free, &largest)) dm_largest = largest;
-            if (free < (256ull << 20) && vram_bytes_ > (1152ull << 20) &&
-                (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 90u)) {
+            if (free < (256ull << 20)) {
                 const bool hard_dm_low = free < (144ull << 20);
-                EvictStale(hard_dm_low ? 300u : 600u, /*emergency_lru=*/hard_dm_low);
-                reap_safe_retired();
-                if (try_take_from_slab(true)) {
-                    finish(false);
-                    return true;
+                const uint64_t evict_floor = hard_dm_low ? (512ull << 20) : (1152ull << 20);
+                const uint32_t evict_cd = hard_dm_low ? 4u : 90u;
+                if (vram_bytes_ > evict_floor &&
+                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + evict_cd)) {
+                    EvictStale(hard_dm_low ? 180u : 600u, /*emergency_lru=*/hard_dm_low);
+                    reap_safe_retired();
+                    if (try_take_from_slab(true)) {
+                        finish(false);
+                        return true;
+                    }
+                    ReleaseEmptySlabs(false, 16u);
+                    if (platform::MemoryAccount::QueryImageHeadroom(free, &largest)) dm_largest = largest;
                 }
-                ReleaseEmptySlabs(false, 16u);
-                if (platform::MemoryAccount::QueryImageHeadroom(free, &largest)) dm_largest = largest;
             }
             const bool denied = free < platform::MemoryAccount::GpuRequest::kCommandReserve;
             finish(denied);
@@ -1349,13 +1344,18 @@ bool TextureCache::AllocImageMem(const VkMemoryRequirements& ireq, VkDeviceMemor
             if (cls < kSlabClasses && try_take_from_slab(true)) return true;
             platform::MemoryAccount::QueryImageHeadroom(cached_free);
             if (ReleaseUnusedAstcWorkspace()) platform::MemoryAccount::QueryImageHeadroom(cached_free);
-            if (cached_free < 160ull * 1024 * 1024 && vram_bytes_ > (1152ull << 20)) {
+            if (cached_free < 160ull * 1024 * 1024) {
                 const bool hard_dm_low = cached_free < (144ull << 20);
-                EvictStale(hard_dm_low ? 180u : 300u, /*emergency_lru=*/hard_dm_low);
-                reap_safe_retired();
-                if (cls < kSlabClasses && try_take_from_slab(true)) return true;
-                ReleaseEmptySlabs(false);
-                platform::MemoryAccount::QueryImageHeadroom(cached_free);
+                const uint64_t evict_floor = hard_dm_low ? (512ull << 20) : (1152ull << 20);
+                const uint32_t evict_cd = hard_dm_low ? 4u : 90u;
+                if (vram_bytes_ > evict_floor &&
+                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + evict_cd)) {
+                    EvictStale(hard_dm_low ? 180u : 300u, /*emergency_lru=*/hard_dm_low);
+                    reap_safe_retired();
+                    if (cls < kSlabClasses && try_take_from_slab(true)) return true;
+                    ReleaseEmptySlabs(false);
+                    platform::MemoryAccount::QueryImageHeadroom(cached_free);
+                }
             }
             if (cached_free < platform::MemoryAccount::GpuRequest::kCommandReserve) {
                 dm_reserve_hit_frame_ = cur_frame_;
@@ -1439,6 +1439,7 @@ void TextureCache::ReapAllRetired() {
     if (!retired_.empty()) {
         ++generation_;
         ++view_destroy_epoch_;
+        ++evict_epoch_;
     }
     for (auto& r : retired_) {
         if (r.view2) ctx_->DestroyImageView(ctx_->device, r.view2, nullptr);
@@ -1530,7 +1531,8 @@ void TextureCache::ReapRetired() {
     }
 }
 
-uint32_t TextureCache::InvalidateRanges(const std::pair<uint64_t, uint64_t>* ranges, size_t count) {
+uint32_t TextureCache::InvalidateRanges(const std::pair<uint64_t, uint64_t>* ranges, size_t count,
+                                        bool keep_dirty_pitch_r8) {
     if (!ctx_ || !ctx_->device || !ranges || count == 0) return 0u;
     if (!sparse_arrays_.empty() || !sparse_volumes_.empty()) {
         NotifySparseRangesMapped(ranges, count);
@@ -1561,6 +1563,13 @@ uint32_t TextureCache::InvalidateRanges(const std::pair<uint64_t, uint64_t>* ran
             }
         }
         if (hit) {
+            if (keep_dirty_pitch_r8 && e.image != VK_NULL_HANDLE && e.view != VK_NULL_HANDLE &&
+                ((e.track_cpu_dirty && e.cpu_shadow_ptr != nullptr) ||
+                 (e.has_content_hash && e.hash_bytes > 0u && e.hash_bytes == e.guest_bytes))) {
+                e.cpu_dirty_pending = 1u;
+                e.clean_dirty_streak = 0u;
+                continue;
+            }
             if (e.memory != VK_NULL_HANDLE || e.image != VK_NULL_HANDLE || e.view != VK_NULL_HANDLE) {
                 retired_.push_back({e.view, e.image, e.memory, e.mem_offset, e.slab_id, e.alloc_bytes, e.mem_type, cur_frame_, e.view_2d_array});
                 if (vram_bytes_ >= e.alloc_bytes) vram_bytes_ -= e.alloc_bytes;
@@ -1575,6 +1584,7 @@ uint32_t TextureCache::InvalidateRanges(const std::pair<uint64_t, uint64_t>* ran
     }
     if (inv > 0) {
         ++generation_;
+        ++evict_epoch_;
         hash_slots_.assign(kHashBuckets, -1);
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
@@ -1658,24 +1668,39 @@ void TextureCache::EvictIfNeeded() {
             if (dm_free < 144ull * 1024 * 1024) {
                 ReapRetired();
                 ReleaseEmptySlabs(false, 16u);
-                if (vram_bytes_ > 896ull * 1024 * 1024 &&
-                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 90u)) {
-                    EvictStale(300u, /*emergency_lru=*/true);
+                (void)ReleaseUnusedAstcWorkspace();
+                if (vram_bytes_ > 512ull * 1024 * 1024 &&
+                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 4u)) {
+                    EvictStale(180u, /*emergency_lru=*/true);
                     ReapRetired();
                     ReleaseEmptySlabs(false, 16u);
                 }
                 return;
-            } else if ((cur_frame_ & 15u) == 0u && dm_free < 320ull * 1024 * 1024) {
+            } else if ((cur_frame_ & 15u) == 0u && dm_free < 1024ull * 1024 * 1024) {
                 ReapRetired();
-                ReleaseEmptySlabs(false, 16u);
-                if (vram_bytes_ > 1280ull * 1024 * 1024 &&
-                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 90u)) {
-                    EvictStale(600u, /*emergency_lru=*/false);
-                    ReapRetired();
-                    ReleaseEmptySlabs(false, 16u);
+                ReleaseEmptySlabs(false, 32u);
+                if (dm_free < 384ull * 1024 * 1024) {
+                    (void)ReleaseUnusedAstcWorkspace();
                 }
-                return;
-            } else if ((cur_frame_ & 31u) == 0u) {
+                const bool thrashing_low_dm =
+                    dm_free >= (640ull * 1024 * 1024) && vram_bytes_ < (1600ull * 1024 * 1024) &&
+                    (adaptive_stale_.win_sum > 16u || ReusePressure() >= 2u);
+                // Keep low-DM trim floor monotonically tighter than the 1024..1536 MiB band (768 MiB)
+                // and allow ColdSlabDrain on 32-frame boundaries so fragmented slabs return to DM.
+                const uint64_t trim_floor = (dm_free < 512ull * 1024 * 1024)
+                                                ? (512ull * 1024 * 1024)
+                                                : (768ull * 1024 * 1024);
+                const uint32_t low_dm_cd = (dm_free < 512ull * 1024 * 1024) ? 15u : (thrashing_low_dm ? 60u : 30u);
+                const uint32_t low_dm_age = (dm_free < 512ull * 1024 * 1024) ? 180u : (thrashing_low_dm ? 480u : 300u);
+                if (vram_bytes_ > trim_floor &&
+                    (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + low_dm_cd)) {
+                    EvictStale(low_dm_age, /*emergency_lru=*/false);
+                    ReapRetired();
+                    ReleaseEmptySlabs(false, 32u);
+                }
+                if ((cur_frame_ & 31u) != 0u) return;
+            }
+            if ((cur_frame_ & 31u) == 0u) {
                 const uint64_t now_ns = platform::NowNs();
                 const uint64_t elapsed_sec =
                     (init_ns_ != 0ull && now_ns > init_ns_) ? ((now_ns - init_ns_) / 1'000'000'000ull) : 0ull;
@@ -1692,18 +1717,25 @@ void TextureCache::EvictIfNeeded() {
                     if (slab_free_bytes > 16ull * 1024 * 1024) {
                         ReleaseEmptySlabs(/*keep_one_per_class=*/false, /*max_free=*/48u);
                     }
+                    // In steady 3D rendering before elapsed_sec >= 85s, avoid boot-mode 768 MiB floor
+                    // thrashing when DM still has ample headroom above dm_high_bytes and VRAM is below budget.
+                    const bool steady_headroom =
+                        !gameplay_active && steady_rendering_ && dm_free >= dm_high_bytes &&
+                        dm_largest >= (192ull * 1024 * 1024) && vram_bytes_ < eff_soft_budget;
                     const uint64_t trim_vram_floor =
                         gameplay_active
                             ? ((dm_free < (1536ull * 1024 * 1024))
                                    ? (768ull * 1024 * 1024)
                                    : ((dm_free < (2048ull * 1024 * 1024)) ? (1024ull * 1024 * 1024)
                                                                           : (1536ull * 1024 * 1024)))
-                            : ((dm_free < (5632ull * 1024 * 1024)) ? (768ull * 1024 * 1024)
-                                                                   : (1024ull * 1024 * 1024));
+                            : (steady_headroom
+                                   ? std::max<uint64_t>(2048ull * 1024 * 1024, (eff_soft_budget * 3ull) / 4ull)
+                                   : ((dm_free < (5632ull * 1024 * 1024)) ? (768ull * 1024 * 1024)
+                                                                          : (1024ull * 1024 * 1024)));
                     const bool reup_thrashing =
-                        gameplay_active && dm_free >= (1280ull * 1024 * 1024) &&
+                        gameplay_active && dm_free >= (768ull * 1024 * 1024) &&
                         (adaptive_stale_.win_sum > 16u || ReusePressure() >= 2u);
-                    const uint32_t trim_cd = reup_thrashing
+                    const uint32_t trim_cd = (reup_thrashing || steady_headroom)
                                                  ? 120u
                                                  : ((vram_bytes_ > 1536ull * 1024 * 1024) ? 30u : 60u);
                     const bool relaxed_working_set =
@@ -1717,8 +1749,16 @@ void TextureCache::EvictIfNeeded() {
                                                         active_count_, steady);
                     const uint32_t cam_age = CameraReturnAge(base_age, allow_reuse, steady, dm_free,
                                                              dm_largest, total_vram, eff_soft_budget);
-                    const uint32_t eff_stale_age = reup_thrashing ? std::max<uint32_t>(cam_age, 1200u) : cam_age;
-                    if (vram_bytes_ > trim_vram_floor && cur_frame_ >= adaptive_stale_.backoff_until &&
+                    const uint32_t capped_age = (dm_free < (768ull * 1024 * 1024))
+                                                    ? std::min<uint32_t>(cam_age, 300u)
+                                                    : cam_age;
+                    const uint32_t eff_stale_age = reup_thrashing
+                                                       ? std::max<uint32_t>(capped_age, 1200u)
+                                                       : (steady_headroom ? std::max<uint32_t>(capped_age, 900u) : capped_age);
+                    const bool pause_proactive_for_thrash =
+                        reup_thrashing && dm_free >= (768ull * 1024 * 1024) && vram_bytes_ < eff_soft_budget;
+                    if (!pause_proactive_for_thrash &&
+                        vram_bytes_ > trim_vram_floor && cur_frame_ >= adaptive_stale_.backoff_until &&
                         (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + trim_cd)) {
                         EvictStale(eff_stale_age, /*emergency_lru=*/false, allow_reuse);
                         ReapRetired();
@@ -1826,6 +1866,7 @@ void TextureCache::EvictIfNeeded() {
                             if (drained > 0u) {
                                 last_cold_slab_drain_frame_ = cur_frame_;
                                 ++generation_;
+                                ++evict_epoch_;
                                 hash_slots_.assign(kHashBuckets, -1);
                                 for (size_t i = 0; i < entries_.size(); ++i) {
                                     const auto& e = entries_[i];
@@ -1854,7 +1895,11 @@ void TextureCache::EvictIfNeeded() {
                         ReleaseEmptySlabs(/*keep_one_per_class=*/(vram_bytes_ >= 256ull * 1024 * 1024),
                                           /*max_free=*/16u);
                     }
-                    if (gameplay_wm_.AllowColdSlabDrain(dm_free, vram_bytes_, eff_soft_budget,
+                    const bool idle_reup_thrashing =
+                        gameplay_active && dm_free >= (320ull * 1024 * 1024) && vram_bytes_ < eff_soft_budget &&
+                        (adaptive_stale_.win_sum > 16u || ReusePressure() >= 2u);
+                    if (!idle_reup_thrashing &&
+                        gameplay_wm_.AllowColdSlabDrain(dm_free, vram_bytes_, eff_soft_budget,
                                                         SlabFreeBytes(), gameplay_active, dm_low_bytes) &&
                         cur_frame_ >= adaptive_stale_.backoff_until &&
                         (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 120u)) {
@@ -1868,20 +1913,24 @@ void TextureCache::EvictIfNeeded() {
             }
         }
     }
-    // Loading-screen / map-unload reclaim: aggressive 120-frame / 50%-stale sweep only when Direct
-    // Memory is genuinely tight (< 768 MiB free); when gigabytes of DM are free, avoid mid-streaming
-    // texture wipeouts by requiring 75% of VRAM untouched for >= 360 frames (6-12 s).
+    // Loading-screen / map-unload reclaim: aggressive 120-frame / 50%-stale sweep only during
+    // loading screens / non-steady frames or genuine DM emergency (< 256 MiB free), never during
+    // steady active gameplay with >= 256 MiB DM free (prevents camera-orbit texture wipeouts).
     if ((cur_frame_ & 31u) == 0u && vram_bytes_ > 384ull * 1024 * 1024 &&
+        cur_frame_ >= adaptive_stale_.backoff_until &&
         (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 60u)) {
         const auto dm_b = platform::MemoryAccount::QueryDmBudget(cur_frame_);
         uint64_t dm_f = dm_b.free_bytes, dm_l = dm_b.largest_free_bytes;
         const bool dm_known = dm_b.valid || platform::GetCachedDmStats(&dm_f, &dm_l);
+        const bool active_gameplay_hold =
+            steady_rendering_ && cur_frame_ > adaptive_grace_until_frame_ &&
+            dm_known && dm_f >= (256ull * 1024 * 1024) && vram_bytes_ < eff_soft_budget;
         const bool dm_tight = !dm_known || dm_f < (768ull * 1024 * 1024);
         const uint32_t stale_age = dm_tight ? 120u : 360u;
         const uint64_t need_stale = dm_tight
             ? std::max<uint64_t>(384ull * 1024 * 1024, vram_bytes_ / 2ull)
             : std::max<uint64_t>(512ull * 1024 * 1024, (vram_bytes_ * 3ull) / 4ull);
-        if (dm_tight || vram_bytes_ > (eff_soft_budget * 3ull) / 4ull) {
+        if (!active_gameplay_hold && (dm_tight || vram_bytes_ > (eff_soft_budget * 3ull) / 4ull)) {
             uint64_t stale_bytes = 0;
             for (size_t i = kReservedTextures; i < entries_.size(); ++i) {
                 const auto& e = entries_[i];
@@ -2247,6 +2296,7 @@ void TextureCache::EvictStale(uint32_t override_max_age, bool emergency_lru, boo
     }
     if (evicted > 0) {
         ++generation_;
+        ++evict_epoch_;
         hash_slots_.assign(kHashBuckets, -1);
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
@@ -2338,6 +2388,7 @@ uint32_t TextureCache::PurgeForSceneTransition() {
     }
     if (evicted > 0u) {
         ++generation_;
+        ++evict_epoch_;
         hash_slots_.assign(kHashBuckets, -1);
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& e = entries_[i];
@@ -2393,6 +2444,7 @@ bool TextureCache::Init(VkContext* ctx, size_t staging_bytes) {
     hash_slots_.assign(kHashBuckets, -1);
     free_slots_.clear();
     pending_free_slots_.clear();
+    pending_inplace_linear_.clear();
     active_count_ = 0;
     cur_frame_ = 0;
     init_ns_ = platform::NowNs();
@@ -2513,9 +2565,9 @@ bool TextureCache::InitGpuAstc() {
         ShutdownGpuAstc();
         return false;
     }
-    // ASTC decoder pipeline (b0=STORAGE_BUFFER, b1=STORAGE_IMAGE, 48B push constants)
+    // Compressed blocks, RGBA8 atlas and a direct RGBA16 transfer range.
     {
-        VkDescriptorSetLayoutBinding b[2]{};
+        VkDescriptorSetLayoutBinding b[3]{};
         b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -2523,13 +2575,16 @@ bool TextureCache::InitGpuAstc() {
         VkDescriptorSetLayoutCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
-        dci.bindingCount = 2; dci.pBindings = b;
+        b[2] = b[0];
+        b[2].binding = 2;
+        dci.bindingCount = 3; dci.pBindings = b;
         if (ctx_->CreateDescriptorSetLayout(ctx_->device, &dci, nullptr, &astc_dsl_) != VK_SUCCESS) {
             ShutdownGpuAstc(); return false;
         }
         ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, astc_dsl_, &astc_dset_size_);
         ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, astc_dsl_, 0, &astc_off_b0_);
         ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, astc_dsl_, 1, &astc_off_b1_);
+        ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, astc_dsl_, 2, &astc_off_b2_);
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48u};
         VkPipelineLayoutCreateInfo plci{};
         plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2639,6 +2694,7 @@ void TextureCache::ShutdownGpuAstc() {
     astc_desc_buf_.Shutdown();
     FreeAstcWorkspace();
     astc_workspace_claimed_ = false;
+    astc_last_used_frame_ = 0u;
     if (ctx_ && ctx_->device) {
         if (astc_pipe_) { ctx_->DestroyPipeline(ctx_->device, astc_pipe_, nullptr); astc_pipe_ = VK_NULL_HANDLE; }
         if (astc_pl_) { ctx_->DestroyPipelineLayout(ctx_->device, astc_pl_, nullptr); astc_pl_ = VK_NULL_HANDLE; }
@@ -2650,11 +2706,19 @@ void TextureCache::ShutdownGpuAstc() {
 }
 
 // The resolver owns both the prewarmed workspace and the descriptor at offset zero.
-// Only an entirely unused atlas may be lent back. Claim it before allocating an
-// ASTC destination, so a queued upload or a sparse layer can never lose its source.
+// Release the ~85 MiB atlas either before its first use or once all queued ASTC
+// batches have been idle for >= 4 frames (>= 2x kFramesInFlight, fence-safe).
+// ClaimAstcWorkspace() transparently reallocates it on the next ASTC upload.
 bool TextureCache::ReleaseUnusedAstcWorkspace() {
-    if (!gpu_astc_ready_ || astc_workspace_claimed_ || !astc_scratch_mem_) return false;
+    if (!gpu_astc_ready_ || !astc_scratch_mem_) return false;
+    if (astc_workspace_claimed_) {
+        if (!astc_jobs_.empty() || !astc_pending_finalize_.empty() ||
+            cur_frame_ < astc_last_used_frame_ + 4u) {
+            return false;
+        }
+    }
     FreeAstcWorkspace();
+    astc_workspace_claimed_ = false;
     return true;
 }
 
@@ -2662,6 +2726,7 @@ bool TextureCache::ClaimAstcWorkspace() {
     if (!gpu_astc_ready_) return false;
     if (!astc_scratch_mem_ && !AllocateAstcWorkspace()) return false;
     astc_workspace_claimed_ = true;
+    astc_last_used_frame_ = cur_frame_;
     return true;
 }
 
@@ -2787,7 +2852,7 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
                                       uint32_t block_w, uint32_t block_h,
                                       uint32_t mw, uint32_t mh, uint32_t mbw, uint32_t mbh,
                                       VkImage dst_image, uint32_t dst_mip,
-                                      uint32_t base_layer, uint32_t layer_count, bool as_bc3,
+                                      uint32_t base_layer, uint32_t layer_count, bool as_bc3, bool srgb, bool wide,
                                       VkOffset3D image_offset) {
     if (!gpu_astc_ready_ || layer_count == 0u) return;
     uint32_t tile_w = ((mbw * block_w) + 15u) & ~15u;
@@ -2802,9 +2867,10 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
     const uint32_t max_atlas_layers = max_cols * max_rows;
     const uint32_t bc_bx = (mw + 3u) >> 2;
     const uint32_t bc_by = (mh + 3u) >> 2;
-    const size_t bc3_slice = static_cast<size_t>(bc_bx) * bc_by * 16u;
-    const uint32_t max_bc3_layers =
-        (as_bc3 && bc3_slice > 0u) ? static_cast<uint32_t>(kBc3ScratchBytes / bc3_slice) : UINT32_MAX;
+    // Raw linear output and BC3 share the transfer arena, with disjoint offsets.
+    const size_t transfer_slice = wide ? size_t(mw)*mh*8u : as_bc3 ? size_t(bc_bx)*bc_by*16u : 0;
+    const uint32_t max_bc3_layers = transfer_slice ?
+        static_cast<uint32_t>(kBc3ScratchBytes / transfer_slice) : UINT32_MAX;
     uint32_t max_chunk = (max_atlas_layers < max_bc3_layers) ? max_atlas_layers : max_bc3_layers;
     if (max_chunk == 0u) max_chunk = 1u;
 
@@ -2816,13 +2882,13 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
         const uint32_t grid_rows = (chunk + grid_cols - 1u) / grid_cols;
         const uint32_t need_w = grid_cols * tile_w;
         const uint32_t need_h = grid_rows * tile_h;
-        const uint32_t bc3_bytes = as_bc3 ? static_cast<uint32_t>(bc3_slice * chunk) : 0u;
+        const uint32_t bc3_bytes = static_cast<uint32_t>(transfer_slice * chunk);
 
         if (astc_jobs_.size() >= 2048u) {
             FlushAstcBatch(cb);
         }
         uint32_t bc3_aligned = (bc3_cursor_ + 15u) & ~15u;
-        if (as_bc3 && (bc3_aligned + bc3_bytes > kBc3ScratchBytes)) {
+        if (transfer_slice && bc3_aligned + bc3_bytes > kBc3ScratchBytes) {
             FlushAstcBatch(cb);
             bc3_aligned = 0u;
         }
@@ -2848,7 +2914,7 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
             atlas_x_ = need_w;
             atlas_row_h_ = need_h;
         }
-        if (as_bc3) {
+        if (transfer_slice) {
             bc3_cursor_ = bc3_aligned + bc3_bytes;
         }
 
@@ -2872,6 +2938,8 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
         job.mw = mw;
         job.mh = mh;
         job.as_bc3 = as_bc3;
+        job.srgb = srgb;
+        job.wide = wide;
         job.bc3_off = bc3_aligned;
         astc_jobs_.push_back(job);
         off += chunk;
@@ -2939,14 +3007,18 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
 
             const VkDeviceSize d_off = d_va - astc_desc_buf_.GpuBase();
             ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pl_, 0, 1, &buf_idx, &d_off);
+            std::memcpy(dp + astc_off_b2_, astc_desc_buf_.MappedBase() + bc3_static_desc_off_ + bc3_off_b1_,
+                        ssbo_dsz);
+            astc_desc_buf_.FlushCpuRangeNoFence(static_cast<size_t>(d_off), astc_dset_stride_);
             const uint32_t pc_astc[12] = {
-                j.block_w, j.block_h, j.mbw * j.mbh, j.mbw,
-                j.dst_x, j.mbh, j.dst_y, 2u,
-                j.tile_pitch_x, j.tile_pitch_y, j.grid_cols, 0u
+                j.block_w, j.block_h, j.bc3_off >> 3, j.mbw,
+                j.dst_x, j.mbh, j.dst_y, j.mw | (j.mh << 16),
+                j.tile_pitch_x, j.tile_pitch_y, j.grid_cols, uint32_t(j.srgb) | (uint32_t(j.wide) << 1)
             };
             ctx_->CmdPushConstants(cb, astc_pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_astc), pc_astc);
             ctx_->CmdDispatch(cb, (j.mbw + 7u) >> 3, (j.mbh + 7u) >> 3, j.layer_count);
         }
+        astc_desc_buf_.FlushCpuFence();
 
         // Single barrier after ALL ASTC decodes in the entire atlas!
         {
@@ -2988,10 +3060,10 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                                      0, 1, &mb1, 0, nullptr, 0, nullptr);
         }
 
-        // Copy disjoint tiles and mip levels of a BC3 image in one command.
+        // Copy disjoint transfer ranges for one image in a single command.
         for (size_t i = 0; i < astc_jobs_.size();) {
             const auto& j = astc_jobs_[i];
-            if (j.as_bc3) {
+            if (j.as_bc3 || j.wide) {
                 VkBufferImageCopy regions[16];
                 uint32_t count = 0;
                 do {
@@ -3003,8 +3075,8 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, tile.dst_mip,
                                                tile.dst_base_layer, tile.layer_count};
                     region.imageExtent = {tile.mw, tile.mh, 1u};
-                } while (count < 16 && i < astc_jobs_.size() && astc_jobs_[i].as_bc3 &&
-                         astc_jobs_[i].dst_image == j.dst_image);
+                } while (count < 16 && i < astc_jobs_.size() &&
+                         (astc_jobs_[i].as_bc3 || astc_jobs_[i].wide) && astc_jobs_[i].dst_image == j.dst_image);
                 ctx_->CmdCopyBufferToImage(cb, bc3_scratch_buf_, j.dst_image,
                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
             } else {
@@ -3057,6 +3129,9 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                              0, nullptr,
                              static_cast<uint32_t>(astc_barrier_scratch_.size()),
                              astc_barrier_scratch_.empty() ? nullptr : astc_barrier_scratch_.data());
+    if (has_jobs || !astc_pending_finalize_.empty()) {
+        astc_last_used_frame_ = cur_frame_;
+    }
     ResetAstcBatchState();
 }
 
@@ -3199,6 +3274,7 @@ void TextureCache::Shutdown() {
     hash_slots_.clear();
     free_slots_.clear();
     pending_free_slots_.clear();
+    pending_inplace_linear_.clear();
     if (scratch_linear_ != nullptr) {
         if (scratch_linear_malloc_) std::free(scratch_linear_);
         else munmap(scratch_linear_, scratch_linear_cap_);
@@ -3337,7 +3413,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         if (info.vk_fmt == VK_FORMAT_UNDEFINED) return 0;
         const bool volume = tex_type == 2u;
         const uint32_t layers = tex_type == 8u ? depth * 6u : tex_type == 3u ? 6u :
-                                tex_type == 5u ? depth : 1u;
+                                (tex_type == 5u || tex_type == 4u) ? depth : 1u;
         const uint32_t slices = volume ? depth : 1u;
         const uint32_t max_slices = (ctx_->max_image_dim_3d > 2048u) ? ctx_->max_image_dim_3d : 2048u;
         if (!layers || !slices || layers > 2048 || slices > max_slices) return 0;
@@ -3477,7 +3553,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                         ctx_->GetImageMemoryRequirements(ctx_->device, tex.image, &ireq);
                         if (!AllocImageMem(ireq, &tex.memory, &tex.mem_offset, &tex.slab_id, &tex.alloc_bytes, &tex.mem_type)) {
                             ctx_->DestroyImage(ctx_->device, tex.image, nullptr);
-                            EvictStale(240u);
+                            if (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 60u) {
+                                EvictStale(240u);
+                            }
                             return image_failure();
                         }
                         tex.last_frame = cur_frame_;
@@ -3595,13 +3673,18 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     }
 
     const uint32_t max_3d = (ctx_->max_image_dim_3d > 0u) ? ctx_->max_image_dim_3d : 2048u;
+    const uint32_t max_1d = (ctx_->props.limits.maxImageDimension1D > 0u) ? ctx_->props.limits.maxImageDimension1D : 16384u;
+    const bool is_1d = (tex_type == 0u && height == 1u && width <= max_1d &&
+                        !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u);
+    const bool is_1d_array = (tex_type == 4u && height == 1u && width <= max_1d && depth >= 1u && depth <= 2048u &&
+                              !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u);
     const bool is_3d = (tex_type == 2u && depth > 1u &&
                         width <= max_3d && height <= max_3d && depth <= max_3d && !fi.is_astc);
     const bool is_cube = (tex_type == 3u && width == height);
     const bool is_cube_array = (tex_type == 8u && width == height && depth >= 1u && depth <= 32u);
     const bool is_2d_array = (tex_type == 5u && depth >= 1u && depth <= 2048u);
     const uint32_t eff_depth = is_3d ? depth : 1u;
-    const uint32_t eff_layers = is_cube_array ? (depth * 6u) : (is_cube ? 6u : (is_2d_array ? depth : 1u));
+    const uint32_t eff_layers = is_cube_array ? (depth * 6u) : (is_cube ? 6u : ((is_2d_array || is_1d_array) ? depth : 1u));
     const uint32_t bw = (width + fi.block_w - 1u) / fi.block_w;
     const uint32_t bh = (height + fi.block_h - 1u) / fi.block_h;
     const size_t slice_bytes = static_cast<size_t>(bw) * bh * fi.bpb;
@@ -3632,11 +3715,11 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     const bool use_gpu_astc = fi.is_astc && !is_3d && ClaimAstcWorkspace();
     const bool stream_astc = use_gpu_astc && (width > AstcTiles::kExtent || height > AstcTiles::kExtent ||
                                               linear_bytes > kMaxScratchBytes);
-    const bool stream_linear = !is_3d && !block_linear && !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u &&
+    const bool stream_linear = !is_3d && !is_1d && !is_1d_array && !block_linear && !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u &&
                                linear_bytes > kMaxScratchBytes && linear_bytes <= (256ull << 20) &&
                                width <= ctx_->props.limits.maxImageDimension2D &&
                                height <= ctx_->props.limits.maxImageDimension2D;
-    const bool stream_bl_2d = !is_3d && block_linear && !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u &&
+    const bool stream_bl_2d = !is_3d && !is_1d && !is_1d_array && block_linear && !fi.is_astc &&
                               linear_bytes > kMaxScratchBytes && linear_bytes <= (256ull << 20) &&
                               width <= ctx_->props.limits.maxImageDimension2D &&
                               height <= ctx_->props.limits.maxImageDimension2D &&
@@ -3646,7 +3729,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         return cache_fallback("lin_32m");
     }
 
-    // Exact Lichii/Tegra mipmap & per-layer layout math (supports full mip chains + Cube_Array + tile_width_spacing!)
+    // Tegra block-linear mipmap & per-layer layout math (supports full mip chains + Cube_Array + tile_width_spacing!)
     const uint32_t max_2d_mips = (max_dim_mips < 12u) ? max_dim_mips : 12u;
     const bool allow_mips = block_linear && !is_3d && (tex_type != 7u) && (max_mip_level > 0u) &&
                             (!fi.is_astc || use_gpu_astc);
@@ -3757,10 +3840,11 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         return cache_fallback("dst_32m");
     }
 #ifndef MARIACHII_HOST_BUILD
-    // Fast pre-untile guard: if this frame already exhausted physical Direct Memory (< 192 MiB reserve),
+    // Fast pre-untile guard: if recent frames already exhausted physical Direct Memory (< 192 MiB reserve),
     // no retired texture is GPU-quiescent yet, and no existing slab has a free block large enough for
     // this texture, bail out before unpacking or CPU-deswizzling guest pages.
-    if (oom_wait_idle_frame_ == cur_frame_ || dm_reserve_hit_frame_ == cur_frame_) {
+    if ((oom_wait_idle_frame_ != 0u && cur_frame_ <= oom_wait_idle_frame_ + 2u) ||
+        (dm_reserve_hit_frame_ != 0u && cur_frame_ <= dm_reserve_hit_frame_ + 2u)) {
         bool has_reapable_retired = false;
         for (const auto& r : retired_) {
             if (r.retire_frame + 4u <= cur_frame_) {
@@ -4009,9 +4093,13 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     const uint8_t* upload_ptr = linear_tmp;
     size_t upload_bytes = total_dst_bytes;
     VkFormat upload_vk_fmt = fi.vk_fmt;
+    const auto target = fi.is_astc ? codec::Storage({fi.block_w, fi.block_h}, width, height, eff_layers, srgb)
+                                   : codec::Target{};
+    const VkFormat decoded_format = target.wide ? VK_FORMAT_R16G16B16A16_UNORM :
+                                    srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     bool astc_as_bc3 = false;
     if (use_gpu_astc) {
-        astc_as_bc3 = (width >= 64u && height >= 64u);
+        astc_as_bc3 = target.bc3;
         size_t need_jobs = astc_jobs_.size();
         for (uint32_t m = 0; m < mip_levels; ++m) {
             if (stream_astc) {
@@ -4029,8 +4117,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
             uint32_t mc = (kAstcAtlasW / tw > 0u) ? (kAstcAtlasW / tw) : 1u;
             uint32_t mr = (kAstcAtlasH / th > 0u) ? (kAstcAtlasH / th) : 1u;
             uint32_t max_ch = mc * mr;
-            if (astc_as_bc3) {
-                const size_t bcs = static_cast<size_t>((mips[m].width + 3u) >> 2) * ((mips[m].height + 3u) >> 2) * 16u;
+            if (astc_as_bc3 || target.wide) {
+                const size_t bcs = target.wide ? size_t(mips[m].width)*mips[m].height*8u :
+                    size_t((mips[m].width + 3u) >> 2) * ((mips[m].height + 3u) >> 2) * 16u;
                 const uint32_t mbc = (bcs > 0u) ? static_cast<uint32_t>(kBc3ScratchBytes / bcs) : UINT32_MAX;
                 if (mbc < max_ch) max_ch = mbc;
             }
@@ -4042,30 +4131,33 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
             return nullptr;
         }
         upload_vk_fmt = astc_as_bc3 ? (srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK)
-                                    : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
+                                    : decoded_format;
         upload_ptr = linear_tmp;
         upload_bytes = total_dst_bytes;
     } else if (fi.is_astc) {
-        const size_t rgba_slice = static_cast<size_t>(width) * height * 4u;
+        const size_t rgba_slice = size_t(width)*height*(target.wide ? 8u : 4u);
+        upload_vk_fmt = decoded_format;
         const size_t rgba_bytes = rgba_slice * eff_layers;
         if (!EnsureScratchAstc(rgba_bytes)) return cache_fallback("astc_32m");
         const uint64_t ta0 = platform::NowNs();
         for (uint32_t l = 0; l < eff_layers; ++l) {
-            Tegra::Texture::ASTC::Decompress(
-                std::span<const uint8_t>(linear_tmp + static_cast<size_t>(l) * slice_bytes, slice_bytes),
-                width, height, 1u, fi.block_w, fi.block_h,
-                std::span<uint8_t>(scratch_astc_ + static_cast<size_t>(l) * rgba_slice, rgba_slice));
+            const std::span<const uint8_t> input{linear_tmp + size_t(l)*slice_bytes, slice_bytes};
+            const std::span<uint8_t> output{scratch_astc_ + size_t(l)*rgba_slice, rgba_slice};
+            const codec::AstcFootprint fp{fi.block_w, fi.block_h};
+            const bool ok = target.wide ? codec::DecodeAstc16(input, fp, width, height, output) :
+                                          codec::DecodeAstc(input, fp, width, height, srgb, output);
+            if (!ok) return cache_fallback("astc_input");
         }
         const uint64_t ta1 = platform::NowNs();
         frame_astc_ns_ += (ta1 - ta0);
-        // Re-compress ASTC textures >= 64x64 to native BC3 (4x less VRAM & 4x less GPU bandwidth!)
-        if (width >= 64u && height >= 64u) {
+        if (target.bc3) {
             const size_t bc3_slice = static_cast<size_t>((width + 3u) >> 2) * ((height + 3u) >> 2) * 16u;
             const size_t bc3_bytes = bc3_slice * eff_layers;
             if (EnsureScratchLinear(bc3_bytes)) {
                 for (uint32_t l = 0; l < eff_layers; ++l) {
-                    EncodeRgba8ToBc3(scratch_astc_ + static_cast<size_t>(l) * rgba_slice,
-                                     width, height, scratch_linear_ + static_cast<size_t>(l) * bc3_slice);
+                    if (!codec::EncodeBc3({scratch_astc_ + size_t(l)*rgba_slice, rgba_slice}, width, height,
+                                          {scratch_linear_ + size_t(l)*bc3_slice, bc3_slice}))
+                        return cache_fallback("astc_output");
                 }
                 frame_bc3_ns_ += (platform::NowNs() - ta1);
                 upload_ptr = scratch_linear_;
@@ -4109,19 +4201,21 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         const size_t hbytes = (uploaded_guest_src_bytes > 0u)
                                   ? uploaded_guest_src_bytes
                                   : static_cast<size_t>(tex.guest_bytes);
-        // Track dynamic uncompressed textures up to 32 MiB (e.g. large 8192x2048 block-linear or
-        // 2048x11264 pitch-linear R8 glyph atlases), keeping compressed/ASTC textures capped at 4 MiB.
-        const size_t max_hash_bytes = (!fi.is_astc && fi.block_w == 1u && fi.block_h == 1u)
-                                          ? kMaxScratchBytes
-                                          : (4u * 1024u * 1024u);
+        // Track dynamic uncompressed and block-compressed textures up to 32 MiB (including
+        // streamed 2048x2048+ BC5/BC7/ASTC mip chains >= 5.34 MiB).
+        const size_t max_hash_bytes = kMaxScratchBytes;
         if (hbytes > 0u && hbytes <= max_hash_bytes) {
+            const bool is_static_bc_astc = block_linear && (fi.block_w > 1u || fi.block_h > 1u);
             if (src == scratch_astc_ || src_contig_bytes == 0u || src_contig_bytes >= hbytes) {
                 StreamHash64 sh{};
                 sh.Update(src, hbytes);
                 tex.content_hash = sh.Final();
+                tex.fast_probe_hash = is_static_bc_astc ? ComputeFastProbeHash64(src, hbytes) : 0ull;
                 tex.hash_bytes = hbytes;
                 tex.last_dirty_check_frame = cur_frame_;
                 tex.has_content_hash = true;
+                tex.is_static_compressed = is_static_bc_astc;
+                tex.clean_dirty_streak = 0u;
             } else if (mapping.fastmem != nullptr && mapping.translate != nullptr) {
                 static const uint8_t kZeroPage[4096]{};
                 StreamHash64 sh{};
@@ -4145,18 +4239,34 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                 }
                 if (any_mapped) {
                     tex.content_hash = sh.Final();
+                    tex.fast_probe_hash = 0ull;
                     tex.hash_bytes = hbytes;
                     tex.last_dirty_check_frame = cur_frame_;
                     tex.has_content_hash = true;
+                    tex.is_static_compressed = is_static_bc_astc;
+                    tex.clean_dirty_streak = 0u;
                 }
             }
         }
+    }
+    const bool is_1x1_seed_fmt =
+        (width == 1u && height == 1u && (tic_format == 0x01u || tic_format == 0x0Fu));
+    const bool want_in_place_linear =
+        !streamed && !block_linear && !want_pitch_r8_shadow && !is_3d && !is_cube && !is_cube_array &&
+        eff_layers == 1u && upload_levels == 1u && first_upload_mip == 0u && !subchain &&
+        !fi.is_astc && !use_gpu_astc && fi.block_w == 1u && fi.block_h == 1u &&
+        !is_1x1_seed_fmt && orig_guest_src != nullptr && upload_ptr == linear_tmp &&
+        total_dst_bytes > 0u && total_dst_bytes <= (256u * 1024u) && tex.has_content_hash;
+    if (want_in_place_linear) {
+        tex.in_place_linear = true;
+        tex.pitch_row_bytes = static_cast<uint32_t>(pitch_row_bytes);
+        tex.pitch_bytes = static_cast<uint32_t>(pitch_stride);
     }
 
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.flags = (is_cube || is_cube_array) ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) : 0u;
-    ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : ((is_1d || is_1d_array) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
     ici.format = upload_vk_fmt;
     ici.extent = {subchain ? mips[first_upload_mip].width : width,
                   subchain ? mips[first_upload_mip].height : height, eff_depth};
@@ -4231,7 +4341,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                           : (is_cube_array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                                            : (is_cube ? VK_IMAGE_VIEW_TYPE_CUBE
                                                       : (is_2d_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
-                                                                     : VK_IMAGE_VIEW_TYPE_2D)));
+                                                                     : (is_1d_array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY
+                                                                                    : (is_1d ? VK_IMAGE_VIEW_TYPE_1D
+                                                                                             : VK_IMAGE_VIEW_TYPE_2D)))));
     ivci.format = upload_vk_fmt;
     if (swizzle_bits != 0) {
         ivci.components.r = map_swiz(swizzle_bits);
@@ -4274,8 +4386,13 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         if (!EnsureScratchLinear(static_cast<size_t>(band_rows) * row_bytes)) {
             return cache_fallback("band_32m");
         }
+        const bool can_span_stripe_hash =
+            (!pitch_r8_contig && mapping.translate != nullptr && mapping.fastmem != nullptr);
         const bool want_stripe_hash =
-            (!stream_bl_2d && tic_format == 0x1Du && eff_layers == 1u && pitch_r8_contig && band_rows == kStripe);
+            (!stream_bl_2d && (tic_format == 0x1Du || tic_format == 0x1Bu || tic_format == 0x08u) &&
+             fi.block_w == 1u && fi.block_h == 1u && fi.bpb >= 1u && fi.bpb <= 4u &&
+             eff_layers == 1u && (pitch_r8_contig || can_span_stripe_hash) &&
+             band_rows == kStripe && stride >= row_bytes);
         const uint32_t num_stripes = (height + kStripe - 1u) / kStripe;
         uint64_t* stripe_hashes = want_stripe_hash
             ? static_cast<uint64_t*>(std::malloc(static_cast<size_t>(num_stripes) * sizeof(uint64_t)))
@@ -4348,19 +4465,21 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         b_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, nullptr, 0, nullptr, 1, &b_dst);
-        if (ctx_->CmdClearColorImage != nullptr) {
+        const bool is_uncompressed = (fi.block_w == 1u && fi.block_h == 1u);
+        if (is_uncompressed && ctx_->CmdClearColorImage != nullptr) {
             VkClearColorValue zc{};
             VkImageSubresourceRange zr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, eff_layers};
             ctx_->CmdClearColorImage(cb, tex.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zc, 1, &zr);
         }
 
+        const uint32_t row_count = stream_bl_2d ? bh : height;
         std::vector<VkBufferImageCopy> stage_copies;
         std::vector<VkBufferImageCopy> trans_copies;
         std::unique_ptr<DeviceBumpBuffer> trans_buf;
         size_t nz_bytes = 0;
         for (uint32_t l = 0; l < eff_layers; ++l) {
-            for (uint32_t y = 0; y < height; y += band_rows) {
-                const uint32_t rows = (y + band_rows <= height) ? band_rows : (height - y);
+            for (uint32_t y = 0; y < row_count; y += band_rows) {
+                const uint32_t rows = (y + band_rows <= row_count) ? band_rows : (row_count - y);
                 const size_t band_bytes = static_cast<size_t>(rows) * row_bytes;
                 const uint64_t band_off = stream_bl_2d
                     ? (static_cast<uint64_t>(l) * src_layer_stride +
@@ -4373,15 +4492,17 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                     sh.Update(scratch_linear_, band_bytes);
                     stripe_hashes[y / kStripe] = sh.Final();
                 }
-                if (!BufferHasNonZero(scratch_linear_, band_bytes)) continue;
+                if (is_uncompressed && !BufferHasNonZero(scratch_linear_, band_bytes)) continue;
                 nz_bytes += band_bytes;
+                const uint32_t px_y = y * fi.block_h;
+                const uint32_t px_h = std::min(rows * fi.block_h, height - px_y);
                 uint64_t bva = 0;
                 if (!trans_buf && staging_.PushCopy(scratch_linear_, band_bytes, 16, &bva)) {
                     VkBufferImageCopy b2i{};
                     b2i.bufferOffset = bva - staging_.GpuBase();
                     b2i.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, l, 1u};
-                    b2i.imageOffset = {0, static_cast<int32_t>(y), 0};
-                    b2i.imageExtent = {width, rows, 1u};
+                    b2i.imageOffset = {0, static_cast<int32_t>(px_y), 0};
+                    b2i.imageExtent = {width, px_h, 1u};
                     stage_copies.push_back(b2i);
                 } else {
                     if (!trans_buf) {
@@ -4398,8 +4519,8 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                         VkBufferImageCopy b2i{};
                         b2i.bufferOffset = bva - trans_buf->GpuBase();
                         b2i.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, l, 1u};
-                        b2i.imageOffset = {0, static_cast<int32_t>(y), 0};
-                        b2i.imageExtent = {width, rows, 1u};
+                        b2i.imageOffset = {0, static_cast<int32_t>(px_y), 0};
+                        b2i.imageExtent = {width, px_h, 1u};
                         trans_copies.push_back(b2i);
                     }
                 }
@@ -4444,7 +4565,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
             tex.track_cpu_dirty = true;
             tex.shadow_is_mmap = false;
             tex.shadow_is_stripe_hash = true;
+            tex.pitch_non_contig = !pitch_r8_contig;
             tex.pitch_bytes = static_cast<uint32_t>(stride);
+            tex.pitch_row_bytes = static_cast<uint32_t>(row_bytes);
             tex.last_dirty_check_frame = cur_frame_;
             tex.cpu_shadow_ptr = reinterpret_cast<uint8_t*>(stripe_hashes);
             tex.cpu_shadow_bytes = static_cast<size_t>(num_stripes) * sizeof(uint64_t);
@@ -4520,7 +4643,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                     tiles.Visit([&](const AstcTiles::Tile& t) {
                         QueueAstcMipLayers(cb, va + t.offset, size_t(t.cols) * t.rows * 16,
                                            fi.block_w, fi.block_h, t.width, t.height, t.cols, t.rows,
-                                           tex.image, m, l, 1u, astc_as_bc3,
+                                           tex.image, m, l, 1u, astc_as_bc3, srgb, target.wide,
                                            {static_cast<int32_t>(t.x), static_cast<int32_t>(t.y), 0});
                         return true;
                     });
@@ -4531,7 +4654,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                                fi.block_w, fi.block_h,
                                mips[m].width, mips[m].height,
                                mips[m].blocks_w, mips[m].blocks_h,
-                               tex.image, m, 0u, eff_layers, astc_as_bc3);
+                               tex.image, m, 0u, eff_layers, astc_as_bc3, srgb, target.wide);
         }
         astc_pending_finalize_.push_back({tex.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, mip_levels, 0u, eff_layers});
     } else if (mip_levels > 1u && block_linear) {
@@ -4568,10 +4691,18 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     }
 
     const CachedTexture* inserted = InsertEntry(tex, &ici, &ivci);
+    const bool active_reupload = (inserted != nullptr && inserted->reuse_age > 0u);
     if (!tex.track_cpu_dirty && uploaded_guest_src_bytes >= 48u * 1024u) {
         if (orig_guest_src != nullptr &&
             (src_contig_bytes == 0u || uploaded_guest_src_bytes <= src_contig_bytes)) {
-            platform::HintGuestRangeCold(orig_guest_src, uploaded_guest_src_bytes);
+            if (active_reupload) {
+                if (mapping.fastmem != nullptr && orig_guest_src >= mapping.fastmem) {
+                    const uint64_t cva = static_cast<uint64_t>(orig_guest_src - mapping.fastmem);
+                    if (cva < 0x4000000000ull) platform::MarkGuestGpuActiveRange(cva, uploaded_guest_src_bytes);
+                }
+            } else {
+                platform::HintGuestRangeCold(orig_guest_src, uploaded_guest_src_bytes);
+            }
         } else if (mapping.translate != nullptr && mapping.fastmem != nullptr) {
             size_t done = 0u;
             while (done < uploaded_guest_src_bytes) {
@@ -4582,7 +4713,11 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                 if (cpu >= 0x100000ull && cpu < 0x4000000000ull && contig > 0ull) {
                     const size_t take = (contig < rem) ? static_cast<size_t>(contig) : rem;
                     if (take >= 48u * 1024u) {
-                        platform::HintGuestRangeCold(mapping.fastmem + cpu, take);
+                        if (active_reupload) {
+                            platform::MarkGuestGpuActiveRange(cpu, take);
+                        } else {
+                            platform::HintGuestRangeCold(mapping.fastmem + cpu, take);
+                        }
                     }
                     done += take;
                 } else {
@@ -5045,25 +5180,58 @@ void TextureCache::RefreshSparseArray(VkCommandBuffer cb, int32_t sidx, const ui
                                          begin, end, w.maxwell);
     };
 
+    struct LayerRun {
+        uint32_t base;
+        uint32_t count;
+    };
+    LayerRun runs[64]{};
+    uint32_t run_cnt = 0u;
+    for (uint32_t ti = 0u; ti < todo_cnt; ++ti) {
+        const uint32_t l = todo_layers[ti];
+        if (run_cnt > 0u && runs[run_cnt - 1u].base + runs[run_cnt - 1u].count == l) {
+            ++runs[run_cnt - 1u].count;
+        } else {
+            runs[run_cnt++] = {l, 1u};
+        }
+    }
+
+    // Batch all layer transitions into ONE CmdPipelineBarrier (e.g. 1 vs 64 barriers per batch).
+    if (run_cnt > 0u) {
+        VkImageMemoryBarrier to_dst[64]{};
+        for (uint32_t ri = 0u; ri < run_cnt; ++ri) {
+            to_dst[ri].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_dst[ri].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            to_dst[ri].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_dst[ri].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_dst[ri].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_dst[ri].image = sa.image;
+            to_dst[ri].subresourceRange = {aspect, sa.mip_base, sa.host_mips, runs[ri].base, runs[ri].count};
+        }
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 0, nullptr, run_cnt, to_dst);
+    }
+
+    struct LayerMipJob {
+        uint8_t* dst;
+        const uint8_t* src;
+        uint32_t bw, bh, bpb, bh_gobs, gobs_x;
+        bool maxwell;
+    };
+    const bool batch_par_deswizzle = (pfor_fn_ != nullptr && todo_cnt >= 8u && !sa.is_depth);
+    std::vector<LayerMipJob> par_jobs;
+    if (batch_par_deswizzle) par_jobs.reserve(static_cast<size_t>(todo_cnt) * sa.host_mips);
+    std::vector<VkBufferImageCopy> copy_regions;
+    if (!sa.use_gpu_astc && todo_cnt > 0u) {
+        copy_regions.reserve(static_cast<size_t>(todo_cnt) * sa.host_mips);
+    }
+
     for (uint32_t ti = 0; ti < todo_cnt; ++ti) {
         const uint32_t l = todo_layers[ti];
         const uint64_t layer_base = sa.gpu_va + static_cast<uint64_t>(l) * sa.src_layer_stride;
         if (!sa.use_sparse_vk) {
             sa.layer_bound[l] = 1u;
         }
-
-        // Transition layer `l` resident mips to TRANSFER_DST_OPTIMAL
-        VkImageMemoryBarrier to_dst{};
-        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_dst.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_dst.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        to_dst.image = sa.image;
-        to_dst.subresourceRange = {aspect, sa.mip_base, sa.host_mips, l, 1u};
-        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 0, 0, nullptr, 0, nullptr, 1, &to_dst);
 
         bool layer_incomplete = false;
         for (uint32_t m = 0; m < sa.host_mips; ++m) {
@@ -5098,14 +5266,19 @@ void TextureCache::RefreshSparseArray(VkCommandBuffer cb, int32_t sidx, const ui
                 scratch_astc_, fastmem_base, translate_span, translate_user,
                 pfor_fn_, pfor_ctx_, sa.is_depth ? 0xFFu : 0x00u, /*hint_cold=*/!sa.is_depth);
             if (!src_mip) src_mip = scratch_astc_;
-            const uint32_t tile_cnt = BlockLinearTileCount(mbw, mbh, sa.bpb, sa.mip_bh_gobs[m]);
-            if (pfor_fn_ != nullptr && m_slice >= 128u * 1024u && tile_cnt >= 16u) {
-                SparseDeswizzleWork dw{mip_dst, src_mip, mbw, mbh, sa.bpb,
-                                       sa.mip_bh_gobs[m], sa.mip_gobs_x[m], sa.maxwell_gob};
-                pfor_fn_(tile_cnt, run_sparse_tiles, &dw, pfor_ctx_);
+            if (batch_par_deswizzle && src_mip != scratch_astc_) {
+                par_jobs.push_back({mip_dst, src_mip, mbw, mbh, sa.bpb,
+                                    sa.mip_bh_gobs[m], sa.mip_gobs_x[m], sa.maxwell_gob});
             } else {
-                DeswizzleBlockLinearAligned(mip_dst, src_mip, mbw, mbh, sa.bpb,
-                                            sa.mip_bh_gobs[m], sa.mip_gobs_x[m], sa.maxwell_gob);
+                const uint32_t tile_cnt = BlockLinearTileCount(mbw, mbh, sa.bpb, sa.mip_bh_gobs[m]);
+                if (pfor_fn_ != nullptr && m_slice >= 128u * 1024u && tile_cnt >= 16u) {
+                    SparseDeswizzleWork dw{mip_dst, src_mip, mbw, mbh, sa.bpb,
+                                           sa.mip_bh_gobs[m], sa.mip_gobs_x[m], sa.maxwell_gob};
+                    pfor_fn_(tile_cnt, run_sparse_tiles, &dw, pfor_ctx_);
+                } else {
+                    DeswizzleBlockLinearAligned(mip_dst, src_mip, mbw, mbh, sa.bpb,
+                                                sa.mip_bh_gobs[m], sa.mip_gobs_x[m], sa.maxwell_gob);
+                }
             }
             if (sa.is_depth && m == 0u) {
                 const auto* z16 = reinterpret_cast<const uint16_t*>(mip_dst);
@@ -5124,31 +5297,18 @@ void TextureCache::RefreshSparseArray(VkCommandBuffer cb, int32_t sidx, const ui
 
             if (sa.use_gpu_astc) {
                 QueueAstcMipLayers(cb, stage_va, m_slice, sa.block_w, sa.block_h,
-                                   mw, mh, mbw, mbh, sa.image, dst_mip, l, 1u, sa.astc_as_bc3);
+                                   mw, mh, mbw, mbh, sa.image, dst_mip, l, 1u, sa.astc_as_bc3, sa.srgb, false);
             } else {
                 VkBufferImageCopy b2i{};
                 b2i.bufferOffset = stage_off;
                 b2i.imageSubresource = {aspect, dst_mip, l, 1u};
                 b2i.imageExtent = {mw, mh, 1u};
-                ctx_->CmdCopyBufferToImage(cb, staging_.Handle(), sa.image,
-                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b2i);
+                copy_regions.push_back(b2i);
             }
         }
 
         if (sa.use_gpu_astc) {
             astc_pending_finalize_.push_back({sa.image, aspect, sa.mip_base, sa.host_mips, l, 1u});
-        } else {
-            VkImageMemoryBarrier to_samp{};
-            to_samp.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            to_samp.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            to_samp.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            to_samp.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            to_samp.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            to_samp.image = sa.image;
-            to_samp.subresourceRange = {aspect, sa.mip_base, sa.host_mips, l, 1u};
-            ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     0, 0, nullptr, 0, nullptr, 1, &to_samp);
         }
         if (l < sa.layer_dirty.size()) {
             if (layer_incomplete) sa.layer_dirty[l] = 1u;
@@ -5158,6 +5318,37 @@ void TextureCache::RefreshSparseArray(VkCommandBuffer cb, int32_t sidx, const ui
         ++frame_uploads_;
         NoteFrameUpload(sa.gpu_va, sa.host_w, sa.host_h, 1u, sa.host_mips, sa.tic_format,
                         static_cast<uint8_t>((sa.use_gpu_astc ? 1u : 0u) | (sa.astc_as_bc3 ? 2u : 0u) | 4u));
+    }
+
+    if (!par_jobs.empty()) {
+        const auto run_layer_jobs = [](uint32_t begin, uint32_t end, uint32_t, void* u) {
+            const auto* jobs = static_cast<const LayerMipJob*>(u);
+            for (uint32_t ji = begin; ji < end; ++ji) {
+                const auto& j = jobs[ji];
+                DeswizzleBlockLinearAligned(j.dst, j.src, j.bw, j.bh, j.bpb, j.bh_gobs, j.gobs_x, j.maxwell);
+            }
+        };
+        pfor_fn_(static_cast<uint32_t>(par_jobs.size()), run_layer_jobs, par_jobs.data(), pfor_ctx_);
+    }
+    if (!copy_regions.empty()) {
+        ctx_->CmdCopyBufferToImage(cb, staging_.Handle(), sa.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   static_cast<uint32_t>(copy_regions.size()), copy_regions.data());
+    }
+    if (!sa.use_gpu_astc && run_cnt > 0u) {
+        VkImageMemoryBarrier to_samp[64]{};
+        for (uint32_t ri = 0u; ri < run_cnt; ++ri) {
+            to_samp[ri].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            to_samp[ri].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            to_samp[ri].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            to_samp[ri].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            to_samp[ri].newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            to_samp[ri].image = sa.image;
+            to_samp[ri].subresourceRange = {aspect, sa.mip_base, sa.host_mips, runs[ri].base, runs[ri].count};
+        }
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, nullptr, 0, nullptr, run_cnt, to_samp);
     }
 
     if (staged_any) {
@@ -5576,7 +5767,9 @@ const CachedTexture* TextureCache::UploadSparseArrayFromTic(VkCommandBuffer cb, 
     } else {
         if (!AllocImageMem(ireq, &dense_mem, &dense_off, &dense_slab, &dense_alloc, &dense_mt)) {
             ctx_->DestroyImage(ctx_->device, img, nullptr);
-            EvictStale(240u);
+            if (last_evict_frame_ == UINT32_MAX || cur_frame_ >= last_evict_frame_ + 60u) {
+                EvictStale(240u);
+            }
             return ImageFailure();
         }
         if (ctx_->BindImageMemory(ctx_->device, img, dense_mem, dense_off) != VK_SUCCESS) {
@@ -7134,17 +7327,22 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
                                        void* parallel_user) {
     if (!is_dirty_range || (!translate_span && !translate_span_ts) || entries_.size() <= kReservedTextures) return false;
     last_cpu_dirty_scan_frame_ = cur_frame_;
-    uint32_t verify_list[256]{};
-    std::atomic<uint32_t> verify_cnt{0u};
     const uint32_t n_scan = static_cast<uint32_t>(entries_.size() - kReservedTextures);
+    if (verify_list_.size() < n_scan) {
+        verify_list_.resize(n_scan);
+        verify_res_.resize(n_scan);
+        verify_hashes_.resize(n_scan);
+    }
+    std::atomic<uint32_t> verify_cnt{0u};
     auto scan_entry = [&](size_t i, uint32_t wid, bool use_ts) {
         const auto& e = entries_[i];
         if (e.gpu_va == 0 || e.sparse_idx >= 0 || e.sparse_vol_idx >= 0 || e.view == VK_NULL_HANDLE) return;
+        if (e.last_dirty_check_frame == cur_frame_) return;
         if (e.cpu_dirty_pending != 0u) {
             if (fastmem_base != nullptr && !e.track_cpu_dirty && e.has_content_hash &&
-                e.last_frame + 4u >= cur_frame_) {
+                e.last_frame + 16u >= cur_frame_) {
                 const uint32_t vs = verify_cnt.fetch_add(1u, std::memory_order_relaxed);
-                if (vs < 256u) verify_list[vs] = static_cast<uint32_t>(i);
+                if (vs < verify_list_.size()) verify_list_[vs] = static_cast<uint32_t>(i);
             }
             return;
         }
@@ -7160,13 +7358,15 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
         if (span_bytes == 0ull || span_bytes > max_dirty_span) return;
         uint64_t cpu = e.cached_cpu_va;
         uint64_t contig = e.cached_contig;
-        if (tlb_epoch == 0ull || e.cached_tlb_epoch != tlb_epoch || cpu == 0ull) {
+        const bool tlb_changed = (tlb_epoch == 0ull || e.cached_tlb_epoch != tlb_epoch);
+        if (tlb_changed || cpu == 0ull) {
             contig = 0ull;
             cpu = use_ts ? translate_span_ts(e.gpu_va, &contig, wid, trans_user)
                          : translate_span(e.gpu_va, &contig, trans_user);
             e.cached_cpu_va = cpu;
             e.cached_contig = contig;
             e.cached_tlb_epoch = tlb_epoch;
+            if (tlb_changed) e.clean_dirty_streak = 0u;
         }
         if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig == 0ull) return;
         bool dirty = false;
@@ -7196,11 +7396,14 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             }
         }
         if (dirty) {
+            if (!tlb_changed && CheckDemotedDirtyFast(&e, cur_frame_, fastmem_base, tlb_epoch)) {
+                return;
+            }
             e.cpu_dirty_pending = 1u;
             if (fastmem_base != nullptr && !e.track_cpu_dirty && e.has_content_hash &&
-                e.last_frame + 4u >= cur_frame_) {
+                e.last_frame + 16u >= cur_frame_) {
                 const uint32_t vs = verify_cnt.fetch_add(1u, std::memory_order_relaxed);
-                if (vs < 256u) verify_list[vs] = static_cast<uint32_t>(i);
+                if (vs < verify_list_.size()) verify_list_[vs] = static_cast<uint32_t>(i);
             }
         } else {
             e.last_dirty_check_frame = cur_frame_;
@@ -7224,13 +7427,14 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             scan_entry(kReservedTextures + off, 0u, false);
         }
     }
-    const uint32_t n_verify = std::min(verify_cnt.load(std::memory_order_relaxed), 256u);
+    const uint32_t n_verify = std::min<uint32_t>(verify_cnt.load(std::memory_order_relaxed),
+                                                 static_cast<uint32_t>(verify_list_.size()));
     bool any_invalidated = false;
     if (parallel_for != nullptr && translate_span_ts != nullptr && fastmem_base != nullptr && n_verify >= 2u) {
         // Compute read-only StreamHash64 checks across all 4 workers with dynamic work-stealing,
         // then apply clean/invalidate state updates serially on render_thread.
         // Result codes: 0 = skipped, 1 = hash matched (clean), 2 = mismatched (invalidate), 3 = no hash.
-        uint8_t verify_res[256]{};
+        std::memset(verify_res_.data(), 0, n_verify);
         std::atomic<uint32_t> next_v{0u};
         struct VerifyCtx {
             const TextureCache* self;
@@ -7240,8 +7444,10 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             TranslateSpanWorkerFn tspan_ts;
             void* trans_user;
             uint8_t* res;
+            uint64_t* hashes;
             std::atomic<uint32_t>* next_v;
-        } vctx{this, verify_list, n_verify, fastmem_base, translate_span_ts, trans_user, verify_res, &next_v};
+        } vctx{this, verify_list_.data(), n_verify, fastmem_base, translate_span_ts, trans_user,
+               verify_res_.data(), verify_hashes_.data(), &next_v};
         parallel_for(
             n_verify,
             [](uint32_t /*begin*/, uint32_t /*end*/, uint32_t wid, void* u) {
@@ -7282,39 +7488,55 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
                             done += take;
                         }
                     }
-                    c->res[vi] = (!any_mapped || sh.Final() == e.content_hash) ? 1u : 2u;
+                    const uint64_t nh = sh.Final();
+                    c->hashes[vi] = nh;
+                    c->res[vi] = (!any_mapped || nh == e.content_hash) ? 1u : 2u;
                 }
             },
             &vctx, parallel_user);
         for (uint32_t vi = 0u; vi < n_verify; ++vi) {
-            const uint8_t rc = verify_res[vi];
+            const uint8_t rc = verify_res_[vi];
             if (rc == 0u) continue;
-            const uint32_t idx = verify_list[vi];
+            const uint32_t idx = verify_list_[vi];
             if (idx < kReservedTextures || idx >= entries_.size()) continue;
             auto& e = entries_[idx];
             if (rc == 1u) {
                 e.last_dirty_check_frame = cur_frame_;
                 e.cpu_dirty_pending = 0u;
+                if (e.is_static_compressed && e.clean_dirty_streak < 255u) {
+                    ++e.clean_dirty_streak;
+                }
             } else if (rc == 3u) {
                 e.cpu_dirty_pending = 0u;
             } else if (rc == 2u) {
-                if (e.memory != VK_NULL_HANDLE || e.image != VK_NULL_HANDLE || e.view != VK_NULL_HANDLE) {
-                    retired_.push_back({e.view, e.image, e.memory, e.mem_offset, e.slab_id, e.alloc_bytes,
-                                        e.mem_type, cur_frame_, e.view_2d_array});
-                    if (vram_bytes_ >= e.alloc_bytes) vram_bytes_ -= e.alloc_bytes;
-                    else vram_bytes_ = 0;
+                if (e.in_place_linear && e.image != VK_NULL_HANDLE) {
+                    e.content_hash = verify_hashes_[vi];
+                    e.last_dirty_check_frame = cur_frame_;
+                    e.cpu_dirty_pending = 0u;
+                    if (!e.inplace_queued) {
+                        e.inplace_queued = 1u;
+                        pending_inplace_linear_.push_back(idx);
+                    }
+                } else {
+                    RecordInvalidatedView(e.view, e.view_2d_array);
+                    if (e.memory != VK_NULL_HANDLE || e.image != VK_NULL_HANDLE || e.view != VK_NULL_HANDLE) {
+                        retired_.push_back({e.view, e.image, e.memory, e.mem_offset, e.slab_id, e.alloc_bytes,
+                                            e.mem_type, cur_frame_, e.view_2d_array});
+                        if (vram_bytes_ >= e.alloc_bytes) vram_bytes_ -= e.alloc_bytes;
+                        else vram_bytes_ = 0;
+                    }
+                    FreeCpuShadow(e);
+                    e = {};
+                    pending_free_slots_.push_back(idx);
+                    if (active_count_ > 0) --active_count_;
+                    ++generation_;
+                    any_invalidated = true;
                 }
-                FreeCpuShadow(e);
-                e = {};
-                pending_free_slots_.push_back(idx);
-                if (active_count_ > 0) --active_count_;
-                ++generation_;
-                any_invalidated = true;
             }
         }
     } else {
         for (uint32_t vi = 0u; vi < n_verify; ++vi) {
-            const auto& e = entries_[verify_list[vi]];
+            const auto& e = entries_[verify_list_[vi]];
             if (e.gpu_va != 0 && e.cpu_dirty_pending != 0u) {
                 if (!VerifyOrInvalidateCpuDirty(&e, fastmem_base, translate_span, translate_va, trans_user,
                                                 /*defer_rehash=*/true)) {
@@ -7372,9 +7594,13 @@ bool TextureCache::VerifyOrInvalidateCpuDirty(const CachedTexture* tex, const ui
         sh.Update(fastmem_base + cpu, take);
         done += take;
     }
-    if (!any_mapped || sh.Final() == tex->content_hash) {
+    const uint64_t new_hash = sh.Final();
+    if (!any_mapped || new_hash == tex->content_hash) {
         tex->last_dirty_check_frame = cur_frame_;
         tex->cpu_dirty_pending = 0u;
+        if (any_mapped && tex->is_static_compressed && tex->clean_dirty_streak < 255u) {
+            ++tex->clean_dirty_streak;
+        }
         return true;
     }
     if (tex < entries_.data() || tex >= entries_.data() + entries_.size()) {
@@ -7387,6 +7613,17 @@ bool TextureCache::VerifyOrInvalidateCpuDirty(const CachedTexture* tex, const ui
         return true;
     }
     auto& e = entries_[idx];
+    if (e.in_place_linear && e.image != VK_NULL_HANDLE) {
+        e.content_hash = new_hash;
+        e.last_dirty_check_frame = cur_frame_;
+        e.cpu_dirty_pending = 0u;
+        if (!e.inplace_queued) {
+            e.inplace_queued = 1u;
+            pending_inplace_linear_.push_back(static_cast<uint32_t>(idx));
+        }
+        return true;
+    }
+    RecordInvalidatedView(e.view, e.view_2d_array);
     if (e.memory != VK_NULL_HANDLE || e.image != VK_NULL_HANDLE || e.view != VK_NULL_HANDLE) {
         retired_.push_back({e.view, e.image, e.memory, e.mem_offset, e.slab_id, e.alloc_bytes, e.mem_type, cur_frame_, e.view_2d_array});
         if (vram_bytes_ >= e.alloc_bytes) vram_bytes_ -= e.alloc_bytes;
@@ -7410,14 +7647,204 @@ bool TextureCache::VerifyOrInvalidateCpuDirty(const CachedTexture* tex, const ui
     return false;
 }
 
-bool TextureCache::CheckDirtyPitchR8(const CachedTexture& tex, const uint8_t* src,
-                                     uint32_t* out_y0, uint32_t* out_y1) const {
-    if (!tex.track_cpu_dirty || (!tex.cpu_dirty_pending && tex.last_dirty_check_frame == cur_frame_) ||
-        tex.image == VK_NULL_HANDLE || src == nullptr || tex.cpu_shadow_ptr == nullptr) {
+uint32_t TextureCache::UploadDirtyLinearInPlace(VkCommandBuffer cb, const uint8_t* fastmem_base,
+                                                TranslateSpanFn translate_span,
+                                                uint64_t (*translate_va)(uint64_t gpu_va, void* user),
+                                                void* trans_user, bool* out_staging_full) {
+    if (out_staging_full) *out_staging_full = false;
+    if (!ctx_ || !ctx_->device || cb == VK_NULL_HANDLE || !fastmem_base ||
+        (!translate_span && !translate_va) || pending_inplace_linear_.empty()) {
+        return 0u;
+    }
+    inplace_copies_.clear();
+    inplace_barriers_.clear();
+    size_t consumed = 0u;
+    bool staging_full = false;
+    for (size_t pi = 0u; pi < pending_inplace_linear_.size(); ++pi) {
+        const uint32_t idx = pending_inplace_linear_[pi];
+        if (idx < kReservedTextures || idx >= entries_.size()) {
+            consumed = pi + 1u;
+            continue;
+        }
+        auto& e = entries_[idx];
+        if (e.gpu_va == 0ull || !e.in_place_linear || e.image == VK_NULL_HANDLE ||
+            e.width == 0u || e.height == 0u || e.pitch_row_bytes == 0u) {
+            e.inplace_queued = 0u;
+            consumed = pi + 1u;
+            continue;
+        }
+        const size_t row_bytes = e.pitch_row_bytes;
+        const size_t stride = (e.pitch_bytes >= row_bytes) ? e.pitch_bytes : row_bytes;
+        const size_t total_src = stride * static_cast<size_t>(e.height);
+        const size_t total_dst = row_bytes * static_cast<size_t>(e.height);
+        if (total_dst == 0u || total_src == 0u) {
+            e.inplace_queued = 0u;
+            consumed = pi + 1u;
+            continue;
+        }
+        uint64_t contig = 0ull;
+        uint64_t cpu = 0ull;
+        if (translate_span) {
+            cpu = translate_span(e.gpu_va, &contig, trans_user);
+        } else {
+            cpu = translate_va(e.gpu_va, trans_user);
+            contig = 0x1000ull - (e.gpu_va & 0xFFFull);
+        }
+        const uint8_t* upload_ptr = nullptr;
+        if (cpu >= 0x100000ull && cpu < 0x4000000000ull && contig >= total_src && stride == row_bytes) {
+            if (!EnsureScratchLinear(total_dst)) {
+                e.inplace_queued = 0u;
+                consumed = pi + 1u;
+                continue;
+            }
+            upload_ptr = platform::ReadGuestRangeNoUnpack(
+                fastmem_base + cpu, total_dst, scratch_linear_, scratch_linear_cap_, pfor_fn_, pfor_ctx_);
+        } else {
+            if (!EnsureScratchAstc(total_src) || !EnsureScratchLinear(total_dst)) {
+                e.inplace_queued = 0u;
+                consumed = pi + 1u;
+                continue;
+            }
+            size_t done = 0u;
+            while (done < total_src) {
+                uint64_t c = 0ull;
+                uint64_t cva = 0ull;
+                const uint64_t gva = e.gpu_va + done;
+                if (translate_span) {
+                    cva = translate_span(gva, &c, trans_user);
+                } else {
+                    cva = translate_va(gva, trans_user);
+                    c = 0x1000ull - (gva & 0xFFFull);
+                }
+                const size_t rem = total_src - done;
+                if (cva >= 0x100000ull && cva < 0x4000000000ull && c > 0ull) {
+                    const size_t take = (c < rem) ? static_cast<size_t>(c) : rem;
+                    const uint8_t* rp = platform::ReadGuestRangeNoUnpack(
+                        fastmem_base + cva, take, scratch_astc_ + done, take);
+                    if (rp != scratch_astc_ + done) std::memcpy(scratch_astc_ + done, rp, take);
+                    done += take;
+                } else {
+                    size_t step = 0x1000u - static_cast<size_t>(gva & 0xFFFu);
+                    if (step > rem) step = rem;
+                    std::memset(scratch_astc_ + done, 0, step);
+                    done += step;
+                }
+            }
+            if (stride == row_bytes) {
+                upload_ptr = scratch_astc_;
+            } else {
+                for (uint32_t y = 0u; y < e.height; ++y) {
+                    std::memcpy(scratch_linear_ + static_cast<size_t>(y) * row_bytes,
+                                scratch_astc_ + static_cast<size_t>(y) * stride, row_bytes);
+                }
+                upload_ptr = scratch_linear_;
+            }
+        }
+        uint64_t stage_va = 0ull;
+        if (!staging_.PushCopy(upload_ptr, total_dst, 16, &stage_va)) {
+            staging_full = true;
+            break;
+        }
+        e.inplace_queued = 0u;
+        consumed = pi + 1u;
+        VkBufferImageCopy b2i{};
+        b2i.bufferOffset = stage_va - staging_.GpuBase();
+        b2i.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b2i.imageExtent = {e.width, e.height, 1u};
+        inplace_copies_.push_back({e.image, b2i});
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.image = e.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        inplace_barriers_.push_back(b);
+    }
+    if (consumed >= pending_inplace_linear_.size()) {
+        pending_inplace_linear_.clear();
+    } else if (consumed > 0u) {
+        pending_inplace_linear_.erase(pending_inplace_linear_.begin(),
+                                      pending_inplace_linear_.begin() + static_cast<ptrdiff_t>(consumed));
+    }
+    if (!inplace_copies_.empty()) {
+        staging_.FlushWritten();
+        constexpr VkPipelineStageFlags kSampleStages =
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        ctx_->CmdPipelineBarrier(cb, kSampleStages, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, nullptr, 0, nullptr,
+                                 static_cast<uint32_t>(inplace_barriers_.size()),
+                                 inplace_barriers_.data());
+        for (const auto& c : inplace_copies_) {
+            ctx_->CmdCopyBufferToImage(cb, staging_.Handle(), c.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c.region);
+        }
+        for (auto& b : inplace_barriers_) {
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        }
+        ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, kSampleStages, 0,
+                                 0, nullptr, 0, nullptr,
+                                 static_cast<uint32_t>(inplace_barriers_.size()),
+                                 inplace_barriers_.data());
+    }
+    if (staging_full && out_staging_full) *out_staging_full = true;
+    return static_cast<uint32_t>(inplace_copies_.size());
+}
+
+bool TextureCache::CheckDemotedDirtyFast(const CachedTexture* tex, uint32_t frame_id,
+                                         const uint8_t* fastmem_base, uint64_t tlb_epoch) const {
+    if (!tex || !tex->is_static_compressed || tex->track_cpu_dirty || !tex->has_content_hash ||
+        tex->fast_probe_hash == 0ull ||
+        __atomic_load_n(&tex->clean_dirty_streak, __ATOMIC_RELAXED) < 2u || !fastmem_base) {
         return false;
     }
-    const size_t stride = (tex.pitch_bytes >= tex.width) ? tex.pitch_bytes : tex.width;
-    const size_t row_bytes = tex.width;
+    if (tlb_epoch == 0ull || tex->cached_tlb_epoch != tlb_epoch ||
+        tex->hash_bytes == 0u || tex->cached_contig < tex->hash_bytes ||
+        tex->cached_cpu_va < 0x100000ull || tex->cached_cpu_va >= 0x4000000000ull) {
+        return false;
+    }
+    if (__atomic_load_n(&tex->last_frame, __ATOMIC_RELAXED) + 4u < frame_id) {
+        return false;
+    }
+    const uint32_t idx =
+        (tex >= entries_.data() && tex < entries_.data() + entries_.size())
+            ? static_cast<uint32_t>(tex - entries_.data())
+            : 0u;
+    // Staggered 16-frame periodic full StreamHash64 verification spreads cost evenly across frames.
+    if (((frame_id + idx) & 15u) == 0u) {
+        return false;
+    }
+    if (ComputeFastProbeHash64(fastmem_base + tex->cached_cpu_va, tex->hash_bytes) != tex->fast_probe_hash) {
+        __atomic_store_n(&tex->clean_dirty_streak, static_cast<uint8_t>(0u), __ATOMIC_RELAXED);
+        return false;
+    }
+    __atomic_store_n(&tex->last_dirty_check_frame, frame_id, __ATOMIC_RELAXED);
+    return true;
+}
+
+bool TextureCache::CheckDirtyPitchR8(const CachedTexture& tex, const uint8_t* src,
+                                     uint32_t* out_y0, uint32_t* out_y1,
+                                     const uint8_t* fastmem_base,
+                                     TranslateSpanFn translate_span, void* tr_user) const {
+    if (!tex.track_cpu_dirty || (!tex.cpu_dirty_pending && tex.last_dirty_check_frame == cur_frame_) ||
+        tex.image == VK_NULL_HANDLE || tex.cpu_shadow_ptr == nullptr) {
+        return false;
+    }
+    const bool use_span = tex.pitch_non_contig;
+    if (use_span) {
+        if (!tex.shadow_is_stripe_hash || fastmem_base == nullptr || translate_span == nullptr) return false;
+    } else if (src == nullptr) {
+        return false;
+    }
+    const size_t row_bytes = (tex.pitch_row_bytes > 0u) ? tex.pitch_row_bytes : tex.width;
+    const size_t stride = (tex.pitch_bytes >= row_bytes) ? tex.pitch_bytes : row_bytes;
     uint32_t min_y = UINT32_MAX;
     uint32_t max_y = 0;
     if (tex.shadow_is_stripe_hash) {
@@ -7428,7 +7855,11 @@ bool TextureCache::CheckDirtyPitchR8(const CachedTexture& tex, const uint8_t* sr
             const uint32_t y = s * kStripe;
             if (y >= tex.height) break;
             const uint32_t h = (y + kStripe <= tex.height) ? kStripe : (tex.height - y);
-            if (HashPitchR8Stripe(src, tex.width, stride, y, h) != hashes[s]) {
+            const uint64_t nh = use_span
+                ? HashPitchR8StripeSpan(tex.gpu_va, static_cast<uint32_t>(row_bytes), stride, y, h,
+                                        fastmem_base, translate_span, nullptr, 0u, tr_user)
+                : HashPitchR8Stripe(src, static_cast<uint32_t>(row_bytes), stride, y, h);
+            if (nh != hashes[s]) {
                 if (min_y == UINT32_MAX) min_y = y;
                 max_y = y + h;
             }
@@ -7464,14 +7895,22 @@ bool TextureCache::CheckDirtyPitchR8(const CachedTexture& tex, const uint8_t* sr
 }
 
 bool TextureCache::UploadDirtyPitchR8(VkCommandBuffer cb, const CachedTexture& tex, const uint8_t* src,
-                                      uint32_t y0, uint32_t y1, bool* out_staging_full) {
+                                      uint32_t y0, uint32_t y1, bool* out_staging_full,
+                                      const uint8_t* fastmem_base,
+                                      TranslateSpanFn translate_span, void* tr_user) {
     if (!ctx_ || !ctx_->device || cb == VK_NULL_HANDLE || tex.image == VK_NULL_HANDLE ||
-        src == nullptr || tex.cpu_shadow_ptr == nullptr || y0 >= y1 || y1 > tex.height) {
+        tex.cpu_shadow_ptr == nullptr || y0 >= y1 || y1 > tex.height) {
+        return false;
+    }
+    const bool use_span = tex.pitch_non_contig;
+    if (use_span) {
+        if (!tex.shadow_is_stripe_hash || fastmem_base == nullptr || translate_span == nullptr) return false;
+    } else if (src == nullptr) {
         return false;
     }
     const uint32_t rows = y1 - y0;
-    const size_t row_bytes = tex.width;
-    const size_t stride = (tex.pitch_bytes >= tex.width) ? tex.pitch_bytes : tex.width;
+    const size_t row_bytes = (tex.pitch_row_bytes > 0u) ? tex.pitch_row_bytes : tex.width;
+    const size_t stride = (tex.pitch_bytes >= row_bytes) ? tex.pitch_bytes : row_bytes;
     if (tex.shadow_is_stripe_hash) {
         constexpr uint32_t kStripe = 64u;
         auto* hashes = reinterpret_cast<uint64_t*>(tex.cpu_shadow_ptr);
@@ -7484,17 +7923,27 @@ bool TextureCache::UploadDirtyPitchR8(VkCommandBuffer cb, const CachedTexture& t
             const uint32_t y = s * kStripe;
             if (y >= tex.height) break;
             const uint32_t h = (y + kStripe <= tex.height) ? kStripe : (tex.height - y);
-            const uint64_t nh = HashPitchR8Stripe(src, tex.width, stride, y, h);
+            const uint64_t nh = use_span
+                ? HashPitchR8StripeSpan(tex.gpu_va, static_cast<uint32_t>(row_bytes), stride, y, h,
+                                        fastmem_base, translate_span, nullptr, 0u, tr_user)
+                : HashPitchR8Stripe(src, static_cast<uint32_t>(row_bytes), stride, y, h);
             if (nh == hashes[s]) continue;
             const size_t stripe_bytes = static_cast<size_t>(h) * row_bytes;
-            const uint8_t* upload_src = src + static_cast<size_t>(y) * stride;
-            if (stride != row_bytes) {
+            const uint8_t* upload_src = nullptr;
+            if (use_span) {
+                if (!EnsureScratchLinear(stripe_bytes)) continue;
+                ReadPitchR8StripeSpan(scratch_linear_, tex.gpu_va, static_cast<uint32_t>(row_bytes), stride,
+                                      y, h, fastmem_base, translate_span, tr_user, pfor_fn_, pfor_ctx_);
+                upload_src = scratch_linear_;
+            } else if (stride != row_bytes) {
                 if (!EnsureScratchLinear(stripe_bytes)) continue;
                 for (uint32_t r = 0; r < h; ++r) {
                     std::memcpy(scratch_linear_ + static_cast<size_t>(r) * row_bytes,
                                 src + static_cast<size_t>(y + r) * stride, row_bytes);
                 }
                 upload_src = scratch_linear_;
+            } else {
+                upload_src = src + static_cast<size_t>(y) * stride;
             }
             uint64_t sva = 0;
             if (!staging_.PushCopy(upload_src, stripe_bytes, 16, &sva)) {
@@ -7737,7 +8186,11 @@ bool TextureCache::UploadGuest2DToImage(VkCommandBuffer cb, VkImage dst_image, V
 uint32_t TextureCache::CollectActiveDirtyPitchR8(ActiveDirtyPitchJob* out_jobs, uint32_t max_jobs,
                                                  const uint8_t* fastmem_base,
                                                  uint64_t (*translate_va)(uint64_t gpu_va, void* user),
-                                                 void* user, bool has_dirty_pages) {
+                                                 void* user,
+                                                 TranslateSpanFn translate_span,
+                                                 bool (*is_dirty_range)(uint64_t cpu_va, uint64_t sz, void* user),
+                                                 void* dirty_user,
+                                                 TranslateSpanWorkerFn translate_span_ts) {
     if (!out_jobs || max_jobs == 0u || !fastmem_base || !translate_va || dirty_pitch_slots_.empty()) return 0u;
     uint32_t cnt = 0u;
     size_t w = 0u;
@@ -7747,21 +8200,55 @@ uint32_t TextureCache::CollectActiveDirtyPitchR8(ActiveDirtyPitchJob* out_jobs, 
             continue;
         }
         dirty_pitch_slots_[w++] = idx;
-        const auto& tex = entries_[idx];
+        auto& tex = entries_[idx];
         if (tex.image == VK_NULL_HANDLE || tex.cpu_shadow_ptr == nullptr) continue;
         if (!tex.cpu_dirty_pending) {
             if (tex.last_frame + 4u < cur_frame_ || tex.last_dirty_check_frame == cur_frame_) continue;
-            if (has_dirty_pages && tex.last_dirty_check_frame + 1u == cur_frame_) {
+        }
+        const uint32_t row_bytes = (tex.pitch_row_bytes > 0u) ? tex.pitch_row_bytes : tex.width;
+        const uint32_t stride = (tex.pitch_bytes >= row_bytes) ? tex.pitch_bytes : row_bytes;
+        const bool dp_win_valid = (tex.last_dirty_check_frame != 0u &&
+                                   tex.last_dirty_check_frame != UINT32_MAX &&
+                                   cur_frame_ >= tex.last_dirty_check_frame &&
+                                   (cur_frame_ - tex.last_dirty_check_frame) <= 2u);
+        if (!tex.cpu_dirty_pending && is_dirty_range != nullptr && dp_win_valid) {
+            const uint64_t span_bytes = static_cast<uint64_t>(stride) * static_cast<uint64_t>(tex.height);
+            bool any_dirty = false;
+            uint64_t done = 0ull;
+            while (done < span_bytes) {
+                uint64_t contig = 0ull;
+                const uint64_t cva = translate_span ? translate_span(tex.gpu_va + done, &contig, user)
+                                                    : translate_va(tex.gpu_va + done, user);
+                if (cva < 0x100000ull || cva >= 0x4000000000ull) {
+                    any_dirty = true;
+                    break;
+                }
+                const uint64_t rem = span_bytes - done;
+                const uint64_t step = (translate_span && contig > 0ull)
+                                          ? ((rem < contig) ? rem : contig)
+                                          : ((rem < (0x1000ull - ((tex.gpu_va + done) & 0xFFFull)))
+                                                 ? rem
+                                                 : (0x1000ull - ((tex.gpu_va + done) & 0xFFFull)));
+                if (is_dirty_range(cva, step, dirty_user)) {
+                    any_dirty = true;
+                    break;
+                }
+                done += step;
+            }
+            if (!any_dirty) {
                 tex.last_dirty_check_frame = cur_frame_;
                 continue;
             }
         }
         const uint64_t fcpu = translate_va(tex.gpu_va, user);
-        if (fcpu < 0x100000ull || fcpu >= 0x4000000000ull) continue;
+        const bool has_src = (fcpu >= 0x100000ull && fcpu < 0x4000000000ull);
+        if (!tex.pitch_non_contig && !has_src) continue;
+        if (tex.pitch_non_contig && translate_span == nullptr && translate_span_ts == nullptr) continue;
         if (cnt < max_jobs) {
-            out_jobs[cnt++] = {idx, fastmem_base + fcpu, tex.width, tex.height,
-                               (tex.pitch_bytes >= tex.width) ? tex.pitch_bytes : tex.width,
-                               tex.cpu_shadow_ptr, tex.shadow_is_stripe_hash};
+            out_jobs[cnt++] = {idx, has_src ? (fastmem_base + fcpu) : nullptr, tex.width, tex.height,
+                               stride, tex.cpu_shadow_ptr, tex.shadow_is_stripe_hash, row_bytes,
+                               tex.gpu_va, tex.pitch_non_contig, fastmem_base,
+                               translate_span, translate_span_ts, user};
         }
     }
     dirty_pitch_slots_.resize(w);
@@ -7769,12 +8256,16 @@ uint32_t TextureCache::CollectActiveDirtyPitchR8(ActiveDirtyPitchJob* out_jobs, 
 }
 
 void TextureCache::CheckDirtyPitchR8Slice(const ActiveDirtyPitchJob& job, uint32_t y_start, uint32_t y_end,
-                                          uint32_t* out_min_y, uint32_t* out_max_y) {
+                                          uint32_t* out_min_y, uint32_t* out_max_y, uint32_t wid) {
     uint32_t min_y = UINT32_MAX;
     uint32_t max_y = 0u;
-    if (y_start < y_end && y_end <= job.height && job.src && job.shadow) {
-        const size_t row_bytes = job.width;
-        const size_t stride = job.pitch_bytes;
+    const bool can_read = job.non_contig
+        ? (job.shadow_is_stripe_hash && job.fastmem != nullptr &&
+           (job.translate_span_ts != nullptr || job.translate_span != nullptr))
+        : (job.src != nullptr);
+    if (y_start < y_end && y_end <= job.height && can_read && job.shadow) {
+        const size_t row_bytes = (job.row_bytes > 0u) ? job.row_bytes : job.width;
+        const size_t stride = (job.pitch_bytes >= row_bytes) ? job.pitch_bytes : row_bytes;
         if (job.shadow_is_stripe_hash) {
             constexpr uint32_t kStripe = 64u;
             const auto* hashes = reinterpret_cast<const uint64_t*>(job.shadow);
@@ -7784,7 +8275,12 @@ void TextureCache::CheckDirtyPitchR8Slice(const ActiveDirtyPitchJob& job, uint32
                 const uint32_t y = s * kStripe;
                 if (y >= job.height) break;
                 const uint32_t h = (y + kStripe <= job.height) ? kStripe : (job.height - y);
-                if (HashPitchR8Stripe(job.src, job.width, stride, y, h) != hashes[s]) {
+                const uint64_t nh = job.non_contig
+                    ? HashPitchR8StripeSpan(job.gpu_va, static_cast<uint32_t>(row_bytes), stride, y, h,
+                                            job.fastmem, job.translate_span, job.translate_span_ts,
+                                            wid, job.tr_user)
+                    : HashPitchR8Stripe(job.src, static_cast<uint32_t>(row_bytes), stride, y, h);
+                if (nh != hashes[s]) {
                     if (min_y == UINT32_MAX) min_y = y;
                     max_y = y + h;
                 }
@@ -7816,7 +8312,9 @@ void TextureCache::CheckDirtyPitchR8Slice(const ActiveDirtyPitchJob& job, uint32
 
 bool TextureCache::FinishDirtyPitchR8(uint32_t entry_idx, const uint8_t* src, uint32_t min_y, uint32_t max_y,
                                       VkCommandBuffer (*get_cb)(void* cb_user), void* cb_user,
-                                      bool* out_staging_full) {
+                                      bool* out_staging_full,
+                                      const uint8_t* fastmem_base,
+                                      TranslateSpanFn translate_span, void* tr_user) {
     if (entry_idx >= entries_.size()) return false;
     const auto& tex = entries_[entry_idx];
     if (min_y >= max_y || max_y > tex.height) {
@@ -7826,13 +8324,15 @@ bool TextureCache::FinishDirtyPitchR8(uint32_t entry_idx, const uint8_t* src, ui
     }
     VkCommandBuffer cb = get_cb ? get_cb(cb_user) : VK_NULL_HANDLE;
     if (cb == VK_NULL_HANDLE) return false;
-    return UploadDirtyPitchR8(cb, tex, src, min_y, max_y, out_staging_full);
+    return UploadDirtyPitchR8(cb, tex, src, min_y, max_y, out_staging_full,
+                              fastmem_base, translate_span, tr_user);
 }
 
 uint32_t TextureCache::RefreshAllDirtyPitchR8(VkCommandBuffer (*get_cb)(void* cb_user), void* cb_user,
                                               const uint8_t* fastmem_base,
                                               uint64_t (*translate_va)(uint64_t gpu_va, void* user),
-                                              void* user, bool* out_staging_full) {
+                                              void* user, bool* out_staging_full,
+                                              TranslateSpanFn translate_span) {
     if (!fastmem_base || !translate_va || dirty_pitch_slots_.empty()) return 0u;
     uint32_t uploaded = 0u;
     size_t w = 0u;
@@ -7847,13 +8347,16 @@ uint32_t TextureCache::RefreshAllDirtyPitchR8(VkCommandBuffer (*get_cb)(void* cb
         // RunWorkerResolveTextures checks last_dirty_check_frame != cur_frame and updates it on that 1 frame).
         if (tex.last_frame + 4u < cur_frame_) continue;
         const uint64_t fcpu = translate_va(tex.gpu_va, user);
-        if (fcpu < 0x100000ull || fcpu >= 0x4000000000ull) continue;
+        const bool has_src = (fcpu >= 0x100000ull && fcpu < 0x4000000000ull);
+        if (!tex.pitch_non_contig && !has_src) continue;
+        if (tex.pitch_non_contig && translate_span == nullptr) continue;
+        const uint8_t* src_ptr = has_src ? (fastmem_base + fcpu) : nullptr;
         uint32_t dy0 = 0, dy1 = 0;
-        if (CheckDirtyPitchR8(tex, fastmem_base + fcpu, &dy0, &dy1)) {
+        if (CheckDirtyPitchR8(tex, src_ptr, &dy0, &dy1, fastmem_base, translate_span, user)) {
             VkCommandBuffer cb = get_cb ? get_cb(cb_user) : VK_NULL_HANDLE;
             if (cb != VK_NULL_HANDLE) {
                 bool st_full = false;
-                if (UploadDirtyPitchR8(cb, tex, fastmem_base + fcpu, dy0, dy1, &st_full)) {
+                if (UploadDirtyPitchR8(cb, tex, src_ptr, dy0, dy1, &st_full, fastmem_base, translate_span, user)) {
                     ++uploaded;
                 } else if (st_full && out_staging_full) {
                     *out_staging_full = true;
@@ -7867,7 +8370,7 @@ uint32_t TextureCache::RefreshAllDirtyPitchR8(VkCommandBuffer (*get_cb)(void* cb
 
 static void BuildTscSamplerKey(const uint32_t tsc[8], uint32_t min_lod_clamp,
                                uint64_t& out_lo, uint64_t& out_hi, uint32_t out_bc[4]) {
-    // Mask every semantically active bit of Lichii's TSCEntry:
+    // Mask every semantically active bit of the Tegra TSC entry:
     // tsc[0]: wrap u/v/p (0..8), depth_cmp_en (9), depth_cmp_func (10..12), max_aniso (20..22)
     // tsc[1]: mag (0..1), min (4..5), mip (6..7), reduction (10..11), lod_bias (12..24)
     // tsc[2]: min_lod (0..11), max_lod (12..23)
@@ -7984,9 +8487,9 @@ VkSampler TextureCache::GetOrCreateSampler(const uint32_t tsc[8], uint32_t min_l
         if (sci.maxLod < sci.minLod) sci.maxLod = sci.minLod;
     }
 
-    const uint32_t aniso_exp = (tsc0 >> 20) & 7u;
-    if (ctx_->has_anisotropy && aniso_exp > 0u && !mip_none && !cmp_en && red_raw == 0u) {
-        float aniso = static_cast<float>(1u << (aniso_exp <= 4u ? aniso_exp : 4u));
+    const float tsc_aniso = tegra::TscMaxAnisotropy(tsc);
+    if (ctx_->has_anisotropy && tsc_aniso > 1.0f && !mip_none && !cmp_en && red_raw == 0u) {
+        float aniso = tsc_aniso;
         if (mag_lin && min_lin && mip_raw == 3u) aniso = std::max(aniso, min_anisotropy_);
         if (aniso > ctx_->max_anisotropy) aniso = ctx_->max_anisotropy;
         sci.anisotropyEnable = (aniso > 1.0f) ? VK_TRUE : VK_FALSE;

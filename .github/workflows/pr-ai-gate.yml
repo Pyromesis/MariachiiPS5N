@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+name: PR AI Authorship Gate
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  check-ai-declaration:
+    name: Verify AI Model & Reasoning Effort
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate PR AI Authorship Declaration
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          import re
+          import sys
+
+          body = os.environ.get("PR_BODY") or ""
+          clean = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+
+          blocked_models = {
+              "ai", "llm", "copilot", "auto", "default", "none", "n/a", "na",
+              "human", "me", "myself", "manual", "hand", "handwritten",
+              "hand-written", "organic", "unknown", "tbd", "todo", "-", "...",
+          }
+          blocked_efforts = {
+              "none", "n/a", "na", "default", "auto", "unknown", "tbd", "todo",
+              "human", "manual", "-", "...",
+          }
+
+          errors = []
+
+          def extract_field(label):
+              m = re.search(
+                  rf"^[ \t]*[-*][ \t]*\*\*{re.escape(label)}:\*\*[ \t]*([^\r\n]*)",
+                  clean,
+                  flags=re.IGNORECASE | re.MULTILINE,
+              )
+              if not m:
+                  return None
+              return m.group(1).strip().strip("`").strip()
+
+          model = extract_field("AI Model")
+          if not model:
+              errors.append("Missing required `- **AI Model:** <exact model name and version>` field.")
+          elif model.lower() in blocked_models:
+              errors.append(f"Invalid/vague AI Model value: {model!r}. Declare the exact model name and version.")
+
+          effort = extract_field("Reasoning Effort")
+          if not effort:
+              errors.append("Missing required `- **Reasoning Effort:** <exact reasoning effort>` field.")
+          elif effort.lower() in blocked_efforts:
+              errors.append(f"Invalid/vague Reasoning Effort value: {effort!r}. Declare the exact reasoning/thinking level.")
+
+          checked = re.search(
+              r"^[ \t]*[-*][ \t]*\[[xX]\][ \t]*\*\*100% LLM-written code:\*\*",
+              clean,
+              flags=re.IGNORECASE | re.MULTILINE,
+          )
+          if not checked:
+              errors.append("Required attestation checkbox `- [x] **100% LLM-written code:**` is not checked.")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if errors:
+              msg = [
+                  "### PR AI Authorship Gate: FAILED",
+                  "",
+                  "PS5_Mariachii accepts **LLM-written code only** (zero human-slop) and requires exact AI model & reasoning effort disclosure.",
+                  "See [CONTRIBUTING.md](https://github.com/mihawk-99/PS5_Mariachii/blob/main/CONTRIBUTING.md).",
+                  "",
+              ]
+              for err in errors:
+                  print(f"::error::{err}")
+                  msg.append(f"- {err}")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write("\n".join(msg) + "\n")
+              sys.exit(1)
+
+          ok_msg = (
+              "### PR AI Authorship Gate: PASSED\n\n"
+              f"- **AI Model:** `{model}`\n"
+              f"- **Reasoning Effort:** `{effort}`\n"
+              "- **Attestation:** 100% LLM-written code checked.\n"
+          )
+          print(f"OK: AI Model={model!r}, Reasoning Effort={effort!r}")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(ok_msg)
+          PYEOF

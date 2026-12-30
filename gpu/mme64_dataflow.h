@@ -86,14 +86,15 @@ struct FlowPlan {
             const auto& i = code[n];
             if (target[n]) method = fast_count;
             for (unsigned o = 0; o < 2; ++o) {
+                const bool out_pred = ((i.mask_true & i.mask_false) & (1u << (2u + o))) == 0u;
                 if (unsigned m = i.out_method[o]) {
-                    if (m != 5 && m != 6) return false;
+                    if (out_pred || (m != 5 && m != 6)) return false;
                     const auto raw = i.imm[m - 5];
                     method = raw & 0xfffu;
                     inc = raw >> 12 & 15u;
                 }
                 if (i.out_emit[o]) {
-                    if (method >= fast_count) return false;
+                    if (out_pred || method >= fast_count) return false;
                     method = (method + inc) & 0xfffu;
                 }
             }
@@ -119,14 +120,16 @@ struct FlowPlan {
         void Count(const FlowPlan& plan, const Mme64Interpreter::DecodedInsn* code, unsigned count,
                    const bool* target = nullptr, const uint8_t* fast_action = nullptr,
                    unsigned fast_count = 0, bool can_inline_pure = false,
-                   bool enable_cb_fast = false, bool shadow_mode = false) {
+                   bool enable_cb_fast = false, bool shadow_mode = false,
+                   bool inline_m3d_draw_begin = false) {
             auto ref = [&](unsigned r) { if (r < 24) ++refs[r]; };
             int32_t known_m = 0, known_inc = 0;
             auto is_inline_emit = [&](int32_t m) -> bool {
                 if (m < 0 || fast_action == nullptr || static_cast<unsigned>(m) >= fast_count) return false;
                 if ((fast_action[m] & 1u) == 0u) return (m < 0x80) || can_inline_pure;
-                if (enable_cb_fast &&
-                    (m == 0x5F8 || m == 0x35E || m == 0x09A || m == 0x09C || (!shadow_mode && m == 0x65C))) {
+                if (enable_cb_fast && !shadow_mode &&
+                    (m == 0x5F8 || m == 0x35E || m == 0x09A || m == 0x09C || m == 0x65C ||
+                     (inline_m3d_draw_begin && m == 0x586))) {
                     return true;
                 }
                 return false;
@@ -135,8 +138,6 @@ struct FlowPlan {
                 const auto& i = code[n];
                 const auto& s = plan.steps[n];
                 if (target != nullptr && target[n]) known_m = -1;
-                const bool pred_step = (i.mask_true != 15 || i.mask_false != 15);
-                if (pred_step) known_m = -1;
                 if (i.mask_true != i.mask_false) ref(i.pred_reg);
                 for (unsigned a = 0; a < 2; ++a) {
                     if (s.execute & (1u << a)) {
@@ -156,18 +157,22 @@ struct FlowPlan {
                 if (i.op[0] == 22 || i.op[1] == 22) across_call |= here;
                 bool step_emit_calls = false;
                 for (unsigned o = 0; o < 2; ++o) {
+                    const bool out_pred = ((i.mask_true & i.mask_false) & (1u << (2u + o))) == 0u;
                     const unsigned ms = i.out_method[o];
-                    if (ms == 5u || ms == 6u) {
-                        const unsigned raw = i.imm[ms - 5u];
-                        known_m = static_cast<int32_t>(raw & 0xFFFu);
-                        known_inc = static_cast<int32_t>((raw >> 12) & 0xFu);
-                    } else if (ms != 0u) {
-                        known_m = -1;
+                    if (ms != 0u) {
+                        if (!out_pred && (ms == 5u || ms == 6u)) {
+                            const unsigned raw = i.imm[ms - 5u];
+                            known_m = static_cast<int32_t>(raw & 0xFFFu);
+                            known_inc = static_cast<int32_t>((raw >> 12) & 0xFu);
+                        } else {
+                            known_m = -1;
+                        }
                     }
                     if (i.out_emit[o]) {
                         clobbers_rsi |= out;
-                        if (!is_inline_emit(known_m)) step_emit_calls = true;
-                        if (known_m >= 0) known_m = (known_m + known_inc) & 0xFFF;
+                        if (out_pred || !is_inline_emit(known_m)) step_emit_calls = true;
+                        if (out_pred) known_m = -1;
+                        else if (known_m >= 0) known_m = (known_m + known_inc) & 0xFFF;
                     }
                 }
                 if (step_emit_calls) across_call |= out;
@@ -215,6 +220,11 @@ struct LinearPlan {
     struct Value {
         uint32_t bits = 0;
         uint16_t id = 0; // zero identifies an immediate
+        uint16_t dyn_lo = 0;
+        uint16_t dyn_stride = 0;
+        uint16_t dyn_cnt = 0;
+        uint32_t known_mask = 0xFFFFFFFFu;
+        uint32_t known_bits = 0;
     };
     struct Event {
         Value x{}, y{};
@@ -223,6 +233,7 @@ struct LinearPlan {
         cpu::Reg reg = cpu::RSP; // stack slot
         bool effect = false;
         bool call = false;
+        bool elided = false;
     };
     Event events[1 + kEvents * kSteps]{};
     unsigned stack_bytes = 0;
@@ -230,49 +241,236 @@ struct LinearPlan {
     bool uses_params = false;
     bool saves12 = false;
     bool saves13 = false;
+    bool may_emit_049_special = false;
 
     static constexpr unsigned Index(unsigned step, unsigned unit) {
         return 1 + step * kEvents + unit;
     }
 
-    static Value Fold(unsigned op, Value x, Value y, Value result) {
+    static constexpr Value Const(uint32_t v) {
+        return {v, 0, 0, 0, 0, 0xFFFFFFFFu, v};
+    }
+
+    static constexpr Value Dynamic(uint16_t id, uint32_t km = 0u, uint32_t kb = 0u) {
+        return {0, id, 0, 0, 0, km, kb & km};
+    }
+
+    static Value Fold(unsigned op, Value x, Value y, uint32_t imm, Value result) {
         // Carry-producing operations reach here only when carry is unobserved.
-        if (!y.id && y.bits == 0 && (op == 0 || op == 2 || op == 9 || op == 10 ||
-                                     op == 11 || op == 14 || op == 15)) return x;
+        if (!y.id && y.bits == 0 && (op == 0 || op == 2 || op == 14 || op == 15)) return x;
         if (!x.id && x.bits == 0 && (op == 0 || op == 14 || op == 15)) return y;
-        if (x.id || y.id) return result;
-        switch (op) {
-        case 0: return {x.bits + y.bits};
-        case 2: return {x.bits - y.bits};
-        case 4: case 6: return {x.bits * y.bits};
-        case 9: return {x.bits << (y.bits & 31)};
-        case 10: return {x.bits >> (y.bits & 31)};
-        case 12: return {x.bits & y.bits};
-        case 13: return {~(x.bits & y.bits)};
-        case 14: return {x.bits | y.bits};
-        case 15: return {x.bits ^ y.bits};
-        default: return result;
+        if ((op == 9 || op == 10 || op == 11) && !y.id && (y.bits & 31u) == 0u) return x;
+        if ((op == 9 || op == 10 || op == 11) && !x.id && x.bits == 0u) return Const(0);
+        if ((op == 4 || op == 6) && ((!x.id && x.bits == 0u) || (!y.id && y.bits == 0u))) return Const(0);
+        if ((op == 4 || op == 6) && !y.id && y.bits == 1u) return x;
+        if ((op == 4 || op == 6) && !x.id && x.bits == 1u) return y;
+        if (op == 2 && x.id && x.id == y.id) return Const(0);
+        if (op == 12 && ((!x.id && x.bits == 0u) || (!y.id && y.bits == 0u))) return Const(0);
+        if (op == 12 && !y.id && y.bits == ~0u) return x;
+        if (op == 12 && !x.id && x.bits == ~0u) return y;
+        if (op == 12 && x.id && x.id == y.id) return x;
+        if (op == 14 && ((!x.id && x.bits == ~0u) || (!y.id && y.bits == ~0u))) return Const(~0u);
+        if (op == 14 && x.id && x.id == y.id) return x;
+        if (op == 15 && x.id && x.id == y.id) return Const(0);
+
+        if (op == 8 && !x.id) {
+            return Const(x.bits ? static_cast<uint32_t>(__builtin_clz(x.bits)) : 32u);
         }
+        if (op == 16) { // MERGE
+            const uint32_t src_bit = imm & 31u;
+            const uint32_t width = (imm >> 5) & 31u;
+            const uint32_t dst_bit = (imm >> 10) & 63u;
+            if (dst_bit >= 32u) return Const(0);
+            if (width == 0u) return x;
+            const uint64_t mask64 = (1ull << width) - 1ull;
+            const uint32_t dst_mask = static_cast<uint32_t>((mask64 << dst_bit) & 0xFFFFFFFFull);
+            const uint32_t y_s_km = (src_bit == 0u) ? y.known_mask : ((y.known_mask >> src_bit) | (~0u << (32u - src_bit)));
+            const uint32_t y_s_kb = (y.known_bits >> src_bit) & y_s_km;
+            const uint32_t y_d_km = static_cast<uint32_t>((static_cast<uint64_t>(y_s_km) << dst_bit) & dst_mask);
+            const uint32_t y_d_kb = static_cast<uint32_t>((static_cast<uint64_t>(y_s_kb) << dst_bit) & dst_mask);
+            const uint32_t km = (x.known_mask & ~dst_mask) | y_d_km;
+            const uint32_t kb = ((x.known_bits & ~dst_mask) | y_d_kb) & km;
+            if (km == 0xFFFFFFFFu) return Const(kb);
+            result.known_mask = km;
+            result.known_bits = kb;
+            return result;
+        }
+
+        if (!x.id && !y.id) {
+            switch (op) {
+            case 0: return Const(x.bits + y.bits);
+            case 2: return Const(x.bits - y.bits);
+            case 4: case 6: return Const(x.bits * y.bits);
+            case 9: return Const(x.bits << (y.bits & 31u));
+            case 10: return Const(x.bits >> (y.bits & 31u));
+            case 11: return Const(static_cast<uint32_t>(static_cast<int32_t>(x.bits) >> (y.bits & 31u)));
+            case 12: return Const(x.bits & y.bits);
+            case 13: return Const(~(x.bits & y.bits));
+            case 14: return Const(x.bits | y.bits);
+            case 15: return Const(x.bits ^ y.bits);
+            case 17: return Const((static_cast<int32_t>(x.bits) < static_cast<int32_t>(y.bits)) ? ~0u : 0u);
+            case 18: return Const((x.bits < y.bits) ? ~0u : 0u);
+            case 19: return Const((static_cast<int32_t>(x.bits) <= static_cast<int32_t>(y.bits)) ? ~0u : 0u);
+            case 20: return Const((x.bits <= y.bits) ? ~0u : 0u);
+            case 21: return Const((x.bits == y.bits) ? ~0u : 0u);
+            default: return result;
+            }
+        }
+
+        // Propagate partial known-bits for dynamic values
+        uint32_t km = 0u, kb = 0u;
+        switch (op) {
+        case 0: {
+            const uint32_t no_carry = (x.known_mask & ~x.known_bits) | (y.known_mask & ~y.known_bits);
+            if (no_carry == ~0u) {
+                km = (x.known_mask & x.known_bits) | (y.known_mask & y.known_bits) | (x.known_mask & y.known_mask);
+                kb = (x.known_bits | y.known_bits) & km;
+            }
+            break;
+        }
+        case 9:
+            if (!y.id) {
+                const uint32_t s = y.bits & 31u;
+                km = (s == 0u) ? x.known_mask : ((x.known_mask << s) | ((1u << s) - 1u));
+                kb = (x.known_bits << s) & km;
+            }
+            break;
+        case 10:
+            if (!y.id) {
+                const uint32_t s = y.bits & 31u;
+                km = (s == 0u) ? x.known_mask : ((x.known_mask >> s) | (~0u << (32u - s)));
+                kb = (x.known_bits >> s) & km;
+            }
+            break;
+        case 11:
+            if (!y.id) {
+                const uint32_t s = y.bits & 31u;
+                km = (s == 0u) ? x.known_mask : ((x.known_mask >> s) | ((x.known_mask >> 31) ? (~0u << (32u - s)) : 0u));
+                kb = static_cast<uint32_t>(static_cast<int32_t>(x.known_bits) >> s) & km;
+            }
+            break;
+        case 12:
+            km = (x.known_mask & ~x.known_bits) | (y.known_mask & ~y.known_bits) | (x.known_mask & y.known_mask);
+            kb = (x.known_bits & y.known_bits) & km;
+            break;
+        case 13:
+            km = (x.known_mask & ~x.known_bits) | (y.known_mask & ~y.known_bits) | (x.known_mask & y.known_mask);
+            kb = (~(x.known_bits & y.known_bits)) & km;
+            break;
+        case 14:
+            km = (x.known_mask & x.known_bits) | (y.known_mask & y.known_bits) | (x.known_mask & y.known_mask);
+            kb = (x.known_bits | y.known_bits) & km;
+            break;
+        case 15:
+            km = x.known_mask & y.known_mask;
+            kb = (x.known_bits ^ y.known_bits) & km;
+            break;
+        default:
+            break;
+        }
+        if (km == 0xFFFFFFFFu) return Const(kb);
+        result.known_mask = km;
+        result.known_bits = kb;
+        return result;
+    }
+
+    static bool IsKnownPureRange(uint32_t km, uint32_t kb, unsigned fast_count,
+                                 const uint8_t* fast_action, const uint16_t* fast_dirty,
+                                 uint16_t* out_uniform_dirty = nullptr) {
+        if (fast_action == nullptr) return false;
+        const uint32_t unk = (~km) & 0xFFFu;
+        const int pop = __builtin_popcount(unk);
+        if (pop == 0 || pop > 4) return false;
+        uint32_t bit_pos[4]{};
+        uint32_t u = unk;
+        for (int i = 0; i < pop; ++i) {
+            bit_pos[i] = static_cast<uint32_t>(__builtin_ctz(u));
+            u &= u - 1u;
+        }
+        const uint32_t base = kb & 0xFFFu;
+        const uint32_t combos = 1u << pop;
+        uint16_t udirty = 0u;
+        bool have_ud = false;
+        for (uint32_t c = 0u; c < combos; ++c) {
+            uint32_t m = base;
+            for (int i = 0; i < pop; ++i) {
+                if ((c >> i) & 1u) m |= (1u << bit_pos[i]);
+            }
+            if (m >= fast_count || (fast_action[m] & 1u) != 0u || (m >= 0x8E0u && m <= 0x8E3u)) {
+                return false;
+            }
+            const uint16_t fd = (fast_dirty != nullptr) ? fast_dirty[m] : 0u;
+            if (out_uniform_dirty == nullptr) {
+                if (fd != 0u) return false;
+            } else if (!have_ud) {
+                udirty = fd;
+                have_ud = true;
+            } else if (fd != udirty) {
+                return false;
+            }
+        }
+        if (out_uniform_dirty != nullptr) *out_uniform_dirty = udirty;
+        return true;
+    }
+
+    static bool IsKnownCbBindRange(uint32_t km, uint32_t kb) {
+        const uint32_t unk = (~km) & 0xFFFu;
+        const int pop = __builtin_popcount(unk);
+        if (pop == 0 || pop > 4) return false;
+        uint32_t bit_pos[4]{};
+        uint32_t u = unk;
+        for (int i = 0; i < pop; ++i) {
+            bit_pos[i] = static_cast<uint32_t>(__builtin_ctz(u));
+            u &= u - 1u;
+        }
+        const uint32_t base = kb & 0xFFFu;
+        const uint32_t combos = 1u << pop;
+        for (uint32_t c = 0u; c < combos; ++c) {
+            uint32_t m = base;
+            for (int i = 0; i < pop; ++i) {
+                if ((c >> i) & 1u) m |= (1u << bit_pos[i]);
+            }
+            if (m < 0x904u || m > 0x93Cu || ((m - 0x904u) & 7u) != 0u) return false;
+        }
+        return true;
     }
 
     void Build(const Mme64Interpreter::DecodedInsn* code, unsigned count,
                bool carry, unsigned fast_count, const uint8_t* fast_action = nullptr,
-               bool can_inline_pure = false, bool enable_cb_fast = false, bool shadow_mode = false) {
+               bool can_inline_pure = false, bool enable_cb_fast = false, bool shadow_mode = false,
+               const uint16_t* fast_dirty = nullptr, bool can_elide_dead_pure = false,
+               bool inline_m3d_draw_begin = false) {
+        stack_bytes = 0;
+        static_methods = true;
+        uses_params = false;
+        saves12 = false;
+        saves13 = false;
+        may_emit_049_special = false;
         Value regs[24]{};
         unsigned method = 0, inc = 0;
         bool method_known = true;
+        uint16_t cur_dyn_lo = 0, cur_dyn_stride = 0, cur_dyn_cnt = 0;
+        uint32_t cur_method_km = 0xFFFFFFFFu, cur_method_kb = 0u;
+        struct PureWrite {
+            uint16_t method;
+            uint16_t event_idx;
+            uint32_t const_val;
+            bool is_const;
+        };
+        PureWrite pure_writes[128]{};
+        unsigned pure_write_cnt = 0;
         for (unsigned step = 0; step < count; ++step) {
             const auto& i = code[step];
             const auto def = [step](unsigned unit) -> Value {
-                return {0, static_cast<uint16_t>(Index(step, unit))};
+                return Dynamic(static_cast<uint16_t>(Index(step, unit)));
             };
             const auto src = [&](unsigned s, unsigned a) -> Value {
                 if (s < 24) return regs[s];
                 if (s == 25 || s == 26)
-                    return {static_cast<uint32_t>(static_cast<int16_t>(i.imm[a ^ (s == 26)]))};
-                if (s == 27) return {(i.imm[0] << 16) | i.imm[1]};
+                    return Const(static_cast<uint32_t>(static_cast<int16_t>(i.imm[a ^ (s == 26)])));
+                if (s == 27) return Const((i.imm[0] << 16) | i.imm[1]);
                 if (s == 28 || s == 29) return def(s - 28);
-                return {};
+                return Const(0);
             };
             Value results[2];
             for (unsigned a = 0; a < 2; ++a) {
@@ -282,8 +480,36 @@ struct LinearPlan {
                 node.y = src(i.src_b[a], a);
                 node.call = op == 22;
                 node.effect = node.call || op == 31 || (carry && op <= 6 && !(op & 1));
-                results[a] = node.effect ? def(2 + a) : Fold(op, node.x, node.y, def(2 + a));
-                if (op == 31) results[a] = {}; // DWRITE returns zero
+                results[a] = node.effect ? def(2 + a) : Fold(op, node.x, node.y, i.imm[a], def(2 + a));
+                if (op == 31) results[a] = Const(0); // DWRITE returns zero
+                if (op == 16 && !node.x.id) {
+                    const uint32_t width = (i.imm[a] >> 5) & 31u;
+                    const uint32_t dst_bit = (i.imm[a] >> 10) & 63u;
+                    if (width >= 1u && width <= 4u && dst_bit < 12u) {
+                        const uint32_t mask = (1u << width) - 1u;
+                        const uint32_t m_lo = (node.x.bits & 0xFFFu) & ~(mask << dst_bit);
+                        const uint32_t stride = 1u << dst_bit;
+                        const uint32_t cnt = 1u << width;
+                        if (m_lo + (cnt - 1u) * stride < 0x1000u) {
+                            results[a].dyn_lo = static_cast<uint16_t>(m_lo);
+                            results[a].dyn_stride = static_cast<uint16_t>(stride);
+                            results[a].dyn_cnt = static_cast<uint16_t>(cnt);
+                        }
+                    }
+                } else if (op == 0) {
+                    if (!node.x.id && node.x.bits == 0u && node.y.dyn_cnt > 0u) {
+                        results[a].dyn_lo = node.y.dyn_lo;
+                        results[a].dyn_stride = node.y.dyn_stride;
+                        results[a].dyn_cnt = node.y.dyn_cnt;
+                    } else if (!node.y.id && node.y.bits == 0u && node.x.dyn_cnt > 0u) {
+                        results[a].dyn_lo = node.x.dyn_lo;
+                        results[a].dyn_stride = node.x.dyn_stride;
+                        results[a].dyn_cnt = node.x.dyn_cnt;
+                    }
+                }
+            }
+            if (i.op[0] == 22u || i.op[1] == 22u) {
+                pure_write_cnt = 0;
             }
             for (unsigned a = 0; a < 2; ++a)
                 if (i.dst[a] < 24) regs[i.dst[a]] = results[a];
@@ -291,10 +517,10 @@ struct LinearPlan {
                 switch (s) {
                 case 1: case 2: return results[s - 1];
                 case 3: case 4: return def(s - 3);
-                case 5: case 6: return {i.imm[s - 5]};
-                case 8: case 9: return {i.imm[s - 8] >> 12};
-                case 10: return {(i.imm[0] << 16) | i.imm[1]};
-                default: return {};
+                case 5: case 6: return Const(i.imm[s - 5]);
+                case 8: case 9: return Const(i.imm[s - 8] >> 12);
+                case 10: return Const((i.imm[0] << 16) | i.imm[1]);
+                default: return Const(0);
                 }
             };
             for (unsigned o = 0; o < 2; ++o) {
@@ -307,16 +533,88 @@ struct LinearPlan {
                     static_methods &= method_known;
                     method = node.x.bits & 4095u;
                     inc = (node.x.bits >> 12) & 15u;
+                    cur_dyn_lo = node.x.dyn_lo;
+                    cur_dyn_stride = node.x.dyn_stride;
+                    cur_dyn_cnt = node.x.dyn_cnt;
+                    cur_method_km = node.x.known_mask;
+                    cur_method_kb = node.x.known_bits;
                 }
                 if (i.out_emit[o]) {
-                    const bool inline_store =
+                    bool dyn_pure = false;
+                    if (!method_known && !shadow_mode && can_inline_pure && fast_action != nullptr) {
+                        uint16_t udirty = 0u;
+                        if (cur_dyn_cnt > 0u) {
+                            dyn_pure = true;
+                            for (uint32_t k = 0u; k < cur_dyn_cnt; ++k) {
+                                const uint32_t m = cur_dyn_lo + k * cur_dyn_stride;
+                                if (m >= fast_count || (fast_action[m] & 1u) != 0u ||
+                                    (m >= 0x8E0u && m <= 0x8E3u)) {
+                                    dyn_pure = false;
+                                    break;
+                                }
+                                const uint16_t fd = (fast_dirty != nullptr) ? fast_dirty[m] : 0u;
+                                if (k == 0u) udirty = fd;
+                                else if (fd != udirty) { dyn_pure = false; break; }
+                            }
+                        } else if (IsKnownPureRange(cur_method_km, cur_method_kb, fast_count, fast_action, fast_dirty, &udirty)) {
+                            dyn_pure = true;
+                        }
+                    }
+                    const bool may_hit_049 =
+                        method_known
+                            ? (method == 0x049u)
+                            : (((cur_method_kb ^ 0x049u) & cur_method_km & 0xFFFu) == 0u);
+                    if (may_hit_049) {
+                        const bool val_safe_track =
+                            !node.y.id ? ((node.y.bits & 3u) < 2u)
+                                       : ((node.y.known_mask & 2u) != 0u && (node.y.known_bits & 2u) == 0u);
+                        if (!val_safe_track) may_emit_049_special = true;
+                    }
+                    cur_dyn_cnt = 0;
+                    cur_method_km = 0u;
+                    const bool is_pure_static =
                         method_known && fast_action != nullptr && method < fast_count &&
-                        (((fast_action[method] & 1u) == 0u && (method < 0x80u || can_inline_pure)) ||
-                         (enable_cb_fast &&
-                          (method == 0x5F8u || method == 0x35Eu || method == 0x09Au || method == 0x09Cu ||
-                           (!shadow_mode && method == 0x65Cu))));
+                        (fast_action[method] & 1u) == 0u && (method < 0x80u || can_inline_pure);
+                    const bool inline_store =
+                        dyn_pure || is_pure_static ||
+                        (method_known && fast_action != nullptr && method < fast_count &&
+                         enable_cb_fast && !shadow_mode &&
+                         (method == 0x5F8u || method == 0x35Eu || method == 0x09Au ||
+                          method == 0x09Cu || method == 0x65Cu ||
+                          (inline_m3d_draw_begin && method == 0x586u)));
                     node.call = !inline_store;
                     static_methods &= method_known && method < fast_count;
+                    if (can_elide_dead_pure && is_pure_static && !(method >= 0x8E0u && method <= 0x8E3u)) {
+                        int found = -1;
+                        for (unsigned pw = 0; pw < pure_write_cnt; ++pw) {
+                            if (pure_writes[pw].method == method) {
+                                found = static_cast<int>(pw);
+                                break;
+                            }
+                        }
+                        if (found >= 0) {
+                            auto& pw = pure_writes[found];
+                            if (!node.y.id && pw.is_const && pw.const_val == node.y.bits) {
+                                node.elided = true;
+                                node.effect = false;
+                            } else {
+                                events[pw.event_idx].elided = true;
+                                events[pw.event_idx].effect = false;
+                                pw.event_idx = static_cast<uint16_t>(Index(step, 4 + o));
+                                pw.const_val = node.y.bits;
+                                pw.is_const = !node.y.id;
+                            }
+                        } else if (pure_write_cnt < 128u) {
+                            pure_writes[pure_write_cnt++] = {
+                                static_cast<uint16_t>(method),
+                                static_cast<uint16_t>(Index(step, 4 + o)),
+                                node.y.bits,
+                                !node.y.id,
+                            };
+                        }
+                    } else {
+                        pure_write_cnt = 0;
+                    }
                     method = (method + inc) & 4095u;
                 }
             }

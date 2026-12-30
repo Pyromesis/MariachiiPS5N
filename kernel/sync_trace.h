@@ -30,6 +30,7 @@ enum class Kind : uint8_t {
     ReadbackPublished = 9,
     FirstResumedWork = 10,
     SsboAudit = 11,
+    SsboProducer = 12,
 };
 
 struct alignas(64) Event {

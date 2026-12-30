@@ -7,8 +7,11 @@
 #include "gpu/parallel_recorder.h"
 #include "gpu/geometry_plan.h"
 #include "gpu/stage1_front.h"
+#include "kernel/ipc_hid.h"
 #include "kernel/vertex_preflight.h"
+#include "kernel/mboot.h"
 #include "kernel/software_keyboard.h"
+#include "kernel/pad_features.h"
 #include "kernel/vi_work.h"
 #include "loader/pfs0_romfs.h"
 #include "loader/virtual_romfs.h"
@@ -35,11 +38,21 @@
 
 namespace mariachii::cpu {
 class A64Jit;
+struct CpuState;
 }
 
 namespace mariachii::loader {
 class NupArchive;
 }
+
+namespace mariachii::state {
+class Archive;
+struct AudioHidSnapshot;
+struct FsSnapshot;
+struct GpuCheckpointSnapshot;
+struct GpuResyncTriggers;
+struct IpcSnapshot;
+} // namespace mariachii::state
 
 namespace mariachii::kernel {
 
@@ -74,6 +87,10 @@ enum class ServiceKind : uint32_t {
     AudSmx = 25,
     Mm = 26,
     AocPurchaseEvent = 27,
+    Bcat = 28,
+    Ns = 29,
+    Mii = 30,
+    Irs = 31,
 };
 
 // Horizon OS CMIF IPC dispatcher & HLE services:
@@ -89,6 +106,8 @@ public:
     static constexpr uint32_t kTimeShmemHandle = 0x20002u;
     static constexpr uint32_t kPlBuiltInFontShmemHandle = 0x20004u;
     static constexpr uint32_t kPlSharedFontShmemHandle = 0x20005u;
+    static constexpr uint32_t kIrsShmemHandle = 0x20006u;
+    static constexpr size_t kIrsShmemSize = 0x8000u;
     static constexpr size_t kHidShmemSize = 0x40000; // 256 KiB (4 x 64 KiB units)
     static constexpr size_t kHidShmemFirstUnit = 28672;
 
@@ -159,7 +178,7 @@ public:
         constexpr uint64_t kVolumeCmdSize = 40ull;
         constexpr uint64_t kMixRampCmdSize = 48ull;
         constexpr uint64_t kDeviceSinkCmdSize = 320ull;
-        constexpr uint64_t kPerformanceCmdSize = 64ull;
+        constexpr uint64_t kPerformanceCmdSize = 48ull;
 
         auto align_up = [](uint64_t v, uint64_t a) -> uint64_t {
             if (v > kMaxWorkBuf) return kMaxWorkBuf;
@@ -278,8 +297,8 @@ public:
                 kVolumeRampCmdSize + kMixRampGroupedCmdSize;
             cmd_size = sat_add(cmd_size, sat_mul(voices, sat_add(sat_mul(splitter_infos, kDepopPrepareCmdSize),
                                                                  voice_cmd_size)));
-            cmd_size = sat_add(cmd_size, kDepopForMixBuffersCmdSize +
-                                             (kMixCmdSize * kMaxMixBuffers) * kMaxMixBuffers);
+            cmd_size = sat_add(cmd_size, sat_mul(sub_mixes, kDepopForMixBuffersCmdSize +
+                                                                (kMixCmdSize * kMaxMixBuffers) * kMaxMixBuffers));
             cmd_size = sat_add(cmd_size, kDepopForMixBuffersCmdSize + kVolumeCmdSize * kMaxMixBuffers);
             cmd_size = sat_add(cmd_size, sat_mul(splitter_dests, kMixRampCmdSize * kMaxMixBuffers));
             cmd_size = sat_add(cmd_size, sat_mul(sinks, kDeviceSinkCmdSize));
@@ -331,6 +350,28 @@ public:
     void SetGuestTickClock(GuestClockFn fn, void* ctx) { guest_tick_fn_ = fn; guest_tick_ctx_ = ctx; }
     uint64_t GuestNowNs() const;
     uint64_t GuestNowTicks() const;
+    void RegisterGpuSyncptEvent(uint32_t handle) {
+        if (handle >= 0x50000u && handle < 0x50400u) {
+            const uint32_t bit = handle - 0x50000u;
+            gpu_syncpt_ev_bits_[bit >> 6].fetch_or(1ull << (bit & 63u), std::memory_order_release);
+        }
+    }
+    bool IsGpuSyncptEventHandle(uint32_t handle) const {
+        if (handle < 0x50000u) return false;
+        if (handle < 0x50400u) {
+            const uint32_t bit = handle - 0x50000u;
+            if ((gpu_syncpt_ev_bits_[bit >> 6].load(std::memory_order_acquire) & (1ull << (bit & 63u))) != 0ull) {
+                return true;
+            }
+        }
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if (__atomic_load_n(&nx2_syncpt_events_[i], __ATOMIC_ACQUIRE) == handle ||
+                __atomic_load_n(&nx2_gpu_events_[i], __ATOMIC_ACQUIRE) == handle) {
+                return true;
+            }
+        }
+        return false;
+    }
     // CoreSched serializes JIT ownership and protects its own waiter updates.
     // The GPU thread only samples these monotonically increasing counters.
     void RecordGuestJit(uint32_t core, uint64_t ns, [[maybe_unused]] uint64_t tls) {
@@ -368,23 +409,67 @@ public:
         gpu_tlb_epoch_.fetch_add(1u, std::memory_order_release);
     }
     void OnSyncptRequestEvent(uint32_t event_handle);
+    bool TryNotifyBsdPause();
     void SignalStop();
     void Shutdown();
 
     uint64_t ConnectToNamedPort(uint32_t* out_handle, uint64_t name_guest_va);
-    uint64_t SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va);
+    uint64_t SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va,
+                             uint32_t caller_core_id = 0u, uint32_t caller_thread_handle = 0u,
+                             cpu::CpuState* caller_state = nullptr);
     uint64_t CloseHandle(uint32_t handle);
     uint64_t MapSharedMemory(uint32_t handle, uint64_t guest_va, size_t size);
+    void UnmapSharedMemory(uint32_t handle, uint64_t guest_va);
     void PopulateSharedMemory(uint32_t handle, uint64_t guest_va, size_t size);
 
     uint64_t IpcCallCount() const { return ipc_calls_; }
     uint32_t VsyncEventHandle() const { return nx2_vi2_events_[0].load(std::memory_order_acquire); }
+#ifndef MARIACHII_PUBLIC_BUILD
+    const char* DebugEventName(uint32_t h) const {
+        if (h < 0x50000u || h >= 0x50400u) return "?";
+        const char* s = __atomic_load_n(&dev_event_names_[h - 0x50000u], __ATOMIC_ACQUIRE);
+        return s ? s : "?";
+    }
+#endif
     uint64_t GpfifoSubmits() const { return gpfifo_submits_; }
-    uint64_t PresentCount() const { return present_count_; }
+    uint64_t PresentCount() const { return present_count_.load(std::memory_order_acquire); }
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    uint64_t LastPresentEntryNs() const { return last_pres_enter_ns_.load(std::memory_order_relaxed); }
+#endif
     using ExitRequestFn = void (*)(void* ctx);
+    void SetQuickPreferences(const ui::sol::Preferences& preferences, bool enabled);
+    bool QuickRequested() const { return quick_request_.load(std::memory_order_acquire); }
+    bool HoldSpeed() const { return hold_speed_.load(std::memory_order_relaxed); }
+    uint64_t LastInputNs() const { return last_input_ns_.load(std::memory_order_relaxed); }
+    void QuickCapture(bool pause);
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    void ApplyStepInput(const ui::sol::StepInput& input);
+#endif
+    bool TryReleaseQuickCapture();
+    void PlayCue(const int16_t* samples, size_t frames) { audio_out_.MenuSound(samples, frames); }
+    void SetPlayback(unsigned speed);
+    bool TrySetPlayback(unsigned speed);
+    void SilenceStep(bool active) { audio_out_.SilenceStep(active); }
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    bool BeginGameAudioCapture() { return audio_out_.BeginGameAudioCapture(); }
+    void DiscardGameAudio() { audio_out_.DiscardGameAudio(); }
+    const platform::Ps5AudioOut& OutputCounters() const { return audio_out_; }
+    bool PreviewRecentGameAudio() { return audio_out_.PreviewRecentGameAudio(); }
+    void StopGameAudioPreview() { audio_out_.StopGameAudioPreview(); }
+#endif
+    bool TakeDisplay();
+    void CancelDisplayRequest();
+    void ReleaseDisplay(unsigned speed, bool uncapped, unsigned steps = 0);
+    bool StepPending() const { return steps_left_.load(std::memory_order_acquire) != 0; }
+    void PollPausedExit();
+    ui::sol::Input ReadMenuController(ui::sol::Menu& menu, uint64_t now);
+    bool MenuMotion(ui::sol::Menu& menu, bool test);
+    void RequestLauncher();
     void SetUiRuntimeConfig(const ui::PadMap& buttons, uint32_t deadzone_pct, uint32_t overlay_hotkey,
                             ui::PerfOverlay* perf_overlay, uint32_t quit_hotkey = 0u,
                             ExitRequestFn on_exit_requested = nullptr, void* on_exit_ctx = nullptr) {
+        pl_font_bytes_.clear();
+        pl_builtin_font_mem_size_ = 0;
         button_map_ = buttons;
         stick_deadzone_pct_ = deadzone_pct;
         overlay_hotkey_ = overlay_hotkey;
@@ -402,9 +487,71 @@ public:
         jit_stats_ctx_ = ctx;
     }
     void SetDebugState(gpu::DebugControlState* dbg) {
+#ifndef MARIACHII_PUBLIC_BUILD
+        if (dbg_state_ != nullptr && dbg_state_ != dbg) {
+            pthread_mutex_lock(&dbg_state_->mtx);
+            if (dbg_state_->mboot_user == this) {
+                dbg_state_->mboot_user = nullptr;
+                dbg_state_->mboot_export_fn = nullptr;
+                dbg_state_->mboot_status_fn = nullptr;
+                dbg_state_->mboot_stop_fn = nullptr;
+            }
+            pthread_mutex_unlock(&dbg_state_->mtx);
+        }
+#endif
         dbg_state_ = dbg;
+        if (dbg != nullptr) {
+            dbg->hot_wake_user = this;
+            dbg->hot_wake_fn = &IpcHle::HotWakeThunk;
+#ifndef MARIACHII_PUBLIC_BUILD
+            pthread_mutex_lock(&dbg->mtx);
+            dbg->mboot_user = this;
+            dbg->mboot_export_fn = [](void* u, std::vector<uint8_t>& out, std::string* err) {
+                return static_cast<IpcHle*>(u)->ExportMbootCompressed(out, err);
+            };
+            dbg->mboot_status_fn = [](void* u, uint32_t armed) {
+                return static_cast<IpcHle*>(u)->MbootStatusJson(armed);
+            };
+            dbg->mboot_stop_fn = [](void* u) {
+                static_cast<IpcHle*>(u)->StopMbootRecording();
+            };
+            pthread_mutex_unlock(&dbg->mtx);
+#endif
+        }
         if (stage1_ != nullptr) stage1_->SetDebugState(dbg);
     }
+#ifndef MARIACHII_PUBLIC_BUILD
+    struct HidDefaultStats {
+        struct Entry {
+            uint64_t calls = 0;
+            uint64_t first_call = 0;
+            uint32_t command = 0;
+            uint32_t object_kind = 0;
+            uint16_t message_type = 0;
+            uint8_t inputs = 0;
+            uint8_t outputs = 0;
+            bool domain = false;
+        };
+        static constexpr uint32_t kCapacity = 32;
+        Entry entries[kCapacity]{};
+        uint32_t used = 0;
+        uint64_t calls = 0;
+        uint64_t overflow_calls = 0;
+    };
+    HidDefaultStats SnapshotHidDefaults();
+    void StartMbootRecording(uint32_t max_presents, const char* build_rev) {
+        mboot_am_poll_count_ = 0u;
+        mboot_recorder_.Start(program_id_, max_presents, build_rev);
+    }
+    void StopMbootRecording() { mboot_recorder_.Stop(); }
+    bool IsMbootRecording() const { return mboot_recorder_.IsRecording(); }
+    bool ExportMbootCompressed(std::vector<uint8_t>& out, std::string* err = nullptr) {
+        return mboot_recorder_.ExportCompressed(out, err);
+    }
+    std::string MbootStatusJson(uint32_t armed_presents) const {
+        return mboot_recorder_.StatusJson(armed_presents);
+    }
+#endif
     void SetJit(cpu::A64Jit* jit) { jit_ = jit; }
     void SetMicrokernel(Microkernel* kern) { kern_ = kern; }
     void SetDirtyPageTable(uint8_t* dirty_pages) { dirty_pages_ = dirty_pages; }
@@ -423,19 +570,65 @@ public:
     double LastGpuRecordMs() const { return last_gpu_rec_ms_; }
     double LastGpuBusyMs() const { return last_gpu_busy_ms_; }
     void OnCpuMemoryUnmap(uint64_t cpu_va, uint64_t size);
+    bool QuiesceGpuForStateSave(std::string* err = nullptr);
+    bool CaptureIpcSnapshot(state::IpcSnapshot& out, std::string* err = nullptr);
+    bool RestoreIpcSnapshot(const state::IpcSnapshot& snap, std::string* err = nullptr);
+    bool CaptureFsSnapshot(state::FsSnapshot& out, std::string* err = nullptr);
+    bool RestoreFsSnapshot(const state::FsSnapshot& snap, std::string* err = nullptr);
+    bool CaptureAudioHidSnapshot(state::AudioHidSnapshot& out, std::string* err = nullptr);
+    bool RestoreAudioHidSnapshot(const state::AudioHidSnapshot& snap, std::string* err = nullptr);
+    bool CaptureGpuMetadata(state::GpuCheckpointSnapshot& out, gpu::ParallelRecorder* recorder,
+                            gpu::Stage1FrontEnd* stage1, std::string* err = nullptr);
+    bool RestoreGpuMetadata(const state::GpuCheckpointSnapshot& snap, gpu::ParallelRecorder* recorder,
+                            gpu::Stage1FrontEnd* stage1, state::GpuResyncTriggers* out_triggers,
+                            std::string* err = nullptr);
+    bool TransferGpuStream(state::Archive& ar, gpu::ParallelRecorder* recorder,
+                           gpu::Stage1FrontEnd* stage1, state::GpuResyncTriggers* out_triggers,
+                           std::string* err = nullptr);
+    bool CaptureGpuSnapshot(state::GpuCheckpointSnapshot& out, gpu::ParallelRecorder* recorder,
+                            gpu::Stage1FrontEnd* stage1, std::string* err = nullptr);
+    bool RestoreGpuSnapshot(const state::GpuCheckpointSnapshot& snap, gpu::ParallelRecorder* recorder,
+                            gpu::Stage1FrontEnd* stage1, state::GpuResyncTriggers* out_triggers,
+                            std::string* err = nullptr);
+#ifdef MARIACHII_HOST_BUILD
+    friend class DisplayHandoffTest;
+    uint64_t TestTranslateGpuVa(uint64_t gpu_va) const { return TranslateGpuVaMapped(gpu_va); }
+    uint64_t TestTranslateGpuVaSpanIpc(uint64_t gpu_va, uint64_t* out_contig) const {
+        return TranslateGpuVaSpanIpc(gpu_va, out_contig);
+    }
+    uint64_t TestGpuWorkerSpan(uint64_t va, uint64_t* span, uint32_t lane) const {
+        return TranslateGpuVaSpanTS(va, span, lane);
+    }
+    bool TestGpuMapOverflow() const { return gpu_map_index_overflow_.load(std::memory_order_acquire); }
+    uint64_t TestGpuTlbEpoch() const { return gpu_tlb_epoch_.load(std::memory_order_acquire); }
+    size_t TestCompactGpuMaps() { return CompactGpuMaps(); }
+    void TestPumpAudOut(uint32_t stereo_frames) { PumpAudOut(stereo_frames); }
+    uint32_t TestAudOutChannels() const { return audout_last_channels_; }
+#endif
 
 private:
     char save_dir_[256] = "/data/mariachii/save/0100000000010000";
     char sdmc_dir_[256] = "/data/mariachii/sdmc";
     bool headless_fast_present_ = false;
+    bool uncapped_ = false;
+    unsigned presenting_rate_ = 1;
+    std::atomic<bool> display_requested_{false};
+    std::atomic<unsigned> steps_left_{0};
+    std::atomic<uint64_t> display_generation_{0};
+    uint64_t display_grant_generation_ = 0; // gpu_mtx_
+    bool display_released_ = false;
+    bool DisplayGrantReadyLocked() const;
+    void OnGuestPresent();
     bool presentation_vsync_ = true;
     std::atomic<uint32_t> scene_transitions_detected_{0};
     uint32_t AllocHandle(ServiceKind kind);
     ServiceKind LookupHandle(uint32_t handle) const;
     void InitDualSense();
-    uint32_t PollDualSenseButtons();
-    bool CheckQuitHotkey(uint32_t buttons);
-    void UpdateHidSharedMemory(uint64_t guest_va);
+    void SetQuickCaptureLocked(bool pause);
+    uint32_t PollDualSenseButtons(bool try_only = false);
+    uint32_t FilterShortcuts(platform::PadSample& sample, uint64_t now, bool keyboard);
+    uint8_t* PointerMemory(uint32_t handle) const;
+    void UpdateHidSharedMemory(uint64_t guest_va, bool try_only = false);
 
     uint8_t* fastmem_base_ = nullptr;
     uint8_t* dirty_pages_ = nullptr;
@@ -462,8 +655,8 @@ private:
     uint64_t vromfs_reads_ = 0;
     uint64_t overwritten_units_ = 0;
     std::atomic<uint64_t> storage_pace_until_ns_{0};
-    // A reader borrows one scratch area only when the destination contains packed units.
-    static constexpr size_t kReadStageBytes = 256u << 10;
+    // A reader borrows one scratch area when overwriting packed units or tagging clean RO pages.
+    static constexpr size_t kReadStageBytes = 2u << 20;
     struct ReadStage {
         std::atomic_flag busy = ATOMIC_FLAG_INIT;
         alignas(64) uint8_t bytes[kReadStageBytes];
@@ -497,6 +690,7 @@ private:
         HidAppletResource,
         AccProfile,
         AccManager,
+        AccLicenseAsync,
         Generic,
         ChatSession, // chat:u 0/1 session
         HwOpusDecoder,
@@ -515,11 +709,27 @@ private:
         AudDmgMgr,
         AudSmxSession,
         AudSmxStream,
+        AudOutSession,
         HwacodClient,
         HwacodManager,
         SslContext,
         SslConnection,
         AocPurchaseEvent,
+        ApmSession,
+        AmAppletCommonFunctions,
+        BcatService,
+        BcatProgress,
+        BcatStorage,
+        BcatDir,
+        BcatFile,
+        NsAppManager,
+        NsReadOnlyAppControl,
+        NsECommerce,
+        NsDownloadTask,
+        NsContentManagement,
+        NsDocument,
+        NsGeneric,
+        MiiDatabase,
     };
 
     ServiceKind handles_[kMaxHandles]{};
@@ -528,9 +738,16 @@ private:
     static constexpr size_t kMaxDomainObjs = 8192;
     DomainObjKind domain_objs_[kMaxDomainObjs]{};
     const loader::VirtualRomFs* domain_romfs_[kMaxDomainObjs]{};
+    struct DomainRomFsMeta {
+        uint8_t kind = 0; // 0=CurrentProcess, 1=DataId, 2=ProgramIndex
+        uint8_t program_index = 0;
+        uint64_t data_id = 0;
+    };
+    DomainRomFsMeta domain_romfs_meta_[kMaxDomainObjs]{};
     bool domain_obj_used_[kMaxDomainObjs]{};
     std::unordered_map<uint64_t, std::unique_ptr<loader::VirtualRomFs>> mounted_data_romfs_;
     std::vector<uint8_t> pl_font_bytes_;
+    ui::PadMap pl_font_map_{};
     uint32_t pl_builtin_font_mem_size_ = 0;
     uint32_t aoc_changed_ev_ = 0;
     uint32_t aoc_purchased_ev_ = 0;
@@ -596,6 +813,27 @@ private:
                              uint32_t shown_size, uint32_t flags, uint32_t swap_word,
                              uint64_t request_ns);
     int save_fds_[kMaxDomainObjs]{};
+    std::string save_open_paths_[kMaxDomainObjs];
+    bool save_open_write_[kMaxDomainObjs]{};
+    uint32_t save_open_mode_[kMaxDomainObjs]{};
+    uint64_t save_file_sizes_[kMaxDomainObjs]{};
+    bool save_file_size_valid_[kMaxDomainObjs]{};
+    std::vector<uint32_t> save_open_ids_;
+    void TrackSaveOpenIdLocked(uint32_t dom_id) {
+        for (uint32_t id : save_open_ids_) {
+            if (id == dom_id) return;
+        }
+        save_open_ids_.push_back(dom_id);
+    }
+    void UntrackSaveOpenIdLocked(uint32_t dom_id) {
+        for (size_t i = 0; i < save_open_ids_.size(); ++i) {
+            if (save_open_ids_[i] == dom_id) {
+                save_open_ids_[i] = save_open_ids_.back();
+                save_open_ids_.pop_back();
+                return;
+            }
+        }
+    }
     struct SaveDirEntry {
         char name[256]{};
         uint8_t type = 0; // 0 = Dir, 1 = File
@@ -604,13 +842,29 @@ private:
     struct SaveDirState {
         std::vector<SaveDirEntry> entries;
         size_t cursor = 0;
+        std::string full_path;
+        uint32_t open_mode = 3u;
     };
+    struct SaveInfoReaderState {
+        uint8_t space_id = 1;
+        bool only_cache = false;
+        bool unfiltered = true;
+        bool done = false;
+    };
+    uint32_t hid_npad_comm_mode_ = 3u;
     std::unordered_map<uint32_t, SaveDirState> save_dirs_;
     std::unordered_map<uint32_t, std::string> domain_save_roots_;
+    std::unordered_map<uint32_t, SaveInfoReaderState> save_info_readers_;
+    int64_t steady_internal_offset_ = 0;
+    int64_t steady_test_offset_ = 0;
+    uint32_t apm_perf_cfg_[2]{0x00020003u, 0x00030000u};
+    uint32_t bcat_progress_ev_ = 0;
+    uint32_t am_hdcp_ev_ = 0;
     struct LibraryAppletState {
         SoftwareKeyboard::Channel keyboard;
         uint32_t applet_id = 0;
         uint32_t mode = 0;
+        uint32_t mii_applet_mode = 0;
         uint32_t state_changed_ev = 0;
         uint32_t pop_out_ev = 0;
         uint32_t pop_interactive_ev = 0;
@@ -621,6 +875,8 @@ private:
         int8_t ctrl_max_players = 8;
         bool ctrl_single_mode = false;
         bool ctrl_has_user_arg = false;
+        uint32_t web_lib_version = 0;
+        uint32_t web_shim_kind = 0;
     };
     std::unordered_map<uint32_t, LibraryAppletState> am_applets_;
     struct NifmRequestState {
@@ -678,7 +934,7 @@ private:
     size_t audsmx_mix_r_ = 0;
     size_t audsmx_mix_w_ = 0;
     size_t audsmx_mix_cnt_ = 0;
-    void PumpAudSmxStreams(uint32_t stereo_frames = 256u);
+    void PumpAudSmxStreams(uint32_t stereo_frames = 256u, EventSignalFn signal = nullptr);
     uint32_t nfp_activate_ev_ = 0;
     uint32_t nfp_deactivate_ev_ = 0;
     uint32_t nfp_avail_ev_ = 0;
@@ -686,16 +942,37 @@ private:
     uint32_t btm_ble_event_ = 0;
     uint32_t hid_supported_styles_ = 0x1Fu;
     uint32_t hid_supported_npad_ids_ = 0x3FFu;
-    uint64_t hid_joy_hold_type_ = 1; // Horizontal default (matches Horizon/Lichii)
+    uint64_t hid_joy_hold_type_ = 1; // Horizontal default (matches Horizon OS)
     uint64_t hid_handheld_mode_ = 0;
     bool hid_mouse_active_ = false;
     bool hid_keyboard_active_ = false;
     int64_t hid_slot_sample_num_[10]{1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     uint32_t hid_slot_active_style_[10]{};
+    uint8_t hid_sixaxis_newly_assigned_[10][6]{};
     uint32_t hid_connected_player_mask_ = 0x1u;
     uint32_t hid_style_update_ev_[10]{};
+    struct HidShmemMapping {
+        uint64_t va = 0;
+        size_t size = 0;
+        bool aliased = false;
+    };
+    static constexpr size_t kMaxHidMappings = 16u;
+    HidShmemMapping hid_mappings_[kMaxHidMappings]{};
+    uint32_t hid_mapping_count_ = 0;
+    bool hid_aliased_initialized_ = false;
     uint32_t next_domain_obj_id_ = 2;
     uint32_t next_event_handle_ = 0x50001u;
+#ifndef MARIACHII_PUBLIC_BUILD
+    const char* dev_event_names_[1024]{};
+    void TagEventName(uint32_t h, const char* name) {
+        if (h >= 0x50000u && h < 0x50400u) {
+            __atomic_store_n(&dev_event_names_[h - 0x50000u], name, __ATOMIC_RELEASE);
+        }
+    }
+#else
+    void TagEventName(uint32_t, const char*) {}
+#endif
+    uint32_t mii_create_id_seq_ = 0u;
     std::vector<uint32_t> free_event_handles_;
     uint32_t AllocEventHandle() {
         if (!free_event_handles_.empty()) {
@@ -751,6 +1028,7 @@ private:
     uint32_t syncpt_mirrored_vals_[kMaxSyncpoints]{};
     uint32_t nx2_gpu_events_[32]{};
     uint32_t nx2_syncpt_events_[32]{};
+    std::atomic<uint64_t> gpu_syncpt_ev_bits_[16]{};
     std::atomic<uint32_t> nx2_vi2_events_[16]{};
     std::atomic<uint32_t> nx2_vi2_notif_ev_{0};
     uint32_t vi2_notif_bits_[32]{};
@@ -769,13 +1047,28 @@ private:
     uint64_t vi2_recorded_ticks_[15]{};
     bool vi2_recorded_valid_[15]{};
     std::unordered_map<uint32_t, uint64_t> nv_ch_user_data_;
+    struct NvZbcColorEntry {
+        uint32_t color_ds[4]{};
+        uint32_t color_l2[4]{};
+        uint32_t format = 0;
+        uint32_t ref_cnt = 0;
+    };
+    struct NvZbcDepthEntry {
+        uint32_t depth = 0;
+        uint32_t format = 0;
+        uint32_t ref_cnt = 0;
+    };
+    std::vector<NvZbcColorEntry> nv_zbc_colors_;
+    std::vector<NvZbcDepthEntry> nv_zbc_depths_;
+    std::vector<NvZbcDepthEntry> nv_zbc_stencils_;
     uint32_t nx2_chat_events_[8]{}; // nx2:chat (nn::chat::gsv) TIPC 11 events, by id
     uint32_t nx2_camera_event_ = 0; // nx2:camera (gsv 602) CMIF 21 camera system event
     uint32_t chat_session_events_[4]{}; // chat:u session commands 1-4 (never signalled outside a chat room)
     std::atomic<uint32_t> nx2_vi2_vsync_mask_{0};
+    std::atomic<uint32_t> nx2_vi2_bound_mask_{0};
     std::atomic<uint32_t> audren_event_handle_{0};
-    std::atomic<uint32_t> audout_event_handle_{0};
     std::atomic<uint32_t> audren_tick_acc_{0};
+    std::atomic<uint32_t> audren_tick_credits_{0};
     bool audren_started_ = false;
     uint32_t audren_sample_rate_ = 48000u;
     uint32_t audren_sample_count_ = 240u;
@@ -791,13 +1084,20 @@ private:
         uint64_t data_sz = 0;
         size_t frames_total = 0;
         size_t frames_consumed = 0;
+        uint32_t channels = 2;
+    };
+    struct AudOutSessionState {
+        std::deque<AudOutBuf> appended;
+        std::deque<AudOutBuf> registered;
+        std::deque<uint64_t> released;
+        uint64_t played_samples = 0;
+        uint32_t state = 1; // 0=Started, 1=Stopped
+        uint32_t channels = 2; // 2 (stereo) or 6 (5.1 surround)
+        uint32_t event_handle = 0;
     };
     mutable pthread_mutex_t audout_mtx_ = PTHREAD_MUTEX_INITIALIZER;
-    std::deque<AudOutBuf> audout_appended_;
-    std::deque<AudOutBuf> audout_registered_;
-    std::deque<uint64_t> audout_released_;
-    uint64_t audout_played_samples_ = 0;
-    uint32_t audout_state_ = 1; // 0=Started, 1=Stopped
+    std::unordered_map<uint64_t, std::shared_ptr<AudOutSessionState>> audout_sessions_;
+    uint32_t audout_last_channels_ = 2;
     void PumpAudOut(uint32_t stereo_frames);
     struct HwacodInstance {
         bool live = false;
@@ -855,12 +1155,16 @@ private:
     };
     std::shared_ptr<VdecSession> GetOrCreateVdecSession(uint32_t session_handle);
     void InitVdecEngine(VdecSession* sess);
+    bool CaptureQuiescentVideo(state::IpcSnapshot* out);
+    bool CaptureAppletsLocked(state::IpcSnapshot* out, std::string* err);
+    video::VideoTimeline video_time_;
     mutable pthread_mutex_t vdec_sessions_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_map<uint32_t, std::shared_ptr<VdecSession>> vdec_sessions_;
     uint32_t vdec_next_syncpt_rr_ = 0;
     std::atomic<uint32_t> vdec_total_completed_{0};
     pthread_mutex_t vdec_wait_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     mutable pthread_mutex_t vdec_img_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_mutex_t vdec_write_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     struct NativeMemEntry {
         uint32_t id = 0;
         uint64_t addr = 0;
@@ -875,6 +1179,10 @@ private:
         uint64_t offset = 0;
         uint64_t size = 0;
         uint32_t pref[16]{};
+        uint32_t gpu_maps = 0;
+        bool mapped_here = false;
+        bool primary_mapped = false;
+        std::vector<uint64_t> alias_gpu_vas;
     };
     struct DecoderImgEntry {
         uint32_t id = 0;
@@ -884,6 +1192,7 @@ private:
         uint32_t pref[16]{};
         bool gpu_read = false;
         bool pitch_frame = false;
+        bool is_chat_camera = false;
         uint32_t gpu_maps = 0;
         bool mapped_here = false;
         bool primary_mapped = false;
@@ -894,7 +1203,108 @@ private:
     std::vector<DecoderImgEntry> decoder_imgs_;
     uint64_t next_decoder_alias_va_ = 0xB000000000ull;
     uint32_t active_decoder_aliases_ = 0;
-    uint64_t present_count_ = 0;
+    // Producers reserve IDs under ipc_mtx_. The display ticker samples without that lock.
+    std::atomic<uint64_t> present_count_{0};
+    uint64_t ReservePresentLocked() {
+        const uint64_t seq = present_count_.load(std::memory_order_relaxed) + 1u;
+        present_count_.store(seq, std::memory_order_release);
+        return seq;
+    }
+#ifndef MARIACHII_PUBLIC_BUILD
+    bool ipc_call_was_stub_ = false;
+    HidDefaultStats hid_defaults_{};
+    void RecordHidDefault(const uint32_t* tls, uint32_t command, bool domain, DomainObjKind kind);
+    MbootRecorder mboot_recorder_{};
+    uint32_t mboot_am_poll_count_ = 0u;
+#endif
+    friend HidCommandDisposition ClassifyHidCommand(uint32_t cmd_id, bool is_domain,
+                                                    uint32_t object_kind,
+                                                    const char* handle_name) noexcept;
+    uint32_t AllocDomainObj(DomainObjKind kind);
+    void ReplyDomainObj(uint32_t* tls, DomainObjKind kind, const uint32_t* extra = nullptr, uint32_t extra_cnt = 0u);
+    void ShutdownHid();
+    void PopulateHidSharedMemory(uint64_t guest_va, size_t size);
+    bool HandleFspSaveRequest(uint32_t in_dom_obj_id, uint32_t* tls, uint32_t cmd_id,
+                              const uint32_t* args, bool is_domain, DomainObjKind dom_kind,
+                              uint64_t* out_result);
+    uint64_t HandleHidRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                              const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleAudRenRequest(uint32_t session_handle, uint32_t slot, ServiceKind svc,
+                                 uint32_t* tls, uint32_t sfci_pos, uint32_t cmd_id,
+                                 const uint32_t* args, bool is_domain);
+    uint64_t HandleAudDmgRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                                 const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleAudSmxRequest(uint32_t session_handle, uint32_t slot, uint32_t in_dom_obj_id,
+                                 uint32_t* tls, uint32_t cmd_id, const uint32_t* args,
+                                 bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleAudOutRequest(uint32_t session_handle, uint32_t slot, uint32_t in_dom_obj_id,
+                                 uint32_t* tls, uint32_t cmd_id, const uint32_t* args,
+                                 bool is_domain, DomainObjKind dom_kind);
+    bool HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_t in_dom_obj_id,
+                             uint32_t* tls, uint32_t sfci_pos, uint32_t cmd_id,
+                             const uint32_t* args, bool is_domain, DomainObjKind dom_kind,
+                             uint64_t* out_result);
+    uint64_t HandleNx2GsvRequest(uint32_t session_handle, ServiceKind svc,
+                                 uint32_t* tls, uint32_t msg_type, uint32_t tipc_cmd,
+                                 const uint32_t* args, uint32_t num_copy_handles,
+                                 const uint32_t* copy_handles);
+    uint64_t HandleNx2SyncptRequest(uint32_t session_handle, uint32_t slot, ServiceKind svc,
+                                    uint32_t* tls, uint32_t msg_type, uint32_t tipc_cmd,
+                                    const uint32_t* args);
+    uint64_t HandleNx2GpuRequest(uint32_t session_handle, uint32_t slot, ServiceKind svc,
+                                 uint32_t* tls, uint32_t msg_type, uint32_t tipc_cmd,
+                                 const uint32_t* args);
+    uint64_t HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                                const uint32_t* args, bool is_domain);
+    uint64_t HandleMmRequest(uint32_t* tls, uint32_t cmd_id, const uint32_t* args,
+                             bool is_domain);
+    uint64_t HandleNx2Vi2Request(uint32_t session_handle, uint32_t slot, ServiceKind svc,
+                                 uint32_t* tls, uint32_t msg_type, uint32_t tipc_cmd,
+                                 const uint32_t* args);
+    uint64_t HandleViRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                             const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleNx2VideoRequest(uint32_t session_handle, uint32_t slot,
+                                   uint32_t* tls, uint32_t msg_type, uint32_t tipc_cmd,
+                                   const uint32_t* args);
+    uint64_t HandleFspSrvRequest(uint32_t in_dom_obj_id, uint32_t* tls, uint32_t sfci_pos,
+                                 uint32_t cmd_id, const uint32_t* args, bool is_domain,
+                                 DomainObjKind dom_kind);
+    uint64_t HandleLdrRoRequest(uint32_t* tls, uint32_t cmd_id, const uint32_t* args,
+                                bool is_domain);
+    uint64_t HandleBcatRequest(uint32_t slot, ServiceKind svc, uint32_t* tls, uint32_t cmd_id,
+                               bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleNsRequest(uint32_t slot, uint32_t* tls, uint32_t sfci_pos, uint32_t cmd_id,
+                             const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleAmRequest(uint32_t in_dom_obj_id, uint32_t* tls, uint32_t sfci_pos,
+                             uint32_t cmd_id, const uint32_t* args, bool is_domain,
+                             DomainObjKind dom_kind);
+    uint64_t HandleApmRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                              const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleTimeRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                               const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleSetRequest(uint32_t session_handle, uint32_t slot, uint32_t in_dom_obj_id,
+                              ServiceKind svc, uint32_t* tls, uint32_t cmd_id,
+                              const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandlePlRequest(uint32_t slot, uint32_t in_dom_obj_id, ServiceKind svc,
+                             uint32_t* tls, uint32_t cmd_id, const uint32_t* args,
+                             bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleAccountRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                                  bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandlePctlRequest(uint32_t slot, ServiceKind svc, uint32_t* tls, uint32_t cmd_id,
+                               bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleAocRequest(uint32_t in_dom_obj_id, ServiceKind svc, uint32_t* tls,
+                              uint32_t cmd_id, const uint32_t* args, bool is_domain,
+                              DomainObjKind dom_kind);
+    uint64_t HandleFriendRequest(uint32_t slot, ServiceKind svc, uint32_t* tls, uint32_t cmd_id,
+                                 bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleIrsRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                              const uint32_t* args, bool is_domain);
+    uint64_t HandleMiiRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
+                              const uint32_t* args, bool is_domain, DomainObjKind dom_kind);
+    uint64_t HandleGenericStubRequest(uint32_t session_handle, uint32_t slot,
+                                      uint32_t in_dom_obj_id, uint32_t* tls, uint32_t sfci_pos,
+                                      uint32_t cmd_id, const uint32_t* args, bool is_domain,
+                                      DomainObjKind dom_kind, cpu::CpuState* caller_state);
     std::atomic<bool> am_focus_msg_sent_{false};
     SoftwareKeyboard keyboard_;
     bool CaptureKeyboardInput(const platform::PadSample& sample, uint32_t player, uint64_t now);
@@ -906,6 +1316,7 @@ private:
     pthread_mutex_t ipc_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t gpfifo_submit_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t save_fs_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_set<std::string> save_dirs_initialized_;
     pthread_mutex_t audren_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t hwopus_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t hid_mtx_ = PTHREAD_MUTEX_INITIALIZER;
@@ -915,6 +1326,10 @@ private:
     uint64_t bsd_close_epoch_ = 0;
     int32_t bsd_next_fd_ = 1;
     uint64_t bsd_loopback_mask_ = 0;
+    uint32_t bsd_sock_type_[128]{};
+    uint32_t bsd_sock_proto_[128]{};
+    uint32_t bsd_fd_flags_[128]{};
+    bool bsd_nonblock_[128]{};
     bool bsd_shutdown_ = false;
     std::atomic<uint64_t> vsync_ticks_{0};
     std::atomic<bool> vsync_stop_{false};
@@ -954,6 +1369,9 @@ private:
     float pres_fdt_ring_[300]{};
     uint32_t pres_fdt_pos_ = 0;
     uint32_t pres_fdt_filled_ = 0;
+    float pres_done_dt_ring_[16]{};
+    uint32_t pres_done_dt_head_ = 0;
+    uint32_t pres_done_dt_tail_ = 0;
     std::atomic<uint64_t> last_pres_enter_ns_{0};
     std::atomic<uint64_t> last_pres_queued_ns_{0};
     std::atomic<uint64_t> last_pres_exit_ns_{0};
@@ -966,6 +1384,7 @@ private:
     uint64_t pace_last_deadline_ns_ = 0;
     uint32_t last_swap_word_ = 0xFFFFFFFFu;
     std::atomic<uint32_t> last_swap_interval_{1};
+    std::atomic<uint32_t> last_req_hz_{60};
 
     struct NvMapEntry {
         uint32_t handle = 0;
@@ -981,12 +1400,14 @@ private:
     uint64_t as_va_split_ = 0x100000000ull;
     uint64_t as_va_end_ = 0x10000000000ull;
     bool as_has_big_pages_ = true;
+    bool nv_is_ounce_d8_ = false;
     struct NvAsState {
         uint64_t va_start = 0x04000000ull;
         uint64_t va_split = 0x100000000ull;
         uint64_t va_end = 0x10000000000ull;
         uint32_t big_page_size = 0x20000u;
         bool has_big_pages = true;
+        bool shim_reserved = false;
     };
     std::unordered_map<uint32_t, NvAsState> nv_as_state_;
     std::unordered_map<uint32_t, uint32_t> nv_ch_syncpt_;
@@ -1009,6 +1430,7 @@ private:
         uint32_t map_flags = 0;
         uint32_t heap_mask = 0;
         uint8_t nvmap_kind = 0;
+        uint8_t is_implicit = 0; // 1 = nx2:gpu cmd=101 identity fallback (never overrides explicit maps)
     };
     static constexpr size_t kMaxGpuRegs = 8192;
     static constexpr size_t kMaxGpuMaps = 32768;
@@ -1077,13 +1499,13 @@ private:
         return dbg_state_ != nullptr ? dbg_state_->flag_sync_mode.load(std::memory_order_relaxed) : 1u;
     }
     bool MidRbOccSatisfied(uint32_t slot, bool has_dma) const {
-        if (recorder_ == nullptr || !recorder_->HasPendingOccQueries(slot)) return true;
-        if (recorder_->SlotOccReadyAtMidRb(slot)) return true;
-        return ActiveSyncMode() >= 1u && !has_dma && !recorder_->HasExplicitCopyReadbacks(slot);
+        (void)has_dma;
+        return recorder_ == nullptr || !recorder_->HasPendingOccQueries(slot) ||
+               recorder_->SlotOccReadyAtMidRb(slot);
     }
     uint64_t ResolveNativeImageGpuVa(uint32_t image_id) const;
     void MirrorSyncptValue(uint32_t id, uint32_t val);
-    void PollSyncptMemory(bool force_ack, int32_t changed_id = -1);
+    void PollSyncptMemory(bool force_ack, int32_t changed_id = -1, uint32_t* locked_notify = nullptr);
     void AdvanceCompletedGpuSyncpt(uint32_t sp, uint32_t val);
     void AdvanceVi2ReleaseSyncpt(uint32_t val);
     void PollCompletedSlotSyncpt();
@@ -1104,6 +1526,7 @@ private:
     void FlushSlotSemaphores(uint32_t slot, uint64_t override_ts_start_ns = 0ull,
                              uint64_t override_ts_end_ns = 0ull, uint32_t total_work = 0u);
     bool HasSlotPendingSems(uint32_t slot);
+    bool HasSlotPendingSyncpt(uint32_t slot);
     bool Stage1HasPendingReadback() const;
     void ExecuteGpfifoEntry(uint64_t gpu_va, uint32_t num_words);
     void ExecuteGpfifoWords(const uint32_t* w, uint32_t num_words, uint64_t base_gpu_va = 0, uint32_t next_hdr = 0);
@@ -1111,6 +1534,10 @@ private:
     static void PresentDoneCb(uint64_t pres_seq, uint64_t done_ns, double present_ms, void* user);
     void EnsureGpuThreadStarted();
     void DrainGpuThread();
+    static void HotWakeThunk(void* user);
+    void NotifyHotPending();
+    bool HasPendingHotState() const noexcept;
+    void CommitHotStateAtQuiescentBoundary(uint64_t pres_num);
     static void* GpuThreadEntry(void* arg);
     void GpuThreadLoop();
     void NotifyFenceWatch(uint32_t slot, uint64_t gen);
@@ -1127,6 +1554,7 @@ private:
         int32_t channel_id = 0;
         uint32_t after_pass = 0;
         uint32_t after_compute = 0;
+        uint64_t inline_ts_ns = 0;
     };
     struct Syncpt1Waiter {
         bool active = false;
@@ -1230,6 +1658,7 @@ private:
         int32_t channel = 0; // nvdrv fd of the submitting channel
         uint64_t submit_ns = 0;
         uint64_t queued_ns = 0;
+        uint64_t guest_cpu_ns = 0;
         RawPodVec<uint32_t> entry_lengths;
         RawPodVec<uint64_t> entry_gvas;
         RawWordVec words;
@@ -1285,6 +1714,7 @@ private:
     std::unique_ptr<VertexPreflight> preflight_;
     gpu::Stage1FrontEnd::DrawPrefix pending_prefix_{};
     bool preparing_prefix_ = false;
+    bool cancel_prefix_ = false;
     static void PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user);
     bool PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input);
     static void ValidateIndices(uint32_t begin, uint32_t end, uint32_t wid, void* user);
@@ -1304,6 +1734,8 @@ private:
     uint32_t next_parse_dirty_idx_ = 0;
     uint64_t parallel_parse_ns_ = 0;
     uint64_t parallel_parse_end_ns_ = 0;
+    uint64_t parallel_parse_cur_begin_ns_ = 0;
+    uint64_t overlap_gen_ = 0;
     uint64_t overlap_ns_ = 0;
     uint32_t overlap_frames_ = 0;
     uint32_t overlap_windows_ = 0;
@@ -1328,6 +1760,7 @@ private:
     uint32_t submit_seq_counter_ = 0u;
     std::atomic<bool> sync_wake_pending_{false};
     uint64_t pending_rb_sem_since_ns_ = 0;
+    uint64_t last_nonpresent_parse_ns_ = 0;
     uint64_t parked_since_ns_ = 0; // monotonic timestamp when Stage 1 channel first parked on a semaphore
     uint32_t parked_min_gpu_syncpt_[kGpuSyncptEnd]{}; // fence of the first submit left parked per GPU syncpt; 0 when nothing is parked
     uint32_t submitted_gpu_syncpt_[kGpuSyncptEnd]{};
@@ -1338,8 +1771,9 @@ private:
     std::atomic<uint32_t> syncpt_mem_armed_mask_{0};
     std::atomic<bool> syncpt1_poll_req_{false};
     pthread_t gpu_thread_{};
-    bool gpu_thread_started_ = false;
-    bool gpu_stop_ = false;
+    std::atomic<bool> gpu_thread_started_{false};
+    bool gpu_start_attempted_ = false; // gpu_mtx_, host lifetime only
+    std::atomic<bool> gpu_stop_{false};
     bool gpu_busy_ = false;
     std::atomic<uint32_t> gpu_drain_waiters_{0};
     pthread_mutex_t gpu_mtx_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1390,6 +1824,17 @@ private:
     bool i2m_active_ = false;
 
     platform::MultiPadSet pads_{};
+    pad::Pads pad_features_{};
+    uint32_t jcms_tmem_handle_ = 0;
+    ui::sol::Shortcuts shortcuts_{};
+    std::atomic<bool> quick_request_{false}, hold_speed_{false};
+    std::atomic<uint64_t> last_input_ns_{0};
+    bool quick_enabled_ = false, quick_capture_ = false;
+#if defined(MARIACHII_HOST_BUILD) || (defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD))
+    ui::sol::StepInput step_input_{}; // hid_mtx_
+#endif
+    unsigned menu_controller_ = 0;
+    platform::PadSample menu_sample_{};
     struct RemotePadLatch {
         uint64_t last_until_ns = 0;
         uint64_t until_ns = 0;
@@ -1406,9 +1851,7 @@ private:
     ui::PadMap button_map_{};
     uint32_t stick_deadzone_pct_ = 10u;
     uint32_t overlay_hotkey_ = 0u;
-    bool overlay_hotkey_held_ = false;
     uint32_t quit_hotkey_ = 0u;
-    bool quit_hotkey_armed_ = false;
     std::atomic<bool> exit_to_menu_requested_{false};
     std::atomic<bool> soft_restart_requested_{false};
     ExitRequestFn on_exit_requested_ = nullptr;
@@ -1428,6 +1871,11 @@ private:
     };
     static constexpr size_t kGenericStubStatsCap = 64u;
     GenericStubStat generic_stub_stats_[kGenericStubStatsCap]{};
+#ifndef MARIACHII_PUBLIC_BUILD
+    static constexpr size_t kPrepoLogCap = 4u;
+    char prepo_logs_[kPrepoLogCap][256]{};
+    uint32_t prepo_log_count_ = 0u;
+#endif
     uint32_t vi2_log_107_ = 0;
     uint32_t vi2_log_301_ = 0;
     uint32_t vi2_log_354_ = 0;
@@ -1443,6 +1891,7 @@ private:
     double last_acq_ms_ = 0.0;
     double last_pres_ms_ = 0.0;
     double last_slot_ms_ = 0.0;
+    std::atomic<uint64_t> async_drain_ns_{0ull};
     double acc_guest_wait_ms_ = 0.0;
     double acc_sp_wait_ms_ = 0.0;
     struct MseqCaptureState {

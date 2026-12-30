@@ -43,6 +43,7 @@ public:
     void ResetSlotRange(uint32_t slot, size_t off, size_t limit) {
         auto& s = slots_[slot % kMaxSlots];
         const size_t o = off <= size_ ? off : 0;
+        s.base = o;
         s.offset.store(o, std::memory_order_relaxed);
         s.limit = (limit <= size_ && limit >= o) ? limit : size_;
     }
@@ -157,7 +158,8 @@ public:
         return PushCopySlot(0u, data, size, align, out_gpu_va);
     }
 
-    // Flushes written range if memory is non-coherent.
+    // Flushes written range if memory is non-coherent (and WB clflushopt on PS5).
+    void FlushSlot(uint32_t slot);
     void FlushWritten();
     void FlushAll();
     // Explicit CPU<->GPU cache line maintenance for small readback/status buffers.
@@ -165,6 +167,8 @@ public:
     // evicts CPU-written lines before GPU access, and InvalidateCpuRange evicts
     // stale CPU lines after GPU completion before CPU reads.
     void FlushCpuRange(size_t offset, size_t bytes);
+    void FlushCpuRangeNoFence(size_t offset, size_t bytes);
+    void FlushCpuFence();
     void InvalidateCpuRange(size_t offset, size_t bytes);
 
     uint8_t* MappedBase() const { return mapped_; }
@@ -183,9 +187,30 @@ public:
     bool IsCoherent() const { return coherent_; }
     bool IsCached() const { return cached_; }
     bool IsSparse() const { return is_sparse_; }
+    inline bool IsRangeResident(size_t offset, size_t size) const {
+        if (size == 0u) return offset <= size_;
+        if (offset >= size_ || size > size_ - offset) return false;
+        if (__builtin_expect(!is_sparse_, 1)) return true;
+        const uint32_t c0 = static_cast<uint32_t>(offset >> kSparseChunkShift);
+        const uint32_t c1 = static_cast<uint32_t>((offset + size - 1u) >> kSparseChunkShift);
+        if (c1 >= num_chunks_) return false;
+        for (uint32_t c = c0; c <= c1; ++c) {
+            if (chunk_resident_[c].load(std::memory_order_acquire) == 0u) return false;
+        }
+        return true;
+    }
     size_t CommittedBytes() const {
         return is_sparse_ ? bound_bytes_.load(std::memory_order_relaxed)
                           : (memory_ != VK_NULL_HANDLE ? alloc_bytes_ : 0u);
+    }
+    size_t ResidentPrefixBytes() const {
+        if (!is_sparse_) return (memory_ != VK_NULL_HANDLE) ? alloc_bytes_ : 0u;
+        size_t bytes = 0u;
+        for (uint32_t c = 0u; c < num_chunks_; ++c) {
+            if (chunk_resident_[c].load(std::memory_order_acquire) == 0u) break;
+            bytes += ChunkBytes(c);
+        }
+        return bytes;
     }
     void SetQuietFull(bool quiet) { quiet_full_ = quiet; }
     void InitHostMock(uint8_t* mapped, uint64_t gpu_va, size_t size_bytes) {
@@ -195,6 +220,7 @@ public:
         is_sparse_ = false;
         coherent_ = true;
         for (uint32_t i = 0; i < kMaxSlots; ++i) {
+            slots_[i].base = 0;
             slots_[i].offset.store(0, std::memory_order_relaxed);
             slots_[i].limit = size_bytes;
         }
@@ -203,6 +229,7 @@ public:
 private:
     struct alignas(64) SlotCursor {
         std::atomic<size_t> offset{0};
+        size_t base = 0;
         size_t limit = 0;
     };
 

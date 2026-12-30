@@ -18,10 +18,6 @@ RECORD_HEADER = "Input group\tFiles\tSHA-256"
 
 def classify(name):
     p = PurePosixPath(name)
-    if name.startswith("sources/PS5_Lichii/.cache/cpm/"):
-        return "cpm/" + p.parts[4]
-    if name.startswith("sources/PS5_Lichii/externals/"):
-        return "externals/" + p.parts[3]
     if name.startswith("sources/PS5_Mesa/subprojects/packagecache/"):
         return "mesa/" + p.name
     if name.startswith("sources/"):

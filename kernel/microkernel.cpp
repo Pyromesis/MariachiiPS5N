@@ -2,11 +2,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/microkernel.h"
+#include "kernel/clock_domains.h"
+#include "platform/sigaltstack_guard.h"
 #include "kernel/cpu_trace.h"
+#include "kernel/deadline_sched.h"
 #if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
 #include "kernel/guest_trace.h"
 #endif
 #include "platform/hot_config.h"
+#ifndef MARIACHII_PUBLIC_BUILD
+#include "shader/compiler_interface.h"
+#endif
+#include "platform/mcrash.h"
 #include "platform/ps5/clock.h"
 #include "platform/ps5/log.h"
 
@@ -47,10 +54,16 @@ void InitPiMutex(pthread_mutex_t* mtx) {
 }
 
 constexpr uint64_t kResultSuccess = 0;
-constexpr uint64_t kResultInvalidState = 0xFA01; // Kernel::ResultInvalidState (mod=1, desc=125)
-constexpr uint64_t kResultInvalidHandle = 0xE401; // Kernel::ResultInvalidHandle (mod=1, desc=114)
-constexpr uint64_t kResultTimedOut = 0xEA01;
-constexpr uint64_t kResultCancelled = 0xEC01;    // Kernel::ResultCancelled (mod=1, desc=118)
+constexpr uint64_t kResultInvalidSize = 0xCA01;          // Kernel::ResultInvalidSize (mod=1, desc=101)
+constexpr uint64_t kResultInvalidAddress = 0xCC01;       // Kernel::ResultInvalidAddress (mod=1, desc=102)
+constexpr uint64_t kResultInvalidMemoryRegion = 0xD401;  // Kernel::ResultInvalidMemoryRegion (mod=1, desc=106)
+constexpr uint64_t kResultInvalidHandle = 0xE401;        // Kernel::ResultInvalidHandle (mod=1, desc=114)
+constexpr uint64_t kResultInvalidCombination = 0xE801;   // Kernel::ResultInvalidCombination (mod=1, desc=116)
+constexpr uint64_t kResultTimedOut = 0xEA01;             // Kernel::ResultTimedOut (mod=1, desc=117)
+constexpr uint64_t kResultCancelled = 0xEC01;            // Kernel::ResultCancelled (mod=1, desc=118)
+constexpr uint64_t kResultOutOfRange = 0xEE01;           // Kernel::ResultOutOfRange (mod=1, desc=119)
+constexpr uint64_t kResultInvalidEnumValue = 0xF001;     // Kernel::ResultInvalidEnumValue (mod=1, desc=120)
+constexpr uint64_t kResultInvalidState = 0xFA01;         // Kernel::ResultInvalidState (mod=1, desc=125)
 
 #ifndef MARIACHII_PUBLIC_BUILD
 enum class DevCondClass : uint8_t {
@@ -399,18 +412,55 @@ Microkernel::Microkernel() {
 #endif
     InitPiMutex(&rescue_mtx_);
     pthread_cond_init(&rescue_cv_, nullptr);
+    InitPiMutex(&pause_mtx_);
+    pthread_cond_init(&pause_cv_, nullptr);
+    InitPiMutex(&activity_mtx_);
+    pthread_cond_init(&activity_cv_, nullptr);
+    InitPiMutex(&thread_mtx_);
+    InitPiMutex(&exited_log_mtx_);
+    InitPiMutex(&mem_mtx_);
+    InitPiMutex(&event_mtx_);
+    for (auto& cs : core_sched_) InitPiMutex(&cs.mtx);
+    for (auto& mb : mtx_buckets_) InitPiMutex(&mb.mtx);
+    for (auto& cb : cv_buckets_) InitPiMutex(&cb.mtx);
 }
 
 Microkernel::~Microkernel() {
     Shutdown();
+    for (auto& cb : cv_buckets_) pthread_mutex_destroy(&cb.mtx);
+    for (auto& mb : mtx_buckets_) pthread_mutex_destroy(&mb.mtx);
+    for (auto& cs : core_sched_) pthread_mutex_destroy(&cs.mtx);
+    pthread_mutex_destroy(&event_mtx_);
+    pthread_mutex_destroy(&mem_mtx_);
+    pthread_mutex_destroy(&exited_log_mtx_);
+    pthread_mutex_destroy(&thread_mtx_);
     MARIACHII_COND_CLEAR(&rescue_cv_);
     pthread_cond_destroy(&rescue_cv_);
     pthread_mutex_destroy(&rescue_mtx_);
+    pthread_cond_destroy(&pause_cv_);
+    pthread_mutex_destroy(&pause_mtx_);
+    pthread_cond_destroy(&activity_cv_);
+    pthread_mutex_destroy(&activity_mtx_);
 #ifndef MARIACHII_PUBLIC_BUILD
     if (g_dev_cond_instances.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
         ClearAllCondSlots();
     }
 #endif
+}
+
+void Microkernel::SignalIpcEventLocked(void* ctx, uint32_t handle) {
+    if (handle < 0x50000u || handle >= 0x50000u + kMaxEvents) return;
+    auto& self = *static_cast<Microkernel*>(ctx);
+    self.event_signaled_[handle - 0x50000u].store(true, std::memory_order_release);
+    pthread_cond_broadcast(&self.event_cv_);
+}
+
+void Microkernel::SignalIpcEvent(void* ctx, uint32_t handle) {
+    if (handle < 0x50000u || handle >= 0x50000u + kMaxEvents) return;
+    auto& self = *static_cast<Microkernel*>(ctx);
+    pthread_mutex_lock(&self.event_mtx_);
+    SignalIpcEventLocked(ctx, handle);
+    pthread_mutex_unlock(&self.event_mtx_);
 }
 
 bool Microkernel::Init(cpu::A64Jit* jit, uint8_t* fastmem_base, platform::VideoOut* video_out,
@@ -464,6 +514,10 @@ bool Microkernel::Init(cpu::A64Jit* jit, uint8_t* fastmem_base, platform::VideoO
     for (auto& ev : event_signaled_) ev.store(false, std::memory_order_relaxed);
     std::memset(sync_cancelled_, 0, sizeof(sync_cancelled_));
     event_signaled_[0].store(true, std::memory_order_relaxed); // 0x50000 = appletOE focus event
+    pause_requested_.store(false, std::memory_order_relaxed);
+    frozen_.store(false, std::memory_order_relaxed);
+    guest_rate_.store(1, std::memory_order_relaxed);
+    pause_announced_ = false;
     stop_requested_.store(false, std::memory_order_release);
     for (auto& t : guest_threads_) t = {};
     for (auto& rec : exited_threads_) {
@@ -491,11 +545,6 @@ bool Microkernel::Init(cpu::A64Jit* jit, uint8_t* fastmem_base, platform::VideoO
         phys_free_units_ = nullptr;
         return false;
     }
-    InitPiMutex(&thread_mtx_);
-    InitPiMutex(&exited_log_mtx_);
-    InitPiMutex(&mem_mtx_);
-    InitPiMutex(&event_mtx_);
-    for (auto& cs : core_sched_) InitPiMutex(&cs.mtx);
     pthread_cond_init(&main_sched_cv_, nullptr);
     pthread_cond_init(&main_mutex_cv_, nullptr);
     pthread_cond_init(&main_addr_cv_, nullptr);
@@ -504,8 +553,6 @@ bool Microkernel::Init(cpu::A64Jit* jit, uint8_t* fastmem_base, platform::VideoO
         pthread_cond_init(&gt.mutex_cv, nullptr);
         pthread_cond_init(&gt.addr_cv, nullptr);
     }
-    for (auto& mb : mtx_buckets_) InitPiMutex(&mb.mtx);
-    for (auto& cb : cv_buckets_) InitPiMutex(&cb.mtx);
     for (size_t i = 0; i < kArbBuckets; ++i) {
         InitPiMutex(&buckets_[i].mtx);
         pthread_cond_init(&buckets_[i].cv, nullptr);
@@ -519,6 +566,11 @@ bool Microkernel::Init(cpu::A64Jit* jit, uint8_t* fastmem_base, platform::VideoO
                 const auto* j = static_cast<const cpu::A64Jit*>(ctx);
                 if (out_compiles != nullptr) *out_compiles = j->GetStats().compiles;
                 if (out_reclaims != nullptr) *out_reclaims = j->JitEpoch();
+#ifndef MARIACHII_PUBLIC_BUILD
+                auto& pt = shader::GlobalPsoTelemetry();
+                pt.jit_warmed_blocks.store(j->WarmedBlocks(), std::memory_order_relaxed);
+                pt.jit_warmed_blocks_executed.store(j->WarmedBlocksExecuted(), std::memory_order_relaxed);
+#endif
             },
             jit_);
     }
@@ -541,31 +593,16 @@ bool Microkernel::Init(cpu::A64Jit* jit, uint8_t* fastmem_base, platform::VideoO
     ipc_.SetGuestClock([](void* ctx) -> uint64_t {
         const auto* k = static_cast<Microkernel*>(ctx);
         if (k->jit_ == nullptr) return platform::NowNs();
-        const uint64_t ticks = k->jit_->CurrentGuestTick();
-        const uint64_t hz = k->jit_->GuestCounterHz();
-        if (hz == cpu::A64Jit::kSwitch2CounterHz) {
-            return ticks * 32ull; // exact: 1e9 / 31,250,000 = 32 ns per tick
-        }
-        return static_cast<uint64_t>((static_cast<unsigned __int128>(ticks) * 1'000'000'000ull) / hz);
+        return TicksToNs(k->jit_->CurrentGuestTick(), k->jit_->GuestCounterHz());
     }, this);
     ipc_.SetGuestTickClock([](void* ctx) -> uint64_t {
         const auto* k = static_cast<Microkernel*>(ctx);
         if (k->jit_ == nullptr) {
-            return static_cast<uint64_t>((static_cast<unsigned __int128>(platform::NowNs()) *
-                                          cpu::A64Jit::kSwitch2CounterHz) /
-                                         1'000'000'000ull);
+            return NsToTicks(platform::NowNs(), cpu::A64Jit::kSwitch2CounterHz);
         }
         return k->jit_->CurrentGuestTick();
     }, this);
-    ipc_.SetEventSignaler([](void* ctx, uint32_t h) {
-        auto* self = static_cast<Microkernel*>(ctx);
-        if (h >= 0x50000u && h < 0x50000u + kMaxEvents) {
-            pthread_mutex_lock(&self->event_mtx_);
-            self->event_signaled_[h - 0x50000u].store(true, std::memory_order_release);
-            pthread_cond_broadcast(&self->event_cv_);
-            pthread_mutex_unlock(&self->event_mtx_);
-        }
-    }, this);
+    ipc_.SetEventSignaler(SignalIpcEvent, this);
     ipc_.SetEventClearer([](void* ctx, uint32_t h) {
         auto* self = static_cast<Microkernel*>(ctx);
         if (h >= 0x50000u && h < 0x50000u + kMaxEvents) {
@@ -636,6 +673,68 @@ bool Microkernel::ConfigureHeapOverride(uint64_t bytes) {
     guest_mem_->SetLazyFastmemRange(kHeapBaseVa, aligned, kHeapFirstUnit);
     heap_mapped_units_ = static_cast<size_t>(aligned / memory::kUnitSize);
     return true;
+}
+
+bool Microkernel::AccessibleLocked(uint64_t va, size_t n, uint32_t permission) const {
+    if (!va || !n || n > memory::kFastmemSize || va > memory::kFastmemSize - n) return false;
+    uint64_t cursor = va;
+    const uint64_t end = va + n;
+    const uint64_t heap_end = kHeapBaseVa + static_cast<uint64_t>(heap_mapped_units_) * memory::kUnitSize;
+    const bool heap_perm_ok = ((3u & permission) == permission);
+    if (heap_perm_ok && cursor >= kHeapBaseVa && cursor < heap_end) {
+        cursor = std::min(end, heap_end);
+    }
+    for (const auto& r : mem_regions_) {
+        if (cursor == end || r.base > cursor) break;
+        if ((r.perm & permission) == permission && r.base + r.size > cursor)
+            cursor = std::min(end, r.base + r.size);
+        if (heap_perm_ok && cursor >= kHeapBaseVa && cursor < heap_end)
+            cursor = std::min(end, heap_end);
+    }
+    if (cursor != end) return false;
+    for (uint64_t page = va; page < end; page = (page | 0xfff) + 1) {
+        uint64_t b = 0, s = 0;
+        uint32_t enc = 0;
+        QuerySpanLocked(mem_perm_spans_, page, &b, &s, &enc);
+        if (enc && ((enc - 1) & permission) != permission) return false;
+    }
+    return true;
+}
+
+bool Microkernel::ReadGuestBuffer(uint64_t va, void* dst, size_t n) {
+    pthread_mutex_lock(&mem_mtx_);
+    bool readable = AccessibleLocked(va, n, 1);
+    if (readable && guest_mem_) readable = guest_mem_->EnsureFastmemRangeResident(va, n);
+    if (readable) std::memcpy(dst, fastmem_base_ + va, n);
+    pthread_mutex_unlock(&mem_mtx_);
+    return readable;
+}
+
+// The guest closes its handle as soon as the service takes a copy.
+uint32_t Microkernel::CopyTransferMemory(uint32_t handle, size_t required) {
+    uint32_t copy = 0;
+    pthread_mutex_lock(&mem_mtx_);
+    for (const auto& source : tmem_entries_) {
+        if (!handle || source.handle != handle || source.size < required || (source.va & 0xfff)) continue;
+        if (!AccessibleLocked(source.va, required, 3)) break;
+        if (guest_mem_ && !guest_mem_->EnsureFastmemRangeResident(source.va, required)) break;
+        for (auto& entry : tmem_entries_) {
+            if (entry.handle) continue;
+            entry = source;
+            entry.handle = copy = next_tmem_handle_++ | 0x80000000u;
+            break;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&mem_mtx_);
+    return copy;
+}
+
+void Microkernel::ReleaseTransferMemory(uint32_t handle) {
+    if (!(handle & 0x80000000u)) return;
+    pthread_mutex_lock(&mem_mtx_);
+    for (auto& entry : tmem_entries_) if (entry.handle == handle) entry = {};
+    pthread_mutex_unlock(&mem_mtx_);
 }
 
 bool Microkernel::LookupTransferMemory(uint32_t handle, uint64_t* out_va, uint64_t* out_size) {
@@ -759,7 +858,17 @@ uint64_t Microkernel::MapManualLoadModule(uint64_t nro_addr, uint64_t nro_size, 
 
     pthread_mutex_lock(&mem_mtx_);
     ro_modules_.push_back({load_addr, nro_addr, nro_size, bss_addr, bss_size, text_sz, ro_sz, rw_sz});
+    const size_t nro_idx = ro_modules_.size();
     pthread_mutex_unlock(&mem_mtx_);
+#ifndef MARIACHII_PUBLIC_BUILD
+    {
+        char nro_name[32]{};
+        std::snprintf(nro_name, sizeof(nro_name), "nro_%zu", nro_idx);
+        platform::mcrash::RegisterModule(nro_name, load_addr, total_size, 0u, text_sz, ro_sz, rw_sz);
+    }
+#else
+    (void)nro_idx;
+#endif
 
     if (out_load_addr) *out_load_addr = load_addr;
     platform::Log("ldr:ro: MapManualLoadModule nro=0x%llx(0x%llx) bss=0x%llx(0x%llx) -> load=0x%llx (text=0x%x ro=0x%x rw=0x%x)",
@@ -810,6 +919,13 @@ void Microkernel::RequestStop() {
     stop_requested_.store(true, std::memory_order_release);
     pthread_cond_broadcast(&event_cv_);
     pthread_mutex_unlock(&event_mtx_);
+    pthread_mutex_lock(&pause_mtx_);
+    pause_requested_.store(false, std::memory_order_release);
+    pthread_cond_broadcast(&pause_cv_);
+    pthread_mutex_unlock(&pause_mtx_);
+    pthread_mutex_lock(&activity_mtx_);
+    pthread_cond_broadcast(&activity_cv_);
+    pthread_mutex_unlock(&activity_mtx_);
     pthread_mutex_lock(&rescue_mtx_);
     pthread_cond_signal(&rescue_cv_);
     pthread_mutex_unlock(&rescue_mtx_);
@@ -954,6 +1070,10 @@ bool Microkernel::EnsureFastmemRangeMappedLocked(uint64_t va, size_t size, bool 
             idx = (idx + 1) & kMask;
         }
         if (already) {
+            const size_t uid = static_cast<size_t>(tracked_unit_ids_[idx] & ~kTrackedAliasBit);
+            if (!guest_mem_->MapFastmemUnit(cur, uid)) {
+                return false;
+            }
             if (zero_if_already) {
                 std::memset(fastmem_base_ + seg_lo, 0, seg_len);
                 cpu::MarkGuestDirtyPages(ActiveDirtyPages(), seg_lo, seg_len);
@@ -993,7 +1113,9 @@ bool Microkernel::EnsureFastmemRangeMappedLocked(uint64_t va, size_t size, bool 
             return false;
         }
         if (!guest_mem_->EnsureWarm(unit_id) || !guest_mem_->MapFastmemUnit(cur, unit_id)) {
-            phys_free_units_[phys_free_count_++] = static_cast<uint32_t>(unit_id); // not mapped anywhere
+            if (phys_free_count_ < kPhysUnitCount) {
+                phys_free_units_[phys_free_count_++] = static_cast<uint32_t>(unit_id); // not mapped anywhere
+            }
             return false;
         }
         std::memset(fastmem_base_ + cur, 0, memory::kUnitSize); // fresh and reused units both start zeroed
@@ -1096,7 +1218,7 @@ bool Microkernel::MapLazyPhysicalRangeLocked(uint64_t va, size_t size, bool* out
             return false;
         }
     }
-    if (tracked_unit_count_ > 0 && num_units <= 4096u) {
+    if (tracked_unit_count_ > 0) {
         ReleaseFastmemRangeLocked(va, size);
     }
     size_t coalesce_idx = SIZE_MAX;
@@ -1647,6 +1769,11 @@ void Microkernel::QuerySpanLocked(const std::vector<GuestMemoryAttrSpan>& spans,
 void Microkernel::ApplyMemoryAttributeQueryLocked(uint64_t addr, uint64_t* base, uint64_t* size,
                                                   uint32_t* attr, uint32_t* perm) const {
     QuerySpanLocked(mem_attr_spans_, addr, base, size, attr);
+    if (!mem_svc80_spans_.empty()) {
+        uint32_t svc80 = 0u;
+        QuerySpanLocked(mem_svc80_spans_, addr, base, size, &svc80);
+        *attr |= (svc80 & 0x20u);
+    }
     uint32_t encoded = 0;
     QuerySpanLocked(mem_perm_spans_, addr, base, size, &encoded);
     if (encoded) *perm = encoded - 1u;
@@ -1887,7 +2014,10 @@ bool Microkernel::SpawnThread(GuestThreadHandle& handle, uint32_t core_id, uint6
     handle.state.x[0] = arg0;
     handle.state.x[1] = arg1;
     handle.state.tpidrro_el0 = tls_va;
+    return StartHostThread(handle);
+}
 
+bool Microkernel::StartHostThread(GuestThreadHandle& handle) {
     auto* ctx = new (std::nothrow) ThreadStartCtx{this, &handle};
     if (ctx == nullptr) {
         return false;
@@ -1999,6 +2129,7 @@ uint32_t Microkernel::ReapplyLiveGuestAffinities() {
 }
 
 void* Microkernel::GuestThreadEntry(void* raw) {
+    platform::ScopedSigAltStack sig_alt_stack;
     auto* ctx = static_cast<ThreadStartCtx*>(raw);
     Microkernel* self = ctx->kernel;
     GuestThreadHandle* h = ctx->handle;
@@ -2109,10 +2240,13 @@ int32_t Microkernel::FindLowestStarvedPrioLocked(const CoreSched& cs, int32_t mi
         const int32_t sp = cs.stack[cs.stack_depth - 1u].prio;
         if (sp > min_strict_below && sp < best) best = sp;
     }
-    for (int32_t i = min_strict_below + 1; i < 64; ++i) {
-        if (cs.prio_waiters[i] != 0u) {
-            if (i < best) best = i;
-            break;
+    if (min_strict_below < 63) {
+        const uint64_t above_mask = (min_strict_below < 0)
+                                        ? cs.prio_waiter_mask
+                                        : (cs.prio_waiter_mask & (~0ull << (min_strict_below + 1)));
+        if (above_mask != 0ull) {
+            const int32_t wp = static_cast<int32_t>(__builtin_ctzll(above_mask));
+            if (wp < best) best = wp;
         }
     }
     return best;
@@ -2121,13 +2255,11 @@ int32_t Microkernel::FindLowestStarvedPrioLocked(const CoreSched& cs, int32_t mi
 void Microkernel::SanitizeStarveRescueLocked(CoreSched& cs) const {
     if (cs.starve_rescue_budget == 0u) return;
     bool has_target = (cs.stack_depth > 0u && cs.stack[cs.stack_depth - 1u].prio >= cs.starve_rescue_min_prio);
-    if (!has_target) {
-        for (int32_t i = cs.starve_rescue_min_prio; i < 64; ++i) {
-            if (cs.prio_waiters[i] != 0u) {
-                has_target = true;
-                break;
-            }
-        }
+    if (!has_target && cs.starve_rescue_min_prio < 64) {
+        const uint64_t mask = (cs.starve_rescue_min_prio <= 0)
+                                  ? cs.prio_waiter_mask
+                                  : (cs.prio_waiter_mask & (~0ull << cs.starve_rescue_min_prio));
+        has_target = (mask != 0ull);
     }
     if (!has_target) {
         cs.starve_rescue_budget = 0u;
@@ -2152,16 +2284,34 @@ bool Microkernel::ShouldPreemptCoreLocked(uint32_t c) const {
         cs.prio_waiters[cs.max_active_prio] > 0u) {
         return true;
     }
-    // Horizon OS idle-core migration: if an equal-or-higher-priority thread is waiting on this core
-    // while the active thread is allowed to run on another currently-idle core, nudge the active
-    // thread to migrate off so pinned waiters (e.g. core-0 main) are never starved behind a
-    // multi-core worker while other cores sit idle.
+    // Horizon OS idle-core migration: if any runnable thread is waiting on this core
+    // while the active thread is allowed to run on another currently-idle core, migrate the
+    // active thread off so pinned waiters are never starved while other cores sit idle.
     const uint64_t alt_m = cs.active_alt_mask.load(std::memory_order_relaxed);
-    if (best <= cs.max_active_prio && alt_m != 0u &&
+    if (best < 64 && alt_m != 0u &&
         AnyCoreIdleInMask(alt_m)) {
         return true;
     }
     return false;
+}
+
+bool Microkernel::IsStateActivityPaused(const cpu::CpuState& state) const noexcept {
+    if (__builtin_expect(any_activity_paused_.load(std::memory_order_acquire) == 0u, 1)) {
+        return false;
+    }
+    const uint32_t slot = ThreadSlotForState(state);
+    return thread_activity_[slot].paused.load(std::memory_order_acquire);
+}
+
+void Microkernel::WaitWhileActivityPaused(uint32_t slot) {
+    if (slot > kMaxGuestThreads) return;
+    if (!thread_activity_[slot].paused.load(std::memory_order_acquire)) return;
+    pthread_mutex_lock(&activity_mtx_);
+    while (thread_activity_[slot].paused.load(std::memory_order_acquire) &&
+           !stop_requested_.load(std::memory_order_acquire)) {
+        pthread_cond_wait(&activity_cv_, &activity_mtx_);
+    }
+    pthread_mutex_unlock(&activity_mtx_);
 }
 
 pthread_cond_t* Microkernel::ThreadSchedCv(const cpu::CpuState& state) {
@@ -2225,10 +2375,12 @@ void Microkernel::NotifyMultiWaitersCoreIdle(uint32_t idle_core) {
     const uint64_t bit = 1ull << idle_core;
     for (uint32_t c = 0u; c < 6u; ++c) {
         if (c == idle_core) continue;
+        // Read read-mostly multi_wait_mask (Cacheline 3) and active_alt_mask (Cacheline 2)
+        // before touching Cacheline 1 (has_waiters) to minimize cross-CCX bus traffic.
         const bool multi_wait = (core_sched_[c].multi_wait_mask.load(std::memory_order_seq_cst) & bit) != 0u;
         const bool active_can_migrate =
-            core_sched_[c].has_waiters.load(std::memory_order_acquire) != 0u &&
-            (core_sched_[c].active_alt_mask.load(std::memory_order_acquire) & bit) != 0u;
+            (core_sched_[c].active_alt_mask.load(std::memory_order_acquire) & bit) != 0u &&
+            core_sched_[c].has_waiters.load(std::memory_order_acquire) != 0u;
         if (multi_wait || active_can_migrate) {
             pthread_mutex_lock(&core_sched_[c].mtx);
             if (multi_wait && core_sched_[c].waiter_count > 0u) {
@@ -2247,6 +2399,9 @@ void Microkernel::WakeCoresInMask(uint64_t core_mask) {
     for (uint32_t c = 0u; c < 6u; ++c) {
         if ((m & (1ull << c)) == 0u) continue;
         CoreSched& cs = core_sched_[c];
+        if (cs.has_waiters.load(std::memory_order_seq_cst) == 0u && cs.handoff_waiters == 0u) {
+            continue;
+        }
         pthread_mutex_lock(&cs.mtx);
         if (cs.waiter_count > 0u || cs.stack_depth > 0u || cs.handoff_waiters > 0u) {
             WakeCoreWaitersLocked(cs, /*wake_all=*/true);
@@ -2288,13 +2443,20 @@ void Microkernel::NotifyReadyHosts(uint32_t mask) {
     while (mask) {
         const uint32_t core = static_cast<uint32_t>(__builtin_ctz(mask));
         mask &= mask - 1u;
-        core_sched_[core].preempt_req.fetch_or(kHostWake, std::memory_order_release);
+        if ((core_sched_[core].preempt_req.load(std::memory_order_relaxed) & kHostWake) == 0u) {
+            core_sched_[core].preempt_req.fetch_or(kHostWake, std::memory_order_release);
+        }
     }
 }
 
 uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t prio, cpu::CpuState& state,
                                int32_t* out_prio) {
     cpu_trace::Span task(cpu_trace::Work::Schedule, core_id);
+    const uint32_t my_slot = ThreadSlotForState(state);
+    thread_activity_[my_slot].cpu_state.store(&state, std::memory_order_release);
+    if (__builtin_expect(any_activity_paused_.load(std::memory_order_acquire) != 0u, 0)) {
+        WaitWhileActivityPaused(my_slot);
+    }
     uint32_t target = core_id % 6u;
     uint64_t mask = core_mask & 0x3Fu;
     if (mask == 0u) mask = 1ull << target;
@@ -2335,11 +2497,17 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
         ++cs_ref.claim_gen;
         ++cs_ref.prio_served_gen[p];
         cs_ref.prio_starve_since_ns[p] = 0u;
+        cs_ref.starve_armed_mask &= ~(1ull << p);
         cs_ref.prio_starve_gen[p] = cs_ref.prio_served_gen[p];
         cs_ref.rr_expired_mask &= ~(1ull << p);
         if (p > cs_ref.max_active_prio) cs_ref.max_active_prio = p;
-        cs_ref.active_alt_mask.store(mask & ~(1ull << c), std::memory_order_release);
+        const uint64_t new_alt = mask & ~(1ull << c);
+        if (cs_ref.active_alt_mask.load(std::memory_order_relaxed) != new_alt) {
+            cs_ref.active_alt_mask.store(new_alt, std::memory_order_release);
+        }
         cs_ref.is_idle.store(0u, std::memory_order_seq_cst);
+        cs_ref.active_slot = my_slot;
+        thread_activity_[my_slot].on_core.store(true, std::memory_order_seq_cst);
         SetCorePreemptLocked(c, ShouldPreemptCoreLocked(c));
         cs_ref.has_waiters.store((cs_ref.waiter_count > 0u || cs_ref.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
         state.core_id = c;
@@ -2357,26 +2525,31 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
         return target;
     }
     // Horizon OS idle-core migration: if ideal core is busy and core_mask permits other cores,
-    // immediately claim an idle allowed core (or else wait on the core running the lowest-priority thread).
+    // immediately claim an idle allowed core (preferring same Zen 2 CCX to avoid cross-L3 bounces,
+    // else remote CCX), or else wait on the core running the lowest-priority thread.
     if ((mask & ~(1ull << target)) != 0u) {
         int32_t best_active_prio = cs->max_active_prio;
         uint32_t best_core = target;
+        const uint32_t target_ccx = sched::CoreCcx(target);
         pthread_mutex_unlock(&cs->mtx);
-        for (uint32_t k = 1u; k < 6u; ++k) {
-            const uint32_t alt = (target + k) % 6u;
-            if ((mask & (1ull << alt)) == 0u) continue;
-            CoreSched& ca = core_sched_[alt];
-            if (pthread_mutex_trylock(&ca.mtx) != 0) continue;
-            if (ca.active_cnt == 0u && ca.waiter_count == 0u && ca.stack_depth == 0u) {
-                claim_locked(ca, alt);
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            for (uint32_t k = 1u; k < 6u; ++k) {
+                const uint32_t alt = (target + k) % 6u;
+                if ((mask & (1ull << alt)) == 0u) continue;
+                if ((sched::CoreCcx(alt) == target_ccx) != (pass == 0u)) continue;
+                CoreSched& ca = core_sched_[alt];
+                if (pthread_mutex_trylock(&ca.mtx) != 0) continue;
+                if (ca.active_cnt == 0u && ca.waiter_count == 0u && ca.stack_depth == 0u) {
+                    claim_locked(ca, alt);
+                    pthread_mutex_unlock(&ca.mtx);
+                    return alt;
+                }
+                if (ca.max_active_prio > best_active_prio && ca.max_active_prio > p && ca.best_waiter_prio > p) {
+                    best_active_prio = ca.max_active_prio;
+                    best_core = alt;
+                }
                 pthread_mutex_unlock(&ca.mtx);
-                return alt;
             }
-            if (ca.max_active_prio > best_active_prio && ca.max_active_prio > p && ca.best_waiter_prio > p) {
-                best_active_prio = ca.max_active_prio;
-                best_core = alt;
-            }
-            pthread_mutex_unlock(&ca.mtx);
         }
         target = best_core;
         cs = &core_sched_[target];
@@ -2392,7 +2565,9 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
     wnode.cv = my_cv;
     auto register_waiter_locked = [&]() {
         ++cs->waiter_count;
-        ++cs->prio_waiters[p];
+        if (cs->prio_waiters[p]++ == 0u) {
+            cs->prio_waiter_mask |= (1ull << p);
+        }
         wnode.prev = cs->prio_tail[p];
         wnode.next = nullptr;
         if (cs->prio_tail[p] != nullptr) cs->prio_tail[p]->next = &wnode;
@@ -2400,7 +2575,7 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
         cs->prio_tail[p] = &wnode;
         if (p < cs->best_waiter_prio) cs->best_waiter_prio = p;
         cs->is_idle.store(0u, std::memory_order_seq_cst);
-        cs->has_waiters.store(1u, std::memory_order_release);
+        cs->has_waiters.store(1u, std::memory_order_seq_cst);
         if (alt_mask != 0u) {
             uint64_t nm = cs->multi_wait_mask.load(std::memory_order_relaxed);
             for (uint32_t a = 0u; a < 6u; ++a) {
@@ -2417,8 +2592,8 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
     };
     auto unregister_waiter_locked = [&]() {
         --cs->waiter_count;
-        --cs->prio_waiters[p];
-        if (cs->prio_waiters[p] == 0u) {
+        if (--cs->prio_waiters[p] == 0u) {
+            cs->prio_waiter_mask &= ~(1ull << p);
             cs->rr_expired_mask &= ~(1ull << p);
         }
         if (wnode.prev != nullptr) wnode.prev->next = wnode.next;
@@ -2441,11 +2616,9 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
         if (cs->waiter_count == 0) {
             cs->best_waiter_prio = 64;
         } else if (cs->prio_waiters[cs->best_waiter_prio] == 0) {
-            int32_t best = 64;
-            for (int32_t i = 0; i < 64; ++i) {
-                if (cs->prio_waiters[i] != 0) { best = i; break; }
-            }
-            cs->best_waiter_prio = best;
+            cs->best_waiter_prio = cs->prio_waiter_mask
+                                      ? static_cast<int32_t>(__builtin_ctzll(cs->prio_waiter_mask))
+                                      : 64;
         }
         SetCorePreemptLocked(target, ShouldPreemptCoreLocked(target));
         cs->has_waiters.store((cs->waiter_count > 0u || cs->stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
@@ -2455,6 +2628,46 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
     };
     if (is_blocked(*cs, nullptr)) {
         register_waiter_locked();
+        auto check_prio_update = [&](bool pre_wait_only) -> bool {
+            for (;;) {
+                int32_t np = p;
+                if (pre_wait_only) {
+                    const bool is_guest_slot =
+                        state.tpidrro_el0 >= kThreadTlsBaseVa &&
+                        state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull &&
+                        guest_threads_[static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12)].used;
+                    if (is_guest_slot) {
+                        const int32_t eff = CurrentThreadPriority(state);
+                        np = (eff < 0) ? 0 : ((eff > 63) ? 63 : eff);
+                    } else {
+                        const int32_t inh = __atomic_load_n(&main_thread_inherited_prio_, __ATOMIC_ACQUIRE);
+                        if (inh >= p) return false;
+                        np = (inh < 0) ? 0 : inh;
+                    }
+                } else {
+                    const int32_t eff = CurrentThreadPriority(state);
+                    np = (eff < 0) ? 0 : ((eff > 63) ? 63 : eff);
+                }
+                if (np == p) return false;
+                const int32_t old_best = cs->best_waiter_prio;
+                const bool was_head = (cs->prio_head[p] == &wnode);
+                unregister_waiter_locked();
+                p = np;
+                if (!is_blocked(*cs, nullptr)) {
+                    return true;
+                }
+                register_waiter_locked();
+                if ((cs->best_waiter_prio > old_best || was_head) && cs->active_cnt < CoreSched::kMaxActive &&
+                    (cs->waiter_count > 0u || cs->stack_depth > 0u || cs->handoff_waiters > 0u)) {
+                    WakeCoreWaitersLocked(*cs, /*wake_all=*/false);
+                }
+            }
+        };
+        if (check_prio_update(/*pre_wait_only=*/true)) {
+            claim_locked(*cs, target);
+            pthread_mutex_unlock(&cs->mtx);
+            return target;
+        }
         while (is_blocked(*cs, &wnode) && !stop_requested_.load(std::memory_order_acquire)) {
             if (alt_mask != 0u) {
                 bool any_alt_idle = false;
@@ -2477,17 +2690,21 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
                     if (became_idle) {
                         NotifyMultiWaitersCoreIdle(target);
                     }
-                    for (uint32_t k = 1u; k < 6u; ++k) {
-                        const uint32_t alt = (target + k) % 6u;
-                        if ((alt_mask & (1ull << alt)) == 0u) continue;
-                        CoreSched& ca = core_sched_[alt];
-                        if (pthread_mutex_trylock(&ca.mtx) != 0) continue;
-                        if (ca.active_cnt == 0u && ca.waiter_count == 0u && ca.stack_depth == 0u) {
-                            claim_locked(ca, alt);
+                    const uint32_t target_ccx = sched::CoreCcx(target);
+                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                        for (uint32_t k = 1u; k < 6u; ++k) {
+                            const uint32_t alt = (target + k) % 6u;
+                            if ((alt_mask & (1ull << alt)) == 0u) continue;
+                            if ((sched::CoreCcx(alt) == target_ccx) != (pass == 0u)) continue;
+                            CoreSched& ca = core_sched_[alt];
+                            if (pthread_mutex_trylock(&ca.mtx) != 0) continue;
+                            if (ca.active_cnt == 0u && ca.waiter_count == 0u && ca.stack_depth == 0u) {
+                                claim_locked(ca, alt);
+                                pthread_mutex_unlock(&ca.mtx);
+                                return alt;
+                            }
                             pthread_mutex_unlock(&ca.mtx);
-                            return alt;
                         }
-                        pthread_mutex_unlock(&ca.mtx);
                     }
                     pthread_mutex_lock(&cs->mtx);
                     if (!is_blocked(*cs, nullptr)) {
@@ -2529,17 +2746,21 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
                     alt_mask = mask & ~(1ull << target);
                     const int32_t eff_m = CurrentThreadPriority(state);
                     p = (eff_m < 0) ? 0 : ((eff_m > 63) ? 63 : eff_m);
-                    for (uint32_t k = 0u; k < 6u; ++k) {
-                        const uint32_t cand = (target + k) % 6u;
-                        if ((mask & (1ull << cand)) == 0u) continue;
-                        CoreSched& ca = core_sched_[cand];
-                        if (pthread_mutex_trylock(&ca.mtx) != 0) continue;
-                        if (ca.active_cnt == 0u && ca.waiter_count == 0u && ca.stack_depth == 0u) {
-                            claim_locked(ca, cand);
+                    const uint32_t target_ccx = sched::CoreCcx(target);
+                    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+                        for (uint32_t k = 0u; k < 6u; ++k) {
+                            const uint32_t cand = (target + k) % 6u;
+                            if ((mask & (1ull << cand)) == 0u) continue;
+                            if ((sched::CoreCcx(cand) == target_ccx) != (pass == 0u)) continue;
+                            CoreSched& ca = core_sched_[cand];
+                            if (pthread_mutex_trylock(&ca.mtx) != 0) continue;
+                            if (ca.active_cnt == 0u && ca.waiter_count == 0u && ca.stack_depth == 0u) {
+                                claim_locked(ca, cand);
+                                pthread_mutex_unlock(&ca.mtx);
+                                return cand;
+                            }
                             pthread_mutex_unlock(&ca.mtx);
-                            return cand;
                         }
-                        pthread_mutex_unlock(&ca.mtx);
                     }
                     cs = &core_sched_[target];
                     pthread_mutex_lock(&cs->mtx);
@@ -2552,23 +2773,10 @@ uint32_t Microkernel::LockCore(uint32_t core_id, uint64_t core_mask, int32_t pri
                     continue;
                 }
             }
-            const int32_t eff = CurrentThreadPriority(state);
-            const int32_t np = (eff < 0) ? 0 : ((eff > 63) ? 63 : eff);
-            if (np != p) {
-                const int32_t old_best = cs->best_waiter_prio;
-                const bool was_head = (cs->prio_head[p] == &wnode);
-                unregister_waiter_locked();
-                p = np;
-                if (!is_blocked(*cs, nullptr)) {
-                    claim_locked(*cs, target);
-                    pthread_mutex_unlock(&cs->mtx);
-                    return target;
-                }
-                register_waiter_locked();
-                if ((cs->best_waiter_prio > old_best || was_head) && cs->active_cnt < CoreSched::kMaxActive &&
-                    (cs->waiter_count > 0u || cs->stack_depth > 0u || cs->handoff_waiters > 0u)) {
-                    WakeCoreWaitersLocked(*cs, /*wake_all=*/false);
-                }
+            if (check_prio_update(/*pre_wait_only=*/false)) {
+                claim_locked(*cs, target);
+                pthread_mutex_unlock(&cs->mtx);
+                return target;
             }
         }
         unregister_waiter_locked();
@@ -2741,13 +2949,17 @@ void Microkernel::PulseTimeSliceQuantum() {
                     if (cs.prio_served_gen[pr] != cs.prio_starve_gen[pr] || cs.prio_starve_since_ns[pr] == 0u) {
                         cs.prio_starve_gen[pr] = cs.prio_served_gen[pr];
                         cs.prio_starve_since_ns[pr] = now_ns;
+                        cs.starve_armed_mask |= (1ull << pr);
                     } else if (now_ns - cs.prio_starve_since_ns[pr] >= 16'000'000ull &&
                                cs.prio_starve_since_ns[pr] < oldest_since_ns) {
                         oldest_since_ns = cs.prio_starve_since_ns[pr];
                         oldest_starved_p = pr;
                     }
-                } else {
+                } else if ((cs.starve_armed_mask & (1ull << pr)) != 0ull) {
                     cs.prio_starve_since_ns[pr] = 0u;
+                    cs.starve_armed_mask &= ~(1ull << pr);
+                    cs.prio_starve_gen[pr] = cs.prio_served_gen[pr];
+                } else {
                     cs.prio_starve_gen[pr] = cs.prio_served_gen[pr];
                 }
             }
@@ -2755,6 +2967,7 @@ void Microkernel::PulseTimeSliceQuantum() {
                 cs.starve_rescue_budget = 1u;
                 cs.starve_rescue_min_prio = oldest_starved_p;
                 cs.prio_starve_since_ns[oldest_starved_p] = now_ns;
+                cs.starve_armed_mask |= (1ull << oldest_starved_p);
                 cs.starve_grace_until_ns = 0u;
                 SetCorePreemptLocked(c, true);
                 WakeCoreWaitersLocked(cs, /*wake_all=*/false);
@@ -2802,11 +3015,15 @@ void Microkernel::PulseTimeSliceQuantum() {
             }
             if (cs.waiter_count > 0u || cs.stack_depth > 0u || cs.handoff_waiters > 0u) {
                 WakeCoreWaitersLocked(cs, /*wake_all=*/false);
-            } else {
-                for (int32_t pr = 0; pr < 64; ++pr) {
+            } else if (cs.starve_armed_mask != 0ull) {
+                uint64_t m = cs.starve_armed_mask;
+                while (m != 0ull) {
+                    const uint32_t pr = static_cast<uint32_t>(__builtin_ctzll(m));
+                    m &= m - 1ull;
                     cs.prio_starve_since_ns[pr] = 0u;
                     cs.prio_starve_gen[pr] = cs.prio_served_gen[pr];
                 }
+                cs.starve_armed_mask = 0ull;
             }
         }
         pthread_mutex_unlock(&cs.mtx);
@@ -2824,23 +3041,47 @@ void Microkernel::YieldPreempted(uint32_t core_id, int32_t& prio, cpu::CpuState&
         YieldSlice(core_id, prio, state, /*force_starve=*/true);
         return;
     }
-    if (cs.active_cnt < CoreSched::kMaxActive || cs.best_waiter_prio >= p || cs.stack_depth >= 64u) {
+    if (cs.active_cnt < CoreSched::kMaxActive) {
+        SetCorePreemptLocked(core_id, ShouldPreemptCoreLocked(core_id));
+        cs.has_waiters.store((cs.waiter_count > 0u || cs.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
+        pthread_mutex_unlock(&cs.mtx);
+        return;
+    }
+    if (cs.stack_depth > 0u && p >= cs.stack[cs.stack_depth - 1u].prio) {
+        pthread_mutex_unlock(&cs.mtx);
+        YieldSlice(core_id, prio, state, /*force_starve=*/false);
+        return;
+    }
+    if (cs.best_waiter_prio >= p || cs.stack_depth >= 64u) {
         SetCorePreemptLocked(core_id, ShouldPreemptCoreLocked(core_id));
         cs.has_waiters.store((cs.waiter_count > 0u || cs.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
         pthread_mutex_unlock(&cs.mtx);
         return;
     }
     const uint64_t saved_alt_mask = cs.active_alt_mask.load(std::memory_order_relaxed);
-    cs.active_alt_mask.store(0u, std::memory_order_release);
+    if (saved_alt_mask != 0u) {
+        cs.active_alt_mask.store(0u, std::memory_order_release);
+    }
     cs.starve_grace_until_ns = 0u;
+    const uint32_t my_slot = ThreadSlotForState(state);
+    if (cs.active_slot == my_slot) cs.active_slot = kMaxGuestThreads + 1u;
+    thread_activity_[my_slot].on_core.store(false, std::memory_order_seq_cst);
     pthread_cond_t* const my_cv = ThreadSchedCv(state);
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (cs.stack_depth > 0u && p >= cs.stack[cs.stack_depth - 1u].prio) {
+        platform::Log("kernel: INVARIANT VIOLATION CoreSched stack inversion c=%u p=%d top=%d depth=%u",
+                      core_id, p, cs.stack[cs.stack_depth - 1u].prio, cs.stack_depth);
+    }
+#endif
     cs.stack[cs.stack_depth++] = {&state, p, my_cv};
-    cs.has_waiters.store(1u, std::memory_order_release);
+    cs.has_waiters.store(1u, std::memory_order_seq_cst);
     if (cs.active_cnt > 0u) --cs.active_cnt;
     if (cs.active_prios[p] > 0u) --cs.active_prios[p];
     int32_t mp = -1;
-    for (int32_t i = 63; i >= 0; --i) {
-        if (cs.active_prios[i] != 0u) { mp = i; break; }
+    if (cs.active_cnt > 0u) {
+        for (int32_t i = 63; i >= 0; --i) {
+            if (cs.active_prios[i] != 0u) { mp = i; break; }
+        }
     }
     cs.max_active_prio = mp;
     SetCorePreemptLocked(core_id, false);
@@ -2913,9 +3154,14 @@ void Microkernel::YieldPreempted(uint32_t core_id, int32_t& prio, cpu::CpuState&
     ++cs.claim_gen;
     ++cs.prio_served_gen[p];
     cs.prio_starve_since_ns[p] = 0u;
+    cs.starve_armed_mask &= ~(1ull << p);
     cs.prio_starve_gen[p] = cs.prio_served_gen[p];
     if (p > cs.max_active_prio) cs.max_active_prio = p;
-    cs.active_alt_mask.store(saved_alt_mask, std::memory_order_release);
+    if (cs.active_alt_mask.load(std::memory_order_relaxed) != saved_alt_mask) {
+        cs.active_alt_mask.store(saved_alt_mask, std::memory_order_release);
+    }
+    cs.active_slot = my_slot;
+    thread_activity_[my_slot].on_core.store(true, std::memory_order_seq_cst);
     SetCorePreemptLocked(core_id, ShouldPreemptCoreLocked(core_id));
     cs.has_waiters.store((cs.waiter_count > 0u || cs.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
     if (cs.handoff_waiters > 0u) {
@@ -2940,7 +3186,8 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
     }
     const bool rescue_defer = (cs.starve_rescue_budget > 0u && p < cs.starve_rescue_min_prio);
     const bool rr_expired = ((cs.rr_expired_mask & (1ull << p)) != 0u && cs.prio_waiters[p] > 0u);
-    if (!rescue_defer && !rr_expired && cs.best_waiter_prio < p) {
+    if (!rescue_defer && !rr_expired && cs.best_waiter_prio < p &&
+        (cs.stack_depth == 0u || p < cs.stack[cs.stack_depth - 1u].prio)) {
         pthread_mutex_unlock(&cs.mtx);
         YieldPreempted(core_id, prio, state);
         return true;
@@ -2960,16 +3207,24 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
             cs.starve_rescue_budget = 1u;
             cs.starve_rescue_min_prio = starved_p;
             cs.prio_starve_since_ns[starved_p] = now_ns;
+            cs.starve_armed_mask |= (1ull << starved_p);
         }
     }
     state.excl_valid = 0;
-    cs.active_alt_mask.store(0u, std::memory_order_release);
+    if (cs.active_alt_mask.load(std::memory_order_relaxed) != 0u) {
+        cs.active_alt_mask.store(0u, std::memory_order_release);
+    }
+    const uint32_t my_slot = ThreadSlotForState(state);
+    if (cs.active_slot == my_slot) cs.active_slot = kMaxGuestThreads + 1u;
+    thread_activity_[my_slot].on_core.store(false, std::memory_order_seq_cst);
     cs.starve_grace_until_ns = 0u;
     if (cs.active_cnt > 0u) --cs.active_cnt;
     if (cs.active_prios[p] > 0u) --cs.active_prios[p];
     int32_t mp = -1;
-    for (int32_t i = 63; i >= 0; --i) {
-        if (cs.active_prios[i] != 0u) { mp = i; break; }
+    if (cs.active_cnt > 0u) {
+        for (int32_t i = 63; i >= 0; --i) {
+            if (cs.active_prios[i] != 0u) { mp = i; break; }
+        }
     }
     cs.max_active_prio = mp;
     SetCorePreemptLocked(core_id, false);
@@ -3000,7 +3255,9 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
     };
     auto reg_w = [&]() {
         ++cs.waiter_count;
-        ++cs.prio_waiters[p];
+        if (cs.prio_waiters[p]++ == 0u) {
+            cs.prio_waiter_mask |= (1ull << p);
+        }
         wnode.prev = cs.prio_tail[p];
         wnode.next = nullptr;
         if (cs.prio_tail[p] != nullptr) cs.prio_tail[p]->next = &wnode;
@@ -3008,15 +3265,15 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
         cs.prio_tail[p] = &wnode;
         if (p < cs.best_waiter_prio) cs.best_waiter_prio = p;
         cs.is_idle.store(0u, std::memory_order_seq_cst);
-        cs.has_waiters.store(1u, std::memory_order_release);
+        cs.has_waiters.store(1u, std::memory_order_seq_cst);
         if (ShouldPreemptCoreLocked(core_id)) {
             SetCorePreemptLocked(core_id, true);
         }
     };
     auto unreg_w = [&]() {
         --cs.waiter_count;
-        --cs.prio_waiters[p];
-        if (cs.prio_waiters[p] == 0u) {
+        if (--cs.prio_waiters[p] == 0u) {
+            cs.prio_waiter_mask &= ~(1ull << p);
             cs.rr_expired_mask &= ~(1ull << p);
         }
         if (wnode.prev != nullptr) wnode.prev->next = wnode.next;
@@ -3028,11 +3285,9 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
         if (cs.waiter_count == 0) {
             cs.best_waiter_prio = 64;
         } else if (cs.prio_waiters[cs.best_waiter_prio] == 0) {
-            int32_t best = 64;
-            for (int32_t i = 0; i < 64; ++i) {
-                if (cs.prio_waiters[i] != 0) { best = i; break; }
-            }
-            cs.best_waiter_prio = best;
+            cs.best_waiter_prio = cs.prio_waiter_mask
+                                      ? static_cast<int32_t>(__builtin_ctzll(cs.prio_waiter_mask))
+                                      : 64;
         }
         SetCorePreemptLocked(core_id, ShouldPreemptCoreLocked(core_id));
         cs.has_waiters.store((cs.waiter_count > 0u || cs.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
@@ -3043,13 +3298,27 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
         reg_w();
         bool is_reg = true;
         WakeCoreWaitersLocked(cs, /*wake_all=*/false);
-        while (is_blocked(&wnode) && !stop_requested_.load(std::memory_order_acquire)) {
-            const uint64_t wait_start = platform::NowNs();
-            MARIACHII_COND_WAIT(my_cv, &cs.mtx, "YieldSlice");
-            ipc_.RecordSchedulerWait(core_id, platform::NowNs() - wait_start);
-            const int32_t eff = CurrentThreadPriority(state);
-            const int32_t np = (eff < 0) ? 0 : ((eff > 63) ? 63 : eff);
-            if (np != p) {
+        auto sync_yield_prio = [&](bool pre_wait_only) {
+            while (is_reg) {
+                int32_t np = p;
+                if (pre_wait_only) {
+                    const bool is_guest_slot =
+                        state.tpidrro_el0 >= kThreadTlsBaseVa &&
+                        state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull &&
+                        guest_threads_[static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12)].used;
+                    if (is_guest_slot) {
+                        const int32_t eff = CurrentThreadPriority(state);
+                        np = (eff < 0) ? 0 : ((eff > 63) ? 63 : eff);
+                    } else {
+                        const int32_t inh = __atomic_load_n(&main_thread_inherited_prio_, __ATOMIC_ACQUIRE);
+                        if (inh >= p) break;
+                        np = (inh < 0) ? 0 : inh;
+                    }
+                } else {
+                    const int32_t eff = CurrentThreadPriority(state);
+                    np = (eff < 0) ? 0 : ((eff > 63) ? 63 : eff);
+                }
+                if (np == p) break;
                 const int32_t old_best = cs.best_waiter_prio;
                 const bool was_head = (cs.prio_head[p] == &wnode);
                 unreg_w();
@@ -3063,6 +3332,13 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
                     WakeCoreWaitersLocked(cs, /*wake_all=*/false);
                 }
             }
+        };
+        sync_yield_prio(/*pre_wait_only=*/true);
+        while (is_reg && is_blocked(&wnode) && !stop_requested_.load(std::memory_order_acquire)) {
+            const uint64_t wait_start = platform::NowNs();
+            MARIACHII_COND_WAIT(my_cv, &cs.mtx, "YieldSlice");
+            ipc_.RecordSchedulerWait(core_id, platform::NowNs() - wait_start);
+            sync_yield_prio(/*pre_wait_only=*/false);
         }
         if (is_reg) {
             unreg_w();
@@ -3080,6 +3356,7 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
     ++cs.claim_gen;
     ++cs.prio_served_gen[p];
     cs.prio_starve_since_ns[p] = 0u;
+    cs.starve_armed_mask &= ~(1ull << p);
     cs.prio_starve_gen[p] = cs.prio_served_gen[p];
     cs.rr_expired_mask &= ~(1ull << p);
     if (p > cs.max_active_prio) cs.max_active_prio = p;
@@ -3087,9 +3364,14 @@ bool Microkernel::YieldSlice(uint32_t core_id, int32_t& prio, cpu::CpuState& sta
         uint32_t dummy_ideal = core_id % 6u;
         uint64_t cmask = 1ull << dummy_ideal;
         CurrentThreadIdealAndMask(state, &dummy_ideal, &cmask);
-        cs.active_alt_mask.store((cmask & 0x3Fu) & ~(1ull << (core_id % 6u)), std::memory_order_release);
+        const uint64_t new_alt = (cmask & 0x3Fu) & ~(1ull << (core_id % 6u));
+        if (cs.active_alt_mask.load(std::memory_order_relaxed) != new_alt) {
+            cs.active_alt_mask.store(new_alt, std::memory_order_release);
+        }
     }
     cs.is_idle.store(0u, std::memory_order_seq_cst);
+    cs.active_slot = my_slot;
+    thread_activity_[my_slot].on_core.store(true, std::memory_order_seq_cst);
     SetCorePreemptLocked(core_id, ShouldPreemptCoreLocked(core_id));
     cs.has_waiters.store((cs.waiter_count > 0u || cs.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
     state.core_id = core_id & 7u;
@@ -3106,10 +3388,19 @@ void Microkernel::UnlockCore(uint32_t core_id, int32_t prio) {
     pthread_mutex_lock(&cs.mtx);
     if (cs.active_cnt > 0u) --cs.active_cnt;
     if (cs.active_prios[p] > 0u) --cs.active_prios[p];
-    cs.active_alt_mask.store(0u, std::memory_order_release);
+    if (cs.active_alt_mask.load(std::memory_order_relaxed) != 0u) {
+        cs.active_alt_mask.store(0u, std::memory_order_release);
+    }
+    const uint32_t prev_slot = cs.active_slot;
+    cs.active_slot = kMaxGuestThreads + 1u;
+    if (prev_slot <= kMaxGuestThreads) {
+        thread_activity_[prev_slot].on_core.store(false, std::memory_order_seq_cst);
+    }
     cs.starve_grace_until_ns = 0u;
     SanitizeStarveRescueLocked(cs);
-    if (p == cs.max_active_prio && cs.active_prios[p] == 0u) {
+    if (cs.active_cnt == 0u) {
+        cs.max_active_prio = -1;
+    } else if (p == cs.max_active_prio && cs.active_prios[p] == 0u) {
         int32_t mp = -1;
         for (int32_t i = p - 1; i >= 0; --i) {
             if (cs.active_prios[i] != 0u) { mp = i; break; }
@@ -3120,9 +3411,15 @@ void Microkernel::UnlockCore(uint32_t core_id, int32_t prio) {
     cs.has_waiters.store((cs.waiter_count > 0u || cs.stack_depth > 0u) ? 1u : 0u, std::memory_order_release);
     const bool became_idle = (cs.active_cnt == 0u && cs.waiter_count == 0u && cs.stack_depth == 0u);
     if (became_idle) {
-        for (int32_t pr = 0; pr < 64; ++pr) {
-            cs.prio_starve_since_ns[pr] = 0u;
-            cs.prio_starve_gen[pr] = cs.prio_served_gen[pr];
+        if (cs.starve_armed_mask != 0ull) {
+            uint64_t m = cs.starve_armed_mask;
+            while (m != 0ull) {
+                const uint32_t pr = static_cast<uint32_t>(__builtin_ctzll(m));
+                m &= m - 1ull;
+                cs.prio_starve_since_ns[pr] = 0u;
+                cs.prio_starve_gen[pr] = cs.prio_served_gen[pr];
+            }
+            cs.starve_armed_mask = 0ull;
         }
         cs.starve_rescue_budget = 0u;
         cs.starve_rescue_min_prio = 64;
@@ -3132,6 +3429,13 @@ void Microkernel::UnlockCore(uint32_t core_id, int32_t prio) {
         WakeCoreWaitersLocked(cs, /*wake_all=*/false);
     }
     pthread_mutex_unlock(&cs.mtx);
+    if (__builtin_expect(any_activity_paused_.load(std::memory_order_acquire) != 0u &&
+                         prev_slot <= kMaxGuestThreads &&
+                         thread_activity_[prev_slot].paused.load(std::memory_order_acquire), 0)) {
+        pthread_mutex_lock(&activity_mtx_);
+        pthread_cond_broadcast(&activity_cv_);
+        pthread_mutex_unlock(&activity_mtx_);
+    }
     if (became_idle) {
         NotifyMultiWaitersCoreIdle(core_id);
     }
@@ -3171,11 +3475,20 @@ void Microkernel::FreeThreadSlotLocked(uint32_t i) {
     t.hit_exit_svc = false;
     __atomic_store_n(&t.inherited_prio, 64, __ATOMIC_RELEASE);
     __atomic_store_n(&t.waiting_mutex_owner, 0u, __ATOMIC_RELEASE);
+    if (thread_activity_[i].paused.exchange(false, std::memory_order_acq_rel)) {
+        any_activity_paused_.fetch_sub(1u, std::memory_order_acq_rel);
+    }
+    thread_activity_[i].on_core.store(false, std::memory_order_release);
+    thread_activity_[i].cpu_state.store(nullptr, std::memory_order_release);
 }
 
 bool Microkernel::FastSvcCallback(cpu::CpuState* state, uint32_t svc_num, void* user) {
     auto* self = static_cast<Microkernel*>(user);
     if (__builtin_expect(self->stop_requested_.load(std::memory_order_acquire), 0)) {
+        return false;
+    }
+    if (__builtin_expect(self->any_activity_paused_.load(std::memory_order_acquire) != 0u, 0) &&
+        self->IsStateActivityPaused(*state)) {
         return false;
     }
     const uint32_t c = state->core_id & 7u;
@@ -3227,35 +3540,42 @@ bool Microkernel::TryHandleFastSvc(cpu::CpuState& state, uint32_t cur_core) {
     case kSvcGetSystemTick: {
         cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
         const uint64_t hz = jit_ ? jit_->GuestCounterHz() : cpu::A64Jit::kSwitch2CounterHz;
-        state.x[0] = jit_ ? jit_->CurrentGuestTick()
-                          : static_cast<uint64_t>((static_cast<unsigned __int128>(platform::NowNs()) * hz) / 1'000'000'000ull);
+        state.x[0] = jit_ ? jit_->CurrentGuestTick() : NsToTicks(platform::NowNs(), hz);
         return true;
     }
-    case kSvcClearEvent:
-    case kSvcResetSignal: {
+    case kSvcClearEvent: {
         cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
         const uint32_t h = static_cast<uint32_t>(state.x[0]);
         if (h >= 0x50000u && h < 0x50000u + kMaxEvents) {
             event_signaled_[h - 0x50000u].store(false, std::memory_order_release);
+            state.x[0] = kResultSuccess;
+        } else {
+            state.x[0] = kResultInvalidHandle;
         }
-        state.x[0] = kResultSuccess;
+        return true;
+    }
+    case kSvcResetSignal: {
+        cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+        const uint32_t h = static_cast<uint32_t>(state.x[0]);
+        if (h >= 0x50000u && h < 0x50000u + kMaxEvents) {
+            const bool was_signaled =
+                event_signaled_[h - 0x50000u].exchange(false, std::memory_order_acq_rel);
+            state.x[0] = was_signaled ? kResultSuccess : kResultInvalidState;
+        } else if (h == 0xFFFF8001u) {
+            state.x[0] = kResultInvalidState;
+        } else {
+            state.x[0] = kResultInvalidHandle;
+        }
+        return true;
+    }
+    case kSvcGetProcessId: {
+        cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+        HandleGetProcessIdSvc(state);
         return true;
     }
     case kSvcGetThreadId: {
         cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
-        const uint32_t h = static_cast<uint32_t>(state.x[1]);
-        state.x[0] = kResultSuccess;
-        if (h == 0xFFFF8000u || h == 0xFFFF8001u || h == 0x00028001u) {
-            if (state.tpidrro_el0 >= kThreadTlsBaseVa &&
-                state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull) {
-                const size_t slot = static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12);
-                state.x[1] = 0x30000ull | (static_cast<uint64_t>(guest_threads_[slot].gen) << 8) | slot;
-            } else {
-                state.x[1] = 1ull;
-            }
-        } else {
-            state.x[1] = static_cast<uint64_t>(h);
-        }
+        HandleGetThreadIdSvc(state);
         return true;
     }
     case kSvcArbitrateLock: {
@@ -3281,10 +3601,24 @@ bool Microkernel::TryHandleFastSvc(cpu::CpuState& state, uint32_t cur_core) {
     case kSvcWaitForAddress: {
         const uint64_t addr = state.x[0];
         const uint32_t arb_type = static_cast<uint32_t>(state.x[1]);
+        if ((addr & 3ull) != 0ull || addr == 0ull || addr + 3ull >= memory::kFastmemSize) {
+            cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+            state.x[0] = kResultInvalidAddress;
+            return true;
+        }
+        if (arb_type > kArbWaitIfEqual64) {
+            cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+            state.x[0] = kResultInvalidEnumValue;
+            return true;
+        }
+        if (arb_type == kArbWaitIfEqual64 && ((addr & 7ull) != 0ull || addr + 7ull >= memory::kFastmemSize)) {
+            cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+            state.x[0] = kResultInvalidAddress;
+            return true;
+        }
         const int64_t timeout_ns = static_cast<int64_t>(state.x[3]);
         const bool can_spin = (timeout_ns != 0 && !HasCoreWaiters(cur_core) && !CorePreemptRequested(cur_core));
         if (arb_type == kArbWaitIfEqual64) {
-            if ((addr & 7ull) != 0) return false;
             const int64_t val64 = static_cast<int64_t>(state.x[2]);
             auto* dword = reinterpret_cast<std::atomic<int64_t>*>(fastmem_base_ + addr);
             const uint32_t spins = can_spin ? 24u : 1u;
@@ -3364,34 +3698,43 @@ bool Microkernel::TryHandleFastSvc(cpu::CpuState& state, uint32_t cur_core) {
         const uint64_t handles_va = state.x[1];
         const uint32_t count = static_cast<uint32_t>(state.x[2]);
         const int64_t timeout_ns = static_cast<int64_t>(state.x[3]);
+        if (count > 64u) {
+            cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+            state.x[0] = kResultOutOfRange;
+            return true;
+        }
         if (count == 0u || handles_va == 0ull) {
             if (timeout_ns == 0) {
                 cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
                 state.x[0] = kResultTimedOut;
-                state.x[1] = 0;
                 return true;
             }
             return false;
         }
-        if (count > 64u || handles_va < 0x100000ull || handles_va + count * 4ull > memory::kFastmemSize) {
+        if (handles_va < 0x100000ull || handles_va + count * 4ull > memory::kFastmemSize) {
             return false;
         }
         const auto* handles = reinterpret_cast<const uint32_t*>(fastmem_base_ + handles_va);
         bool all_known = true;
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t hi = handles[i];
-            if (hi >= 0x50000u && hi < 0x50000u + kMaxEvents) {
+            if (hi == 0u) {
+                cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
+                state.x[0] = kResultInvalidHandle;
+                return true;
+            } else if (hi >= 0x50000u && hi < 0x50000u + kMaxEvents) {
                 if (event_signaled_[hi - 0x50000u].load(std::memory_order_acquire)) {
                     cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
                     state.x[0] = kResultSuccess;
                     state.x[1] = i;
                     return true;
                 }
+            } else if (hi == 0xFFFF8000u || hi == 0x00028001u) {
+                // Running current/main thread handle is valid and unsignaled.
             } else if (IsThreadHandle(hi)) {
                 if (DecodeThreadHandle(hi) < 0) {
                     cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
                     state.x[0] = kResultInvalidHandle;
-                    state.x[1] = 0;
                     return true;
                 }
                 if (ThreadHandleSignaled(hi)) {
@@ -3407,7 +3750,6 @@ bool Microkernel::TryHandleFastSvc(cpu::CpuState& state, uint32_t cur_core) {
         if (all_known && timeout_ns == 0) {
             cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
             state.x[0] = kResultTimedOut;
-            state.x[1] = 0;
             return true;
         }
         return false;
@@ -3449,52 +3791,160 @@ bool Microkernel::TryHandleFastSvc(cpu::CpuState& state, uint32_t cur_core) {
         return true;
     }
     case kSvcGetInfo: {
-        const uint32_t info_type = static_cast<uint32_t>(state.x[1]);
-        const uint64_t sub_id = state.x[3];
-        uint64_t val = 0;
-        switch (info_type) {
-        case 0: val = 0x3Fu; break;
-        case 1: val = 0x0000FFFFFFFFFFFFull; break;
-        case 2: val = kAliasBaseVa; break;
-        case 3: val = kAliasRegionSize; break;
-        case 4: val = kHeapBaseVa; break;
-        case 5: val = kHeapRegionSize; break;
-        case 6: val = guest_total_mem_; break;
-        case 7: {
-            const uint64_t used = (heap_mapped_units_ + lazy_phys_mapped_units_) * memory::kUnitSize;
-            val = (used < guest_total_mem_) ? used : guest_total_mem_;
-            break;
-        }
-        case 8: case 9: case 10: case 17: case 28: case 31: case 32: val = 0; break;
-        case 11: val = 0x9e3779b97f4a7c15ull ^ (sub_id * 0x100000001b3ull) ^ state.pc; break;
-        case 12: val = 0x08000000ull; break;
-        case 13: val = 0x3800000000ull; break;
-        case 14: val = kStackRegionVa; break;
-        case 15: val = kStackRegionSize; break;
-        case 16: val = system_resource_size_; break;
-        case 18: val = program_id_; break;
-        case 20: val = kUserExceptionCtxVa; break;
-        case 21: val = (guest_total_mem_ > system_resource_size_) ? (guest_total_mem_ - system_resource_size_) : 0ull; break;
-        case 22: {
-            const uint64_t used = (heap_mapped_units_ + lazy_phys_mapped_units_) * memory::kUnitSize;
-            val = (used < guest_total_mem_) ? used : guest_total_mem_;
-            break;
-        }
-        case 23: case 26: val = 1; break;
-        case 24: val = 96; break;
-        case 29: val = kAliasBaseVa + kAliasRegionSize / 2; break;
-        case 30: val = kAliasRegionSize / 2; break;
-        case 33: val = 0x1000ull; break;
-        default: val = 0; break;
-        }
         cs_stat.svc_total.fetch_add(1, std::memory_order_relaxed);
-        state.x[0] = kResultSuccess;
-        state.x[1] = val;
+        HandleGetInfoSvc(state, false);
         return true;
     }
     default:
         return false;
     }
+}
+
+void Microkernel::HandleGetProcessIdSvc(cpu::CpuState& state) const {
+    const uint32_t h = static_cast<uint32_t>(state.x[1]);
+    if (h == 0xFFFF8001u || h == 0xFFFF8000u || h == 0x00028001u || DecodeThreadHandle(h) >= 0) {
+        state.x[0] = kResultSuccess;
+        state.x[1] = 0x50ull;
+        return;
+    }
+    state.x[0] = kResultInvalidHandle;
+}
+
+void Microkernel::HandleGetThreadIdSvc(cpu::CpuState& state) const {
+    const uint32_t h = static_cast<uint32_t>(state.x[1]);
+    if (h == 0xFFFF8000u) {
+        state.x[0] = kResultSuccess;
+        if (state.tpidrro_el0 >= kThreadTlsBaseVa &&
+            state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull) {
+            const size_t slot = static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12);
+            state.x[1] = 0x30000ull | (static_cast<uint64_t>(guest_threads_[slot].gen) << 8) | slot;
+        } else {
+            state.x[1] = 1ull;
+        }
+        return;
+    }
+    if (h == 0x00028001u) {
+        state.x[0] = kResultSuccess;
+        state.x[1] = 1ull;
+        return;
+    }
+    if (DecodeThreadHandle(h) >= 0) {
+        state.x[0] = kResultSuccess;
+        state.x[1] = static_cast<uint64_t>(h);
+        return;
+    }
+    state.x[0] = kResultInvalidHandle;
+}
+
+void Microkernel::HandleGetInfoSvc(cpu::CpuState& state, bool log_mem) const {
+    const uint32_t info_type = static_cast<uint32_t>(state.x[1]);
+    const uint32_t handle = static_cast<uint32_t>(state.x[2]);
+    const uint64_t sub_id = state.x[3];
+    if (info_type == 19u || info_type >= 39u) {
+        state.x[0] = kResultInvalidEnumValue;
+        return;
+    }
+    const bool is_sys = (info_type == 8u || info_type == 9u || info_type == 10u ||
+                         info_type == 11u || info_type == 35u);
+    if (is_sys) {
+        if (handle != 0u) {
+            state.x[0] = kResultInvalidHandle;
+            return;
+        }
+        if ((info_type == 11u && sub_id >= 4ull) || (info_type != 11u && sub_id != 0ull)) {
+            state.x[0] = kResultInvalidCombination;
+            return;
+        }
+    } else if (info_type == 25u || info_type == 27u || info_type == 34u) {
+        if ((info_type == 27u || info_type == 34u) && sub_id != 0ull) {
+            state.x[0] = kResultInvalidCombination;
+            return;
+        }
+        if (handle != 0xFFFF8000u && handle != 0x00028001u && DecodeThreadHandle(handle) < 0) {
+            state.x[0] = kResultInvalidHandle;
+            return;
+        }
+        if (sub_id != 0ull) {
+            state.x[0] = kResultInvalidCombination;
+            return;
+        }
+    } else if (info_type == 26u) {
+        if (handle == 0u) {
+            state.x[0] = kResultInvalidCombination;
+            return;
+        }
+        if (handle != 0xFFFF8000u && handle != 0x00028001u && DecodeThreadHandle(handle) < 0) {
+            state.x[0] = kResultInvalidHandle;
+            return;
+        }
+    } else {
+        if (sub_id != 0ull) {
+            state.x[0] = kResultInvalidCombination;
+            return;
+        }
+        if (handle != 0xFFFF8001u) {
+            state.x[0] = kResultInvalidHandle;
+            return;
+        }
+    }
+    uint64_t val = 0;
+    switch (info_type) {
+    case 0: val = 0x3Fu; break;
+    case 1: val = 0x0FFFFFFFF0000000ull; break;
+    case 2: val = kAliasBaseVa; break;
+    case 3: val = kAliasRegionSize; break;
+    case 4: val = kHeapBaseVa; break;
+    case 5: val = kHeapRegionSize; break;
+    case 6: val = guest_total_mem_; break;
+    case 7: {
+        const uint64_t used = (heap_mapped_units_ + lazy_phys_mapped_units_) * memory::kUnitSize;
+        val = (used < guest_total_mem_) ? used : guest_total_mem_;
+        break;
+    }
+    case 9:
+        // InfoType_ResourceLimit: return a closable pseudo-handle matching Horizon OS semantics.
+        val = 0x00028009ull;
+        break;
+    case 8: case 10: case 17: case 28: case 35: case 37: case 38:
+        val = 0;
+        break;
+    case 31: val = 0x06000000ull; break;
+    case 32: val = 0x01300000ull; break;
+    case 11: val = 0x9e3779b97f4a7c15ull ^ (sub_id * 0x100000001b3ull) ^ state.pc; break;
+    case 12: val = 0x08000000ull; break;
+    case 13: val = 0x3800000000ull; break;
+    case 14: val = kStackRegionVa; break;
+    case 15: val = kStackRegionSize; break;
+    case 16: val = system_resource_size_; break;
+    case 18: val = program_id_; break;
+    case 20: val = kUserExceptionCtxVa; break;
+    case 21: val = (guest_total_mem_ > system_resource_size_) ? (guest_total_mem_ - system_resource_size_) : 0ull; break;
+    case 22: {
+        const uint64_t used = (heap_mapped_units_ + lazy_phys_mapped_units_) * memory::kUnitSize;
+        val = (used < guest_total_mem_) ? used : guest_total_mem_;
+        break;
+    }
+    case 23: case 26: val = 1; break;
+    case 24: val = 96; break;
+    case 29: val = is_nro_ ? 0ull : (kAliasBaseVa + kAliasRegionSize / 2); break;
+    case 30: val = is_nro_ ? 0ull : (kAliasRegionSize / 2); break;
+    case 33: val = 0x1000ull; break;
+    case 36: val = 0x8000000000ull; break;
+    default: val = 0; break;
+    }
+    if (log_mem && (info_type == 6 || info_type == 7 || info_type == 16 || info_type == 17 ||
+                    info_type == 21 || info_type == 22 || (info_type >= 29 && info_type <= 33))) {
+        static uint32_t s_gi_logs = 0;
+        if (s_gi_logs < 32u) {
+            ++s_gi_logs;
+            platform::Log("kernel: GetInfo(type=%u sub=%llu) -> 0x%llx (%.1f MiB)",
+                          info_type, static_cast<unsigned long long>(sub_id),
+                          static_cast<unsigned long long>(val),
+                          static_cast<double>(val) / (1024.0 * 1024.0));
+        }
+    }
+    state.x[0] = kResultSuccess;
+    state.x[1] = val;
 }
 
 uint16_t Microkernel::ReadTlsDisableCount(const cpu::CpuState& state) const {
@@ -3534,7 +3984,7 @@ bool Microkernel::TryHandleYieldSvc(cpu::CpuState& state, uint32_t& cur_core, in
             state.excl_valid = 0;
             UnlockCore(cur_core, cur_prio);
             cur_prio = CurrentThreadPriority(state);
-            cur_core = LockCore(evicted ? ideal : ((cur_core + 1u) % 6u), cmask, cur_prio, state, &cur_prio);
+            cur_core = LockCore(evicted ? ideal : sched::NextCoreCcxAware(cur_core, cmask), cmask, cur_prio, state, &cur_prio);
             if (out_yielded != nullptr) *out_yielded = true;
             return true;
         }
@@ -3561,7 +4011,7 @@ bool Microkernel::TryHandleYieldSvc(cpu::CpuState& state, uint32_t& cur_core, in
         state.excl_valid = 0;
         UnlockCore(cur_core, cur_prio);
         cur_prio = CurrentThreadPriority(state);
-        cur_core = LockCore((cur_core + 1u) % 6u, cmask, cur_prio, state, &cur_prio);
+        cur_core = LockCore(sched::NextCoreCcxAware(cur_core, cmask), cmask, cur_prio, state, &cur_prio);
         if (out_yielded != nullptr) *out_yielded = true;
         return true;
     }
@@ -3571,6 +4021,11 @@ bool Microkernel::TryHandleYieldSvc(cpu::CpuState& state, uint32_t& cur_core, in
 }
 
 cpu::HaltReason Microkernel::RunGuestBatch(cpu::CpuState& state) {
+    if (__builtin_expect(Pausing(), false)) return cpu::HaltReason::Park;
+    if (__builtin_expect(any_activity_paused_.load(std::memory_order_acquire) != 0u, 0) &&
+        IsStateActivityPaused(state)) {
+        return cpu::HaltReason::Park;
+    }
     auto& cs = core_sched_[state.core_id & 7u];
     if (cs.ready_priorities.load(std::memory_order_relaxed)) {
         const auto ready = cs.ready_priorities.exchange(0, std::memory_order_acquire);
@@ -3606,10 +4061,16 @@ cpu::HaltReason Microkernel::RunGuestBatch(cpu::CpuState& state) {
         task.Finish();
         sched_yield();
     }
+    if (__builtin_expect(any_activity_paused_.load(std::memory_order_acquire) != 0u, 0) &&
+        IsStateActivityPaused(state) &&
+        (halt == cpu::HaltReason::SliceDone || halt == cpu::HaltReason::UncompiledBranch)) {
+        return cpu::HaltReason::Park;
+    }
     return halt;
 }
 
 cpu::HaltReason Microkernel::RunGuestThread(cpu::CpuState& state) {
+    if (loaded_waits_) ContinueLoadedWait(state);
     struct MainThreadRegGuard {
         Microkernel* k = nullptr;
         bool registered = false;
@@ -3708,7 +4169,7 @@ cpu::HaltReason Microkernel::RunGuestThread(cpu::CpuState& state) {
                             state.excl_valid = 0;
                             UnlockCore(c, prio);
                             prio = CurrentThreadPriority(state);
-                            c = LockCore(evicted ? ideal : ((c + 1u) % 6u), cmask, prio, state, &prio);
+                            c = LockCore(evicted ? ideal : sched::NextCoreCcxAware(c, cmask), cmask, prio, state, &prio);
                         } else {
                             YieldSlice(c, prio, state, false);
                         }
@@ -3717,7 +4178,16 @@ cpu::HaltReason Microkernel::RunGuestThread(cpu::CpuState& state) {
                     if (++fast_svcs_with_waiters >= 512u) {
                         if (!defer_for_user_critical_section()) {
                             fast_svcs_with_waiters = 0;
-                            YieldSlice(c, prio, state, false);
+                            CurrentThreadIdealAndMask(state, &ideal, &cmask);
+                            const uint64_t alt_m = (cmask & 0x3Fu) & ~(1ull << (c % 6u));
+                            if (alt_m != 0u && AnyCoreIdleInMask(alt_m)) {
+                                state.excl_valid = 0;
+                                UnlockCore(c, prio);
+                                prio = CurrentThreadPriority(state);
+                                c = LockCore(sched::NextCoreCcxAware(c, cmask), cmask, prio, state, &prio);
+                            } else {
+                                YieldSlice(c, prio, state, false);
+                            }
                         }
                     }
                 } else {
@@ -3737,7 +4207,7 @@ cpu::HaltReason Microkernel::RunGuestThread(cpu::CpuState& state) {
                         state.excl_valid = 0;
                         UnlockCore(c, prio);
                         prio = CurrentThreadPriority(state);
-                        c = LockCore(evicted ? ideal : ((c + 1u) % 6u), cmask, prio, state, &prio);
+                        c = LockCore(evicted ? ideal : sched::NextCoreCcxAware(c, cmask), cmask, prio, state, &prio);
                     } else {
                         YieldSlice(c, prio, state, false);
                     }
@@ -3762,12 +4232,13 @@ cpu::HaltReason Microkernel::RunGuestThread(cpu::CpuState& state) {
                     reason = RunGuestBatch(state);
                     continue;
                 }
-                if (evicted || (CorePreemptRequested(c) && (cmask & ~(1ull << c)) != 0u)) {
+                const uint64_t alt_m = (cmask & 0x3Fu) & ~(1ull << (c % 6u));
+                if (evicted || (alt_m != 0u && (CorePreemptRequested(c) || (has_waiters && AnyCoreIdleInMask(alt_m))))) {
                     consec_slices = 0;
                     state.excl_valid = 0;
                     UnlockCore(c, prio);
                     prio = CurrentThreadPriority(state);
-                    c = LockCore(evicted ? ideal : ((c + 1u) % 6u), cmask, prio, state, &prio);
+                    c = LockCore(evicted ? ideal : sched::NextCoreCcxAware(c, cmask), cmask, prio, state, &prio);
                 } else if (has_waiters || CorePreemptRequested(c)) {
                     if (YieldSlice(c, prio, state, is_spin_hint || consec_slices >= 4u)) {
                         consec_slices = 0;
@@ -3780,6 +4251,10 @@ cpu::HaltReason Microkernel::RunGuestThread(cpu::CpuState& state) {
         }
         state.excl_valid = 0;
         UnlockCore(c, prio);
+        if (reason == cpu::HaltReason::Park) {
+            ParkDispatcher(state);
+            continue;
+        }
         if (reason == cpu::HaltReason::Svc) {
             if (!HandleSvc(state)) {
                 return cpu::HaltReason::Return;
@@ -3806,6 +4281,33 @@ void Microkernel::RegisterMemoryRegion(uint64_t base, uint64_t size, uint32_t ty
 
 bool Microkernel::HandleSvc(cpu::CpuState& state) {
     cpu_trace::Span task(cpu_trace::Work::Service, state.svc_num);
+#ifndef MARIACHII_PUBLIC_BUILD
+    uint32_t mcrash_th = 0x00028001u;
+    if (state.tpidrro_el0 >= kThreadTlsBaseVa &&
+        state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull) {
+        const size_t tslot = static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12);
+        mcrash_th = 0x30000u | (static_cast<uint32_t>(guest_threads_[tslot].gen) << 8) | static_cast<uint32_t>(tslot);
+    }
+    struct SvcMcrashGuard {
+        const cpu::CpuState& st;
+        uint32_t svc_num;
+        uint32_t core_id;
+        uint32_t th;
+        uint64_t in_args[4];
+        bool active;
+        ~SvcMcrashGuard() {
+            if (!active) return;
+            const uint64_t out_args[2] = {st.x[1], st.x[2]};
+            platform::mcrash::RecordSvcIpc(
+                platform::mcrash::RecordKind::Svc, core_id, th, svc_num, 0u,
+                static_cast<uint32_t>(st.x[0]), 0u, in_args, out_args, nullptr);
+        }
+    } mcrash_svc_guard{
+        state, state.svc_num, state.core_id, mcrash_th,
+        {state.x[0], state.x[1], state.x[2], state.x[3]},
+        state.svc_num != kSvcSendSyncRequest && state.svc_num != kSvcSendSyncRequestWithUserBuffer
+    };
+#endif
     const uint64_t n = core_stats_[state.core_id & 7u].svc_total.fetch_add(1, std::memory_order_relaxed);
     if (state.core_id != 0 && n < 256) {
         platform::Log("kernel[core %u]: SVC 0x%02x at pc=0x%llx | x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx",
@@ -3819,6 +4321,11 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         const size_t req_units = static_cast<size_t>((req_bytes + memory::kUnitSize - 1) / memory::kUnitSize);
         const bool ok = (guest_mem_ != nullptr) && (req_bytes <= kHeapRegionSize);
         if (ok) {
+            if (req_units < heap_mapped_units_) {
+                const uint64_t keep_bytes = static_cast<uint64_t>(req_units) * memory::kUnitSize;
+                const uint64_t old_bytes = static_cast<uint64_t>(heap_mapped_units_) * memory::kUnitSize;
+                ipc_.OnCpuMemoryUnmap(kHeapBaseVa + keep_bytes, old_bytes - keep_bytes);
+            }
             guest_mem_->SetLazyFastmemRange(kHeapBaseVa, req_bytes, kHeapFirstUnit);
             heap_mapped_units_ = req_units;
             platform::Log("kernel: SetHeapSize(%.1f MiB) -> 0x%llx (lazy touch-on-demand)",
@@ -3833,7 +4340,15 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
     case kSvcSetMemoryPermission: {
         const uint64_t addr = state.x[0], size = state.x[1];
         const uint32_t perm = static_cast<uint32_t>(state.x[2]);
-        if (((addr | size) & 0xfffull) || addr + size <= addr || (perm != 0 && perm != 1 && perm != 3)) {
+        if ((addr & 0xfffull) != 0ull) {
+            state.x[0] = kResultInvalidAddress;
+            return true;
+        }
+        if (size == 0ull || (size & 0xfffull) != 0ull || addr + size <= addr) {
+            state.x[0] = kResultInvalidSize;
+            return true;
+        }
+        if (perm != 0 && perm != 1 && perm != 3) {
             state.x[0] = kResultInvalidState;
             return true;
         }
@@ -3861,7 +4376,15 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         const uint64_t sz = state.x[1];
         const uint32_t mask = static_cast<uint32_t>(state.x[2]);
         const uint32_t val = static_cast<uint32_t>(state.x[3]);
-        if (sz > 0 && addr + sz > addr && ((addr | sz) & 0xFFFull) == 0ull && mask != 0u) {
+        if ((addr & 0xFFFull) != 0ull) {
+            state.x[0] = kResultInvalidAddress;
+            return true;
+        }
+        if (sz == 0ull || (sz & 0xFFFull) != 0ull || addr + sz <= addr) {
+            state.x[0] = kResultInvalidSize;
+            return true;
+        }
+        if (mask != 0u) {
             pthread_mutex_lock(&mem_mtx_);
             UpdateSpanLocked(mem_attr_spans_, addr, sz, mask, val);
             has_mem_meta_spans_.store(
@@ -3900,7 +4423,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                     platform::Log("kernel: MapMemory FAIL | mem_regions_ full (%zu)", kMaxMemRegions);
                 }
             }
-            state.x[0] = kResultInvalidState;
+            state.x[0] = overlap ? kResultInvalidMemoryRegion : kResultInvalidState;
             return true;
         }
         constexpr uint64_t kU = memory::kUnitSize;
@@ -3975,7 +4498,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             std::memcpy(fastmem_base_ + src, fastmem_base_ + dst, sz);
             cpu::MarkGuestDirtyPages(ActiveDirtyPages(), src, sz);
         }
-        const bool should_release = aliased || (src != 0 && sz <= 0x10000000ull);
+        const bool should_release = true;
         if (should_release) {
             const uint64_t kU = memory::kUnitSize;
             const uint64_t start_u = (dst + kU - 1) & ~(kU - 1);
@@ -4000,7 +4523,25 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
     }
 
     case kSvcExitProcess:
-        platform::Log("kernel: guest called svcExitProcess on core %u", state.core_id);
+        platform::Log("kernel: guest called svcExitProcess on core %u (pc=0x%llx lr=0x%llx)",
+                      state.core_id, static_cast<unsigned long long>(state.pc),
+                      static_cast<unsigned long long>(state.x[30]));
+#ifndef MARIACHII_PUBLIC_BUILD
+        if (capture_exit_process_mcrash_) {
+            if (mcrash_svc_guard.active) {
+                const uint64_t out_args[2] = {0ull, 0ull};
+                platform::mcrash::RecordSvcIpc(
+                    platform::mcrash::RecordKind::Svc, state.core_id, mcrash_th, state.svc_num, 0u,
+                    0u, platform::mcrash::kRecordFlagFailed, mcrash_svc_guard.in_args, out_args, nullptr);
+                mcrash_svc_guard.active = false;
+            }
+            const size_t written = platform::mcrash::CaptureCpuFault(
+                platform::mcrash::FaultKind::FatalAbort, state, mcrash_th, 0ull,
+                static_cast<uint64_t>(kSvcExitProcess));
+            platform::Log("kernel: captured svcExitProcess .mcrash (%zu bytes) -> %s",
+                          written, platform::mcrash::OutputPath());
+        }
+#endif
         guest_exited_process_.store(true, std::memory_order_release);
         RequestStop();
         return false;
@@ -4218,10 +4759,12 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         const uint32_t h = static_cast<uint32_t>(state.x[0]);
         const uint64_t addr = state.x[1];
         const size_t size = static_cast<size_t>(state.x[2]);
+        const uint32_t req_perm = static_cast<uint32_t>(state.x[3]) & 7u;
+        const uint32_t reg_perm = req_perm ? req_perm : 3u;
         if (h == IpcHle::kHidShmemHandle && (addr & (memory::kUnitSize - 1)) == 0) {
             const uint64_t rc = ipc_.MapSharedMemory(h, addr, size);
             if (rc == kResultSuccess) {
-                RegisterMemoryRegion(addr, size, 6, 3); // SharedMemory RW
+                RegisterMemoryRegion(addr, size, 6, reg_perm);
             }
             state.x[0] = rc;
             return true;
@@ -4230,7 +4773,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             const bool ok = EnsureFastmemRangeMapped(addr, size);
             if (ok) {
                 ipc_.PopulateSharedMemory(h, addr, size);
-                RegisterMemoryRegion(addr, size, 6, 3); // SharedMemory RW
+                RegisterMemoryRegion(addr, size, 6, reg_perm);
             }
             state.x[0] = ok ? kResultSuccess : kResultInvalidState;
             return true;
@@ -4267,6 +4810,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         const uint64_t addr = state.x[1];
         const size_t size = static_cast<size_t>(state.x[2]);
         if (h >= 0x20000u && h < 0x20100u && addr != 0 && size != 0 && addr + size >= addr) {
+            ipc_.UnmapSharedMemory(h, addr);
             pthread_mutex_lock(&mem_mtx_);
             (void)RemoveMemoryRegionRangeLocked(addr, size, 6);
             pthread_mutex_unlock(&mem_mtx_);
@@ -4286,13 +4830,16 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                 ? static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12)
                 : kMaxGuestThreads;
 
+        if (count > 64u) {
+            state.x[0] = kResultOutOfRange;
+            return true;
+        }
         // Horizon nn::os::WaitAny calls WaitSynchronization(count=0) for user-space MultiWait
         // and wakes it via svcCancelSynchronization(thread_handle) -> ResultCancelled (0xEC01)!
         if (count == 0 || handles_va == 0) {
             // Horizon KSynchronizationObject::Wait checks timeout==0 before consuming wait_cancelled.
             if (timeout_ns == 0) {
                 state.x[0] = kResultTimedOut;
-                state.x[1] = 0;
                 return true;
             }
             pthread_mutex_lock(&event_mtx_);
@@ -4300,32 +4847,33 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                 sync_cancelled_[cur_slot] = false;
                 pthread_mutex_unlock(&event_mtx_);
                 state.x[0] = kResultCancelled;
-                state.x[1] = 0;
                 return true;
             }
-            const int64_t deadline = (timeout_ns > 0)
-                                         ? static_cast<int64_t>(platform::NowNs()) + timeout_ns
-                                         : INT64_MAX;
+            const int64_t deadline = static_cast<int64_t>(GuestDeadline(timeout_ns));
             while (!stop_requested_.load(std::memory_order_acquire)) {
                 if (sync_cancelled_[cur_slot]) {
                     sync_cancelled_[cur_slot] = false;
                     pthread_mutex_unlock(&event_mtx_);
                     state.x[0] = kResultCancelled;
-                    state.x[1] = 0;
+                    state.x[1] = 0xFFFFFFFFull;
                     return true;
+                }
+                if (Pausing()) {
+                    Park(state, WaitSite::Sync, deadline, &event_mtx_);
+                    continue;
                 }
                 if (timeout_ns < 0) {
                     MARIACHII_COND_WAIT(&event_cv_, &event_mtx_, "WaitSync_Zero");
                     continue;
                 }
-                const int64_t now_ns = static_cast<int64_t>(platform::NowNs());
+                const int64_t now_ns = static_cast<int64_t>(ipc_.GuestNowNs());
                 if (timeout_ns > 0 && now_ns >= deadline) {
                     pthread_mutex_unlock(&event_mtx_);
                     state.x[0] = kResultTimedOut;
-                    state.x[1] = 0;
+                    state.x[1] = 0xFFFFFFFFull;
                     return true;
                 }
-                const int64_t rem_ns = deadline - now_ns;
+                const int64_t rem_ns = HostDuration(deadline - now_ns);
                 constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
                 constexpr int64_t kSpinWindowNs = 220'000ll;
                 const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
@@ -4333,7 +4881,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                     pthread_mutex_unlock(&event_mtx_);
                     while (!stop_requested_.load(std::memory_order_acquire) &&
                            CanSpinOnCore(state.core_id) &&
-                           static_cast<int64_t>(platform::NowNs()) < deadline) {
+                           static_cast<int64_t>(ipc_.GuestNowNs()) < deadline) {
                         _mm_pause();
                     }
                     pthread_mutex_lock(&event_mtx_);
@@ -4372,10 +4920,17 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         // timeout and the other handles in the list. This used to be a blocking join on handles[0].
         bool has_event = false;
         for (uint32_t i = 0; i < count; ++i) {
+            if (handles[i] == 0u) {
+                state.x[0] = kResultInvalidHandle;
+                return true;
+            }
+            if (handles[i] == 0xFFFF8000u || handles[i] == 0x00028001u) {
+                has_event = true;
+                continue;
+            }
             if (IsThreadHandle(handles[i])) {
                 if (DecodeThreadHandle(handles[i]) < 0) {
                     state.x[0] = kResultInvalidHandle;
-                    state.x[1] = 0;
                     return true;
                 }
                 has_event = true;
@@ -4397,26 +4952,37 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         if (has_event) {
             if (timeout_ns == 0) {
                 state.x[0] = kResultTimedOut;
-                state.x[1] = 0;
                 return true;
+            }
+            bool has_gpu_syncpt_ev = false;
+            if (timeout_ns > 0) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    if (ipc_.IsGpuSyncptEventHandle(handles[i])) {
+                        has_gpu_syncpt_ev = true;
+                        break;
+                    }
+                }
             }
             pthread_mutex_lock(&event_mtx_);
             if (sync_cancelled_[cur_slot]) {
                 sync_cancelled_[cur_slot] = false;
                 pthread_mutex_unlock(&event_mtx_);
                 state.x[0] = kResultCancelled;
-                state.x[1] = 0;
                 return true;
             }
-            const int64_t deadline = (timeout_ns > 0)
-                                         ? static_cast<int64_t>(platform::NowNs()) + timeout_ns
-                                         : INT64_MAX;
+            int64_t deadline = static_cast<int64_t>(GuestDeadline(timeout_ns));
+            const int64_t compile_cap_deadline =
+                (timeout_ns > 0) ? (deadline + 60'000'000'000ll) : 0ll;
+            uint64_t seen_compile_epoch =
+                has_gpu_syncpt_ev
+                    ? sched::g_deadline_budget.blocking_compile_epoch.load(std::memory_order_acquire)
+                    : 0ull;
             while (!stop_requested_.load(std::memory_order_acquire)) {
                 if (sync_cancelled_[cur_slot]) {
                     sync_cancelled_[cur_slot] = false;
                     pthread_mutex_unlock(&event_mtx_);
                     state.x[0] = kResultCancelled;
-                    state.x[1] = 0;
+                    state.x[1] = 0xFFFFFFFFull;
                     return true;
                 }
                 for (uint32_t i = 0; i < count; ++i) {
@@ -4442,17 +5008,41 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                         return true;
                     }
                 }
+                if (Pausing()) {
+                    Park(state, WaitSite::Sync, deadline, &event_mtx_);
+                    continue;
+                }
                 if (timeout_ns < 0) {
                     MARIACHII_COND_WAIT(&event_cv_, &event_mtx_, "WaitSync_Event");
                 } else {
-                    const int64_t now_ns = static_cast<int64_t>(platform::NowNs());
+                    const int64_t now_ns = static_cast<int64_t>(ipc_.GuestNowNs());
                     if (now_ns >= deadline) {
-                        pthread_mutex_unlock(&event_mtx_);
-                        state.x[0] = kResultTimedOut;
-                        state.x[1] = 0;
-                        return true;
+                        uint64_t compile_ext_ns = 0ull;
+                        if (has_gpu_syncpt_ev && now_ns < compile_cap_deadline) {
+                            compile_ext_ns = sched::g_deadline_budget.ComputeCompileWaitExtensionNs(
+                                static_cast<uint64_t>(timeout_ns), platform::NowNs(), seen_compile_epoch);
+                        }
+                        if (compile_ext_ns > 0ull) {
+                            // Do not expire a guest GPU fence wait while (or immediately after)
+                            // host cold-cache SPIR-V/ACO pipeline compilation steals the wait window.
+                            const int64_t capped = std::min<int64_t>(
+                                compile_cap_deadline, now_ns + static_cast<int64_t>(compile_ext_ns));
+                            if (capped > now_ns) {
+                                deadline = capped;
+                            } else {
+                                pthread_mutex_unlock(&event_mtx_);
+                                state.x[0] = kResultTimedOut;
+                                state.x[1] = 0xFFFFFFFFull;
+                                return true;
+                            }
+                        } else {
+                            pthread_mutex_unlock(&event_mtx_);
+                            state.x[0] = kResultTimedOut;
+                            state.x[1] = 0xFFFFFFFFull;
+                            return true;
+                        }
                     }
-                    const int64_t rem_ns = deadline - now_ns;
+                    const int64_t rem_ns = HostDuration(deadline - now_ns);
                     constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
                     constexpr int64_t kSpinWindowNs = 220'000ll;
                     const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
@@ -4469,7 +5059,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
                                 }
                             }
                             if (!CanSpinOnCore(state.core_id)) break;
-                            if (static_cast<int64_t>(platform::NowNs()) >= deadline) break;
+                            if (static_cast<int64_t>(ipc_.GuestNowNs()) >= deadline) break;
                             _mm_pause();
                         }
                         pthread_mutex_lock(&event_mtx_);
@@ -4511,65 +5101,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
     }
 
     case kSvcGetInfo: {
-        // x1 = info_type, x2 = handle, x3 = sub_id
-        const uint32_t info_type = static_cast<uint32_t>(state.x[1]);
-        const uint64_t sub_id = state.x[3];
-        uint64_t val = 0;
-        switch (info_type) {
-        case 0: val = 0x3Fu; break;                                  // CoreMask (6 Switch 2 app cores)
-        case 1: val = 0x0000FFFFFFFFFFFFull; break;                  // PriorityMask
-        case 2: val = kAliasBaseVa; break;                           // AliasRegionAddress
-        case 3: val = kAliasRegionSize; break;                       // AliasRegionSize (8 GiB)
-        case 4: val = kHeapBaseVa; break;                            // HeapRegionAddress
-        case 5: val = kHeapRegionSize; break;                        // HeapRegionSize (8 GiB)
-        case 6: val = guest_total_mem_; break;                        // TotalMemorySize (default 9809 MiB)
-        case 7: { // UsedMemorySize
-            const uint64_t used = (heap_mapped_units_ + lazy_phys_mapped_units_) * memory::kUnitSize;
-            val = (used < guest_total_mem_) ? used : guest_total_mem_;
-            break;
-        }
-        case 8: val = 0; break;                                      // DebuggerAttached
-        case 9: val = 0; break;                                      // ResourceLimit
-        case 10: val = 0; break;                                     // IdleTickCount
-        case 11: val = 0x9e3779b97f4a7c15ull ^ (sub_id * 0x100000001b3ull) ^ state.pc; break; // RandomEntropy
-        case 12: val = 0x08000000ull; break;                         // AslrRegionAddress
-        case 13: val = 0x3800000000ull; break;                       // AslrRegionSize (224 GiB, inside 256 GiB fastmem)
-        case 14: val = kStackRegionVa; break;                         // StackRegionAddress
-        case 15: val = kStackRegionSize; break;                       // StackRegionSize (512 MiB)
-        case 16: val = system_resource_size_; break;                  // SystemResourceSizeTotal
-        case 17: val = 0; break;                                     // SystemResourceSizeUsed
-        case 18: val = program_id_; break;                            // ProgramId (main.npdm)
-        case 20: val = kUserExceptionCtxVa; break;                    // UserExceptionContextAddress
-        case 21: val = (guest_total_mem_ > system_resource_size_) ? (guest_total_mem_ - system_resource_size_) : 0ull; break; // TotalNonSystemMemorySize
-        case 22: { // UsedNonSystemMemorySize
-            const uint64_t used = (heap_mapped_units_ + lazy_phys_mapped_units_) * memory::kUnitSize;
-            val = (used < guest_total_mem_) ? used : guest_total_mem_;
-            break;
-        }
-        case 23: val = 1; break;                                     // IsApplication
-        case 24: val = 96; break;                                    // FreeThreadCount
-        case 26: val = 1; break;                                     // IsSvcPermitted
-        case 28: val = 0; break;                                     // AliasRegionExtraSize
-        case 29: val = kAliasBaseVa + kAliasRegionSize / 2; break;   // Nx2RegionAddress (VAMM)
-        case 30: val = kAliasRegionSize / 2; break;                  // Nx2RegionSize (32 GiB)
-        case 31: val = 0; break;                                     // Nx2RemoteMemorySize
-        case 32: val = 0; break;                                     // Nx2RemoteMemoryUsed
-        case 33: val = 0x1000ull; break;                             // Nx2VammSize (4 KiB granule)
-        default: val = 0; break;
-        }
-        if (info_type == 6 || info_type == 7 || info_type == 16 || info_type == 17 ||
-            info_type == 21 || info_type == 22 || (info_type >= 29 && info_type <= 33)) {
-            static uint32_t s_gi_logs = 0;
-            if (s_gi_logs < 32u) {
-                ++s_gi_logs;
-                platform::Log("kernel: GetInfo(type=%u sub=%llu) -> 0x%llx (%.1f MiB)",
-                              info_type, static_cast<unsigned long long>(sub_id),
-                              static_cast<unsigned long long>(val),
-                              static_cast<double>(val) / (1024.0 * 1024.0));
-            }
-        }
-        state.x[0] = kResultSuccess;
-        state.x[1] = val;
+        HandleGetInfoSvc(state, true);
         return true;
     }
 
@@ -4752,13 +5284,28 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         return true;
     }
 
-    case kSvcClearEvent:
-    case kSvcResetSignal: {
+    case kSvcClearEvent: {
         const uint32_t h = static_cast<uint32_t>(state.x[0]);
         if (h >= 0x50000u && h < 0x50000u + kMaxEvents) {
             event_signaled_[h - 0x50000u].store(false, std::memory_order_release);
+            state.x[0] = kResultSuccess;
+        } else {
+            state.x[0] = kResultInvalidHandle;
         }
-        state.x[0] = kResultSuccess;
+        return true;
+    }
+
+    case kSvcResetSignal: {
+        const uint32_t h = static_cast<uint32_t>(state.x[0]);
+        if (h >= 0x50000u && h < 0x50000u + kMaxEvents) {
+            const bool was_signaled =
+                event_signaled_[h - 0x50000u].exchange(false, std::memory_order_acq_rel);
+            state.x[0] = was_signaled ? kResultSuccess : kResultInvalidState;
+        } else if (h == 0xFFFF8001u) {
+            state.x[0] = kResultInvalidState;
+        } else {
+            state.x[0] = kResultInvalidHandle;
+        }
         return true;
     }
 
@@ -4793,9 +5340,74 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         return true;
     }
 
-    case kSvcSetThreadActivity:
+    case kSvcSetThreadActivity: {
+        const uint32_t handle = static_cast<uint32_t>(state.x[0]);
+        const uint32_t activity = static_cast<uint32_t>(state.x[1]);
+        if (activity > 1u) {
+            state.x[0] = 0xF001u; // ResultInvalidEnumValue
+            return true;
+        }
+        const uint32_t caller_slot = ThreadSlotForState(state);
+        uint32_t target_slot = kMaxGuestThreads + 1u;
+        if (handle == 0xFFFF8000u) {
+            state.x[0] = 0xE801u; // ResultBusy (cannot suspend self)
+            return true;
+        } else if (handle == 0x00028001u) {
+            target_slot = static_cast<uint32_t>(kMaxGuestThreads);
+        } else {
+            const int decoded = DecodeThreadHandle(handle);
+            if (decoded < 0) {
+                state.x[0] = 0xE401u; // ResultInvalidHandle
+                return true;
+            }
+            target_slot = static_cast<uint32_t>(decoded);
+        }
+        if (target_slot == caller_slot) {
+            state.x[0] = 0xE801u; // ResultBusy (cannot suspend self)
+            return true;
+        }
+        if (activity == 1u) { // Paused
+            pthread_mutex_lock(&activity_mtx_);
+            if (!thread_activity_[target_slot].paused.exchange(true, std::memory_order_acq_rel)) {
+                any_activity_paused_.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            while (thread_activity_[target_slot].on_core.load(std::memory_order_seq_cst) &&
+                   !stop_requested_.load(std::memory_order_acquire)) {
+                pthread_mutex_unlock(&activity_mtx_);
+                for (uint32_t ci = 0u; ci < 6u; ++ci) {
+                    CoreSched& cs = core_sched_[ci];
+                    pthread_mutex_lock(&cs.mtx);
+                    if (cs.active_slot == target_slot) {
+                        SetCorePreemptLocked(ci, true);
+                    }
+                    pthread_mutex_unlock(&cs.mtx);
+                }
+                pthread_mutex_lock(&activity_mtx_);
+                if (!thread_activity_[target_slot].on_core.load(std::memory_order_seq_cst) ||
+                    stop_requested_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                struct timespec ts {};
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 500'000l;
+                if (ts.tv_nsec >= 1'000'000'000l) {
+                    ts.tv_sec += 1;
+                    ts.tv_nsec -= 1'000'000'000l;
+                }
+                pthread_cond_timedwait(&activity_cv_, &activity_mtx_, &ts);
+            }
+            pthread_mutex_unlock(&activity_mtx_);
+        } else { // Runnable
+            pthread_mutex_lock(&activity_mtx_);
+            if (thread_activity_[target_slot].paused.exchange(false, std::memory_order_acq_rel)) {
+                any_activity_paused_.fetch_sub(1u, std::memory_order_acq_rel);
+                pthread_cond_broadcast(&activity_cv_);
+            }
+            pthread_mutex_unlock(&activity_mtx_);
+        }
         state.x[0] = kResultSuccess;
         return true;
+    }
 
     case kSvcCreateTransferMemory: {
         const uint64_t addr = state.x[1];
@@ -4831,88 +5443,25 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         // x0 = mutex_addr, x1 = cv_addr, x2 = tag, x3 = timeout_ns
         const uint64_t mutex_addr = state.x[0];
         const uint64_t cv_addr = state.x[1];
-        const uint32_t tag = static_cast<uint32_t>(state.x[2]);
         const int64_t timeout_ns = static_cast<int64_t>(state.x[3]);
         auto* cv_word = reinterpret_cast<std::atomic<uint32_t>*>(fastmem_base_ + cv_addr);
-        bool timed_out = false;
         CvBucket& cb = CvBucketFor(cv_addr);
         pthread_mutex_lock(&cb.mtx);
         const int32_t cur_prio = CurrentThreadPriority(state);
         CvWaiter node{cv_addr, cur_prio, false, nullptr, nullptr};
+        // Horizon KConditionVariable::Wait always marks *cv_addr = 1 before releasing mutex
+        // (even on timeout_ns == 0) and only Signal clears it when no waiters remain.
+        cv_word->store(1u, std::memory_order_release);
         if (timeout_ns != 0) {
             node.prev = cb.tail;
             if (cb.tail != nullptr) cb.tail->next = &node;
             else cb.head = &node;
             cb.tail = &node;
-            // Horizon kernel sets *cv_addr = 1 (has_waiters) BEFORE releasing *mtx so userspace SignalCV calls SVC!
-            cv_word->store(1u, std::memory_order_release);
         }
         // Strict lock hierarchy: cv_bucket -> mtx_bucket (never reversed), zero global lock contention!
         ReleaseGuestMutex(mutex_addr, &state);
-        if (timeout_ns == 0) {
-            timed_out = true;
-        } else {
-            const uint64_t deadline = (timeout_ns > 0) ? (platform::NowNs() + static_cast<uint64_t>(timeout_ns)) : UINT64_MAX;
-            while (!node.signaled && !stop_requested_.load(std::memory_order_acquire)) {
-                if (timeout_ns < 0) {
-                    MARIACHII_COND_WAIT(&cb.cv, &cb.mtx, "WaitProcessWideKey");
-                    continue;
-                }
-                const uint64_t now_ns = platform::NowNs();
-                if (now_ns >= deadline) {
-                    timed_out = true;
-                    break;
-                }
-                const uint64_t rem_ns = deadline - now_ns;
-                constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
-                constexpr uint64_t kSpinWindowNs = 220'000ull;
-                const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
-                if (can_spin && rem_ns <= kSpinWindowNs) {
-                    pthread_mutex_unlock(&cb.mtx);
-                    while (!__atomic_load_n(&node.signaled, __ATOMIC_ACQUIRE) &&
-                           !stop_requested_.load(std::memory_order_acquire) &&
-                           CanSpinOnCore(state.core_id) &&
-                           platform::NowNs() < deadline) {
-                        _mm_pause();
-                    }
-                    pthread_mutex_lock(&cb.mtx);
-                    continue;
-                }
-                struct timespec ts {};
-                clock_gettime(CLOCK_REALTIME, &ts);
-                uint64_t wait_ns = rem_ns;
-                if (can_spin && wait_ns > kSpinWindowNs) {
-                    wait_ns -= 180'000ull;
-                }
-                if (wait_ns > 500'000'000ull) wait_ns = 500'000'000ull;
-                ts.tv_sec += static_cast<time_t>(wait_ns / 1'000'000'000ull);
-                ts.tv_nsec += static_cast<long>(wait_ns % 1'000'000'000ull);
-                if (ts.tv_nsec >= 1000000000) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000; }
-                MARIACHII_COND_TIMEDWAIT(&cb.cv, &cb.mtx, &ts, "WaitProcessWideKeyTimed");
-            }
-            if (node.prev != nullptr) node.prev->next = node.next;
-            else cb.head = node.next;
-            if (node.next != nullptr) node.next->prev = node.prev;
-            else cb.tail = node.prev;
-            bool any_left = false;
-            for (CvWaiter* w = cb.head; w != nullptr; w = w->next) {
-                if (w->cv_addr == cv_addr && !w->signaled) {
-                    any_left = true;
-                    break;
-                }
-            }
-            if (!any_left) cv_word->store(0u, std::memory_order_release);
-        }
-        pthread_mutex_unlock(&cb.mtx);
-        // Horizon ABI: svcWaitProcessWideKeyAtomic only re-acquires the mutex on ResultSuccess.
-        // On ResultTimedOut, userspace (nn::os::TimedWaitConditionVariable) re-acquires it itself.
-        if (!timed_out && !stop_requested_.load(std::memory_order_acquire)) {
-            (void)AcquireGuestMutex(mutex_addr, tag, state);
-        }
-        state.x[0] = timed_out ? kResultTimedOut : kResultSuccess;
-        return true;
+        return FinishConditionWait(cb, node, state, GuestDeadline(timeout_ns), timeout_ns);
     }
-
     case kSvcSignalProcessWideKey: {
         SignalProcessWideKeyImpl(state.x[0], static_cast<int32_t>(state.x[1]));
         state.x[0] = kResultSuccess;
@@ -4921,31 +5470,28 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
 
     case kSvcGetSystemTick: {
         const uint64_t hz = jit_ ? jit_->GuestCounterHz() : cpu::A64Jit::kSwitch2CounterHz;
-        state.x[0] = jit_ ? jit_->CurrentGuestTick()
-                          : static_cast<uint64_t>((static_cast<unsigned __int128>(platform::NowNs()) * hz) / 1'000'000'000ull);
+        state.x[0] = jit_ ? jit_->CurrentGuestTick() : NsToTicks(platform::NowNs(), hz);
         return true;
     }
 
     case kSvcSendSyncRequestWithUserBuffer: {
         // x0 = buf_va, x1 = buf_size, x2 = session_handle
-        state.x[0] = ipc_.SendSyncRequest(static_cast<uint32_t>(state.x[2]), state.x[0]);
+#ifndef MARIACHII_PUBLIC_BUILD
+        state.x[0] = ipc_.SendSyncRequest(static_cast<uint32_t>(state.x[2]), state.x[0],
+                                          state.core_id, mcrash_th, &state);
+#else
+        state.x[0] = ipc_.SendSyncRequest(static_cast<uint32_t>(state.x[2]), state.x[0], 0, 0, &state);
+#endif
+        return true;
+    }
+
+    case kSvcGetProcessId: {
+        HandleGetProcessIdSvc(state);
         return true;
     }
 
     case kSvcGetThreadId: {
-        const uint32_t h = static_cast<uint32_t>(state.x[1]);
-        state.x[0] = kResultSuccess;
-        if (h == 0xFFFF8000u || h == 0xFFFF8001u || h == 0x00028001u) {
-            if (state.tpidrro_el0 >= kThreadTlsBaseVa &&
-                state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull) {
-                const size_t slot = static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12);
-                state.x[1] = 0x30000ull | (static_cast<uint64_t>(guest_threads_[slot].gen) << 8) | slot;
-            } else {
-                state.x[1] = 1ull;
-            }
-        } else {
-            state.x[1] = static_cast<uint64_t>(h);
-        }
+        HandleGetThreadIdSvc(state);
         return true;
     }
 
@@ -5073,6 +5619,25 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             state.x[0] = kResultSuccess;
             return true; // NotificationOnlyFlag -> continue execution
         }
+#ifndef MARIACHII_PUBLIC_BUILD
+        {
+            // Flush svcBreak into the ring BEFORE writing the .mcrash bundle so it is the final entry.
+            if (mcrash_svc_guard.active) {
+                const uint64_t out_args[2] = {state.x[1], state.x[2]};
+                platform::mcrash::RecordSvcIpc(
+                    platform::mcrash::RecordKind::Svc, state.core_id, mcrash_th, state.svc_num, 0u,
+                    res_word, platform::mcrash::kRecordFlagFailed, mcrash_svc_guard.in_args, out_args, nullptr);
+                mcrash_svc_guard.active = false;
+            }
+            const size_t written = platform::mcrash::CaptureCpuFault(
+                platform::mcrash::FaultKind::FatalSvcBreak, state, mcrash_th, 0ull,
+                reason, res_word, state.x[1], state.x[2]);
+            if (written > 0u) {
+                platform::Log("mcrash: wrote %s (%zu bytes) on fatal svcBreak(reason=0x%x res=0x%08x)",
+                              platform::mcrash::OutputPath(), written, reason, res_word);
+            }
+        }
+#endif
         if (state.tpidrro_el0 >= kThreadTlsBaseVa &&
             state.tpidrro_el0 < kThreadTlsBaseVa + kMaxGuestThreads * 0x1000ull) {
             const size_t slot = static_cast<size_t>((state.tpidrro_el0 - kThreadTlsBaseVa) >> 12);
@@ -5220,7 +5785,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             const size_t before_u = lazy_phys_mapped_units_;
             const bool removed_reg = RemoveMemoryRegionsOfTypeInRangeLocked(addr, sz, 5);
             const bool unmapped_lazy = UnmapLazyPhysicalRangeLocked(addr, sz);
-            if (removed_reg) {
+            if (removed_reg || unmapped_lazy) {
                 ReleaseFastmemRangeLocked(addr, sz);
             }
             const size_t after_u = lazy_phys_mapped_units_;
@@ -5239,7 +5804,64 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
 
     case kSvcGetThreadContext3: {
         const uint64_t out_va = state.x[0];
-        if (out_va != 0) std::memset(fastmem_base_ + out_va, 0, 0x320);
+        const uint32_t handle = static_cast<uint32_t>(state.x[1]);
+        const uint32_t caller_slot = ThreadSlotForState(state);
+        uint32_t target_slot = kMaxGuestThreads + 1u;
+        if (handle == 0xFFFF8000u) {
+            state.x[0] = 0xE801u; // ResultBusy
+            return true;
+        } else if (handle == 0x00028001u) {
+            target_slot = static_cast<uint32_t>(kMaxGuestThreads);
+        } else {
+            const int decoded = DecodeThreadHandle(handle);
+            if (decoded < 0) {
+                state.x[0] = 0xE401u; // ResultInvalidHandle
+                return true;
+            }
+            target_slot = static_cast<uint32_t>(decoded);
+        }
+        if (target_slot == caller_slot) {
+            state.x[0] = 0xE801u; // ResultBusy
+            return true;
+        }
+        if (!thread_activity_[target_slot].paused.load(std::memory_order_acquire)) {
+            state.x[0] = 0xFA01u; // ResultInvalidState (must be suspended via SetThreadActivity)
+            return true;
+        }
+        struct HorizonThreadContext {
+            uint64_t r[29];
+            uint64_t fp;
+            uint64_t lr;
+            uint64_t sp;
+            uint64_t pc;
+            uint32_t pstate;
+            uint32_t padding;
+            uint64_t v[32][2];
+            uint32_t fpcr;
+            uint32_t fpsr;
+            uint64_t tpidr;
+        };
+        static_assert(sizeof(HorizonThreadContext) == 0x320);
+        HorizonThreadContext ctx{};
+        const cpu::CpuState* ts = (target_slot < kMaxGuestThreads)
+                                      ? &guest_threads_[target_slot].handle.state
+                                      : thread_activity_[kMaxGuestThreads].cpu_state.load(std::memory_order_acquire);
+        if (ts != nullptr) {
+            for (uint32_t ri = 0u; ri < 29u; ++ri) ctx.r[ri] = ts->x[ri];
+            ctx.fp = ts->x[29];
+            ctx.lr = ts->x[30];
+            ctx.sp = ts->sp;
+            ctx.pc = ts->pc;
+            ctx.pstate = ts->nzcv & 0xF0000000u;
+            ctx.padding = 0u;
+            std::memcpy(ctx.v, ts->v, sizeof(ctx.v));
+            ctx.fpcr = ts->fpcr;
+            ctx.fpsr = ts->fpsr;
+            ctx.tpidr = ts->tpidr_el0;
+        }
+        if (out_va != 0ull && fastmem_base_ != nullptr && out_va + sizeof(ctx) <= memory::kFastmemSize) {
+            std::memcpy(fastmem_base_ + out_va, &ctx, sizeof(ctx));
+        }
         state.x[0] = kResultSuccess;
         return true;
     }
@@ -5267,7 +5889,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         } else {
             // UnlockCore has released the logical CPU, but an awakened host
             // thread may not yet have had a turn to enter LockCore.
-            const uint64_t target_ns = platform::NowNs() + static_cast<uint64_t>(ns);
+            const uint64_t deadline = GuestDeadline(ns);
             // A FIFO peer can start while the sleeper is in usleep or
             // yielding its host timeslice. Arrange at most one safe point
             // if that lower-priority peer is still running past the deadline.
@@ -5276,7 +5898,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             CoreSched* owner = nullptr;
             if (grace && state.core_id < 6 && static_cast<uint64_t>(ns) <= sched::SleepSpinBudget::kTailNs) {
                 owner = &core_sched_[state.core_id];
-                hint.due_ns = target_ns + 1000ull * grace;
+                hint.due_ns = platform::NowNs() + HostDuration(ns) + 1000ull * grace;
                 hint.priority = CurrentThreadPriority(state);
                 pthread_mutex_lock(&owner->mtx);
                 hint.next = owner->sleepers;
@@ -5286,9 +5908,15 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             }
             bool host_parked = false;
             while (!stop_requested_.load(std::memory_order_acquire)) {
+                if (Pausing()) {
+                    Park(state, WaitSite::Sleep, deadline);
+                    continue;
+                }
+                const auto virtual_now = ipc_.GuestNowNs();
+                if (virtual_now >= deadline) break;
+                const auto rem_ns = HostDuration(deadline - virtual_now);
                 const uint64_t now = platform::NowNs();
-                if (now >= target_ns) break;
-                const uint64_t rem_ns = target_ns - now;
+                const uint64_t target_ns = now + rem_ns;
                 const bool idle = CanSpinOnCore(state.core_id);
                 if (idle && sleep_spin_[state.core_id].TryReserve(
                                 now, target_ns, HOT_PARAM(proportional_sleep_budget) != 0)) {
@@ -5317,6 +5945,10 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
 
     case kSvcCloseHandle: {
         const uint32_t h = static_cast<uint32_t>(state.x[0]);
+        if (h == 0x00028009u) {
+            state.x[0] = kResultSuccess;
+            return true;
+        }
         if (IsThreadHandle(h)) {
             pthread_mutex_lock(&thread_mtx_);
             const int slot = DecodeThreadHandle(h);
@@ -5357,7 +5989,12 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
     }
 
     case kSvcSendSyncRequest:
-        state.x[0] = ipc_.SendSyncRequest(static_cast<uint32_t>(state.x[0]), state.tpidrro_el0);
+#ifndef MARIACHII_PUBLIC_BUILD
+        state.x[0] = ipc_.SendSyncRequest(static_cast<uint32_t>(state.x[0]), state.tpidrro_el0,
+                                          state.core_id, mcrash_th, &state);
+#else
+        state.x[0] = ipc_.SendSyncRequest(static_cast<uint32_t>(state.x[0]), state.tpidrro_el0, 0, 0, &state);
+#endif
         return true;
 
     case kSvcOutputDebugString: {
@@ -5451,20 +6088,111 @@ bool Microkernel::PollQueuedGrant(pthread_mutex_t& lock, uint32_t core, bool& po
     pthread_mutex_unlock(&lock);
     for (uint32_t i = 0; i < steps; ++i) {
         if (granted.load(std::memory_order_acquire)) return true;
-        if ((i & 63u) == 63u && !CanSpinOnCore(core)) break;
+        if ((i & 63u) == 63u &&
+            (!CanSpinOnCore(core) || stop_requested_.load(std::memory_order_relaxed) || Pausing())) {
+            break;
+        }
         _mm_pause();
     }
+    if (granted.load(std::memory_order_acquire)) return true;
     pthread_mutex_lock(&lock);
+    if (granted.load(std::memory_order_acquire)) {
+        pthread_mutex_unlock(&lock);
+        return true;
+    }
     polling = false;
     return false;
+}
+
+bool Microkernel::FinishConditionWait(CvBucket& cb, CvWaiter& node, cpu::CpuState& state,
+                                       uint64_t deadline, int64_t timeout_ns) {
+    const auto cv_addr = node.cv_addr;
+    const auto mutex_addr = state.x[0];
+    const auto tag = static_cast<uint32_t>(state.x[2]);
+    auto* cv_word = reinterpret_cast<std::atomic<uint32_t>*>(fastmem_base_ + cv_addr);
+    bool timed_out = false;
+    if (timeout_ns == 0) {
+        timed_out = true;
+    } else {
+        while (!node.signaled && !stop_requested_.load(std::memory_order_acquire)) {
+            if (Pausing()) {
+                Park(state, WaitSite::Condition, deadline, &cb.mtx, nullptr, &node.signaled, &node);
+                continue;
+            }
+            if (timeout_ns < 0) {
+                MARIACHII_COND_WAIT(&cb.cv, &cb.mtx, "WaitProcessWideKey");
+                continue;
+            }
+            const uint64_t now_ns = ipc_.GuestNowNs();
+            if (now_ns >= deadline) {
+                timed_out = true;
+                break;
+            }
+            const uint64_t rem_ns = HostDuration(deadline - now_ns);
+            constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
+            constexpr uint64_t kSpinWindowNs = 220'000ull;
+            const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(state.core_id));
+            if (can_spin && rem_ns <= kSpinWindowNs) {
+                pthread_mutex_unlock(&cb.mtx);
+                while (!__atomic_load_n(&node.signaled, __ATOMIC_ACQUIRE) &&
+                       !stop_requested_.load(std::memory_order_acquire) &&
+                       CanSpinOnCore(state.core_id) &&
+                       ipc_.GuestNowNs() < deadline) {
+                    _mm_pause();
+                }
+                pthread_mutex_lock(&cb.mtx);
+                continue;
+            }
+            struct timespec ts {};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t wait_ns = rem_ns;
+            if (can_spin && wait_ns > kSpinWindowNs) {
+                wait_ns -= 180'000ull;
+            }
+            if (wait_ns > 500'000'000ull) wait_ns = 500'000'000ull;
+            ts.tv_sec += static_cast<time_t>(wait_ns / 1'000'000'000ull);
+            ts.tv_nsec += static_cast<long>(wait_ns % 1'000'000'000ull);
+            if (ts.tv_nsec >= 1000000000) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000; }
+            MARIACHII_COND_TIMEDWAIT(&cb.cv, &cb.mtx, &ts, "WaitProcessWideKeyTimed");
+        }
+        if (node.prev != nullptr) node.prev->next = node.next;
+        else cb.head = node.next;
+        if (node.next != nullptr) node.next->prev = node.prev;
+        else cb.tail = node.prev;
+        // Horizon KConditionVariable::Wait leaves *cv_word = 1 on timeout; only Signal clears it.
+        if (!timed_out) {
+            bool any_left = false;
+            for (CvWaiter* w = cb.head; w != nullptr; w = w->next) {
+                if (w->cv_addr == cv_addr && !w->signaled) {
+                    any_left = true;
+                    break;
+                }
+            }
+            if (!any_left) cv_word->store(0u, std::memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&cb.mtx);
+    // Horizon ABI: svcWaitProcessWideKeyAtomic only re-acquires the mutex on ResultSuccess.
+    // On ResultTimedOut, userspace (nn::os::TimedWaitConditionVariable) re-acquires it itself.
+    if (!timed_out && !stop_requested_.load(std::memory_order_acquire)) {
+        (void)AcquireGuestMutex(mutex_addr, tag, state);
+    }
+    state.x[0] = timed_out ? kResultTimedOut : kResultSuccess;
+    return true;
 }
 
 uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_t value,
                                         int64_t timeout_ns, int32_t priority, const cpu::CpuState& state) {
     const uint32_t core_id = state.core_id;
     core_stats_[core_id & 7u].wait_addr.fetch_add(1, std::memory_order_relaxed);
-    if (arb_type == kArbWaitIfEqual64 && (addr & 7ull) != 0) {
-        return 0xCC01u;
+    if ((addr & 3ull) != 0ull || addr == 0ull || addr + 3ull >= memory::kFastmemSize) {
+        return kResultInvalidAddress;
+    }
+    if (arb_type > kArbWaitIfEqual64) {
+        return kResultInvalidEnumValue;
+    }
+    if (arb_type == kArbWaitIfEqual64 && ((addr & 7ull) != 0ull || addr + 7ull >= memory::kFastmemSize)) {
+        return kResultInvalidAddress;
     }
     const int32_t value32 = static_cast<int32_t>(value);
     auto* word = reinterpret_cast<std::atomic<int32_t>*>(fastmem_base_ + addr);
@@ -5492,6 +6220,17 @@ uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_
         }
         return false;
     };
+
+    // Lockless early exit when the target memory value already mismatches (never decrements).
+    if (arb_type == kArbWaitIfEqual64) {
+        if (dword->load(std::memory_order_acquire) != value) return kResultInvalidState;
+    } else {
+        const int32_t cur = word->load(std::memory_order_acquire);
+        if ((arb_type == kArbWaitIfEqual && cur != value32) ||
+            ((arb_type == kArbWaitIfLessThan || arb_type == kArbDecrementAndWaitIfLessThan) && cur >= value32)) {
+            return kResultInvalidState;
+        }
+    }
 
     // Brief adaptive spin after UnlockCore when bucket has no queued waiters: avoids ~20 us kernel
     // umtx sleep/wake round-trips on rapid multi-core job-queue handoffs without blocking any guest core.
@@ -5530,7 +6269,6 @@ uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_
     }
 
     auto* const wake_cv = PrivateWaitCv(state, PrivateCvKind::Addr);
-    auto* const cv = wake_cv ? wake_cv : &b.cv;
     ArbBucket::Waiter node{addr, priority, false, b.tail, nullptr, wake_cv};
     node.core = static_cast<uint8_t>(core_id);
     if (b.tail != nullptr) b.tail->next = &node;
@@ -5541,22 +6279,33 @@ uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_
         node.stamp.Finish(static_cast<uint8_t>(priority));
         return kResultSuccess;
     }
+    return FinishAddressWait(b, node, state, GuestDeadline(timeout_ns), timeout_ns);
+}
+
+uint64_t Microkernel::FinishAddressWait(ArbBucket& b, ArbBucket::Waiter& node,
+                                        const cpu::CpuState& state, uint64_t deadline, int64_t timeout_ns) {
+    auto* const cv = node.wake_cv ? node.wake_cv : &b.cv;
+    const auto priority = node.priority;
+    const auto core_id = state.core_id;
     bool timed_out = false;
-    const uint64_t deadline = (timeout_ns > 0) ? (platform::NowNs() + static_cast<uint64_t>(timeout_ns)) : UINT64_MAX;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         if (node.woken) {
             break;
+        }
+        if (Pausing()) {
+            Park(state, WaitSite::Address, deadline, &b.mtx, &node.woken, nullptr, &node);
+            continue;
         }
         if (timeout_ns < 0) {
             MARIACHII_COND_WAIT(cv, &b.mtx, "SvcWaitForAddress");
             continue;
         }
-        const uint64_t now_ns = platform::NowNs();
+        const uint64_t now_ns = ipc_.GuestNowNs();
         if (now_ns >= deadline) {
             timed_out = true;
             break;
         }
-        const uint64_t rem_ns = deadline - now_ns;
+        const uint64_t rem_ns = HostDuration(deadline - now_ns);
         constexpr int64_t kShortTimeoutCapNs = 50'000'000ll;
         constexpr uint64_t kSpinWindowNs = 220'000ull;
         const bool can_spin = (timeout_ns <= kShortTimeoutCapNs && CanSpinOnCore(core_id));
@@ -5565,7 +6314,7 @@ uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_
             while (!node.woken.load(std::memory_order_acquire) &&
                    !stop_requested_.load(std::memory_order_acquire) &&
                    CanSpinOnCore(core_id) &&
-                   platform::NowNs() < deadline) {
+                   ipc_.GuestNowNs() < deadline) {
                 _mm_pause();
             }
             pthread_mutex_lock(&b.mtx);
@@ -5592,6 +6341,12 @@ uint64_t Microkernel::SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_
 uint64_t Microkernel::SvcSignalToAddress(uint64_t addr, uint32_t sig_type, int32_t value,
                                          int32_t count, uint32_t core_id) {
     core_stats_[core_id & 7u].signal_addr.fetch_add(1, std::memory_order_relaxed);
+    if ((addr & 3ull) != 0ull || addr == 0ull || addr + 3ull >= memory::kFastmemSize) {
+        return kResultInvalidAddress;
+    }
+    if (sig_type > kSigSignalAndModifyByWaitingCountIfEqual) {
+        return kResultInvalidEnumValue;
+    }
     auto* word = reinterpret_cast<std::atomic<int32_t>*>(fastmem_base_ + addr);
     ArbBucket& b = BucketFor(addr);
 
@@ -5925,9 +6680,13 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
     if (suppressed > 0u) {
         platform::Log("stall: (suppressed %u identical stall dumps)", suppressed);
     }
-    auto can_read_guest = [&](uint64_t gva, size_t len) -> bool {
+    auto read_guest = [&](uint64_t gva, void* out_buf, size_t len) -> bool {
         if (!fastmem_base_ || len == 0 || gva == 0 || gva >= memory::kFastmemSize || len > memory::kFastmemSize - gva) {
             return false;
+        }
+        if (guest_mem_ != nullptr) {
+            return guest_mem_->ReadFastmemSnapshotNoUnpack(
+                fastmem_base_ + gva, len, static_cast<uint8_t*>(out_buf), len);
         }
 #ifndef MARIACHII_HOST_BUILD
         uintptr_t cur = reinterpret_cast<uintptr_t>(fastmem_base_ + gva);
@@ -5944,6 +6703,7 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
             if (se <= cur) return false;
             cur = se;
         }
+        std::memcpy(out_buf, fastmem_base_ + gva, len);
         return true;
 #else
         return false;
@@ -5966,67 +6726,82 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
                               static_cast<unsigned long long>(core_sched_[ci].claim_gen));
             }
         }
+        const uint64_t m_pc = __atomic_load_n(&main_st->pc, __ATOMIC_RELAXED);
+        const uint64_t m_lr = __atomic_load_n(&main_st->x[30], __ATOMIC_RELAXED);
+        const uint64_t m_sp = __atomic_load_n(&main_st->sp, __ATOMIC_RELAXED);
+        const uint32_t m_svc = __atomic_load_n(&main_st->svc_num, __ATOMIC_RELAXED);
+        const uint64_t m_x0 = __atomic_load_n(&main_st->x[0], __ATOMIC_RELAXED);
+        const uint64_t m_x1 = __atomic_load_n(&main_st->x[1], __ATOMIC_RELAXED);
+        const uint64_t m_x2 = __atomic_load_n(&main_st->x[2], __ATOMIC_RELAXED);
+        const uint64_t m_x19 = __atomic_load_n(&main_st->x[19], __ATOMIC_RELAXED);
+        const uint64_t m_x20 = __atomic_load_n(&main_st->x[20], __ATOMIC_RELAXED);
+        const uint64_t m_x21 = __atomic_load_n(&main_st->x[21], __ATOMIC_RELAXED);
+        const uint64_t m_x22 = __atomic_load_n(&main_st->x[22], __ATOMIC_RELAXED);
+        const uint64_t m_fp = __atomic_load_n(&main_st->x[29], __ATOMIC_RELAXED);
         platform::Log("stall: main pc=0x%llx lr=0x%llx sp=0x%llx svc=0x%x x0=0x%llx x1=0x%llx x2=0x%llx",
-                      static_cast<unsigned long long>(main_st->pc),
-                      static_cast<unsigned long long>(main_st->x[30]),
-                      static_cast<unsigned long long>(main_st->sp),
-                      main_st->svc_num,
-                      static_cast<unsigned long long>(main_st->x[0]),
-                      static_cast<unsigned long long>(main_st->x[1]),
-                      static_cast<unsigned long long>(main_st->x[2]));
-        if (main_st->pc >= 0x08020000ull && main_st->pc < 0x10000000ull && (main_st->pc & 3ull) == 0 &&
-            can_read_guest(main_st->pc - 16, 32)) {
-            const auto* w = reinterpret_cast<const uint32_t*>(fastmem_base_ + main_st->pc);
-            platform::Log("stall:   main insns-16: %08x %08x %08x %08x | %08x %08x %08x %08x",
-                          w[-4], w[-3], w[-2], w[-1], w[0], w[1], w[2], w[3]);
+                      static_cast<unsigned long long>(m_pc),
+                      static_cast<unsigned long long>(m_lr),
+                      static_cast<unsigned long long>(m_sp),
+                      m_svc,
+                      static_cast<unsigned long long>(m_x0),
+                      static_cast<unsigned long long>(m_x1),
+                      static_cast<unsigned long long>(m_x2));
+        if (m_pc >= 0x08020000ull && m_pc < 0x10000000ull && (m_pc & 3ull) == 0) {
+            uint32_t w[8]{};
+            if (read_guest(m_pc - 16ull, w, sizeof(w))) {
+                platform::Log("stall:   main insns-16: %08x %08x %08x %08x | %08x %08x %08x %08x",
+                              w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+            }
         }
-        if (main_st->x[30] >= 0x08020000ull && main_st->x[30] < 0x10000000ull && (main_st->x[30] & 3ull) == 0 &&
-            can_read_guest(main_st->x[30] - 32, 64)) {
-            const auto* w = reinterpret_cast<const uint32_t*>(fastmem_base_ + main_st->x[30]);
-            platform::Log("stall:   main lr-32:    %08x %08x %08x %08x | %08x %08x %08x %08x",
-                          w[-8], w[-7], w[-6], w[-5], w[-4], w[-3], w[-2], w[-1]);
-            platform::Log("stall:   main lr+0:     %08x %08x %08x %08x | %08x %08x %08x %08x",
-                          w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-            platform::Log("stall:   main x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx",
-                          static_cast<unsigned long long>(main_st->x[19]), static_cast<unsigned long long>(main_st->x[20]),
-                          static_cast<unsigned long long>(main_st->x[21]), static_cast<unsigned long long>(main_st->x[22]));
-            for (int k = 0; k < 4; ++k) {
-                if ((w[k] & 0xFC000000u) == 0x94000000u) {
-                    const int64_t imm26 = static_cast<int64_t>(static_cast<int32_t>(w[k] << 6) >> 6) * 4;
-                    const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(main_st->x[30] + static_cast<uint64_t>(k) * 4ull) + imm26);
-                    if (tgt >= 0x08020000ull && tgt < 0x10000000ull && can_read_guest(tgt, 64)) {
-                        const auto* tw = reinterpret_cast<const uint32_t*>(fastmem_base_ + tgt);
-                        platform::Log("stall:   main bl_tgt=0x%llx: %08x %08x %08x %08x | %08x %08x %08x %08x",
-                                      static_cast<unsigned long long>(tgt),
-                                      tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6], tw[7]);
-                        platform::Log("stall:   main bl_tgt+32:     %08x %08x %08x %08x | %08x %08x %08x %08x",
-                                      tw[8], tw[9], tw[10], tw[11], tw[12], tw[13], tw[14], tw[15]);
+        if (m_lr >= 0x08020000ull && m_lr < 0x10000000ull && (m_lr & 3ull) == 0) {
+            uint32_t w[16]{};
+            if (read_guest(m_lr - 32ull, w, sizeof(w))) {
+                platform::Log("stall:   main lr-32:    %08x %08x %08x %08x | %08x %08x %08x %08x",
+                              w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+                platform::Log("stall:   main lr+0:     %08x %08x %08x %08x | %08x %08x %08x %08x",
+                              w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+                platform::Log("stall:   main x19=0x%llx x20=0x%llx x21=0x%llx x22=0x%llx",
+                              static_cast<unsigned long long>(m_x19), static_cast<unsigned long long>(m_x20),
+                              static_cast<unsigned long long>(m_x21), static_cast<unsigned long long>(m_x22));
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t insn = w[8 + k];
+                    if ((insn & 0xFC000000u) == 0x94000000u) {
+                        const int64_t imm26 = static_cast<int64_t>(static_cast<int32_t>(insn << 6) >> 6) * 4;
+                        const uint64_t tgt = static_cast<uint64_t>(static_cast<int64_t>(m_lr + static_cast<uint64_t>(k) * 4ull) + imm26);
+                        uint32_t tw[16]{};
+                        if (tgt >= 0x08020000ull && tgt < 0x10000000ull && read_guest(tgt, tw, sizeof(tw))) {
+                            platform::Log("stall:   main bl_tgt=0x%llx: %08x %08x %08x %08x | %08x %08x %08x %08x",
+                                          static_cast<unsigned long long>(tgt),
+                                          tw[0], tw[1], tw[2], tw[3], tw[4], tw[5], tw[6], tw[7]);
+                            platform::Log("stall:   main bl_tgt+32:     %08x %08x %08x %08x | %08x %08x %08x %08x",
+                                          tw[8], tw[9], tw[10], tw[11], tw[12], tw[13], tw[14], tw[15]);
+                        }
+                        break;
                     }
-                    break;
                 }
             }
         }
-        if (main_st->svc_num == 0x18 && main_st->x[1] >= 0x100000ull &&
-            main_st->x[1] < 0x4000000000ull && (main_st->x[1] & 3ull) == 0 &&
-            can_read_guest(main_st->x[1], 4)) {
+        if (m_svc == 0x18 && m_x1 >= 0x100000ull &&
+            m_x1 < 0x4000000000ull && (m_x1 & 3ull) == 0) {
             uint32_t h0 = 0;
-            std::memcpy(&h0, fastmem_base_ + main_st->x[1], 4);
-            platform::Log("stall:   main WaitSync h0=0x%x", h0);
+            if (read_guest(m_x1, &h0, sizeof(h0))) {
+                platform::Log("stall:   main WaitSync h0=0x%x", h0);
+            }
         }
-        if (main_st->svc_num == 0x34 && main_st->x[0] >= 0x10000000ull &&
-            main_st->x[0] < 0x4000000000ull && (main_st->x[0] & 3ull) == 0 &&
-            can_read_guest(main_st->x[0], 4)) {
+        if (m_svc == 0x34 && m_x0 >= 0x10000000ull &&
+            m_x0 < 0x4000000000ull && (m_x0 & 3ull) == 0) {
             uint32_t cur_val = 0;
-            std::memcpy(&cur_val, fastmem_base_ + main_st->x[0], 4);
-            platform::Log("stall:   main *x0=0x%x (want!=0x%llx)", cur_val,
-                          static_cast<unsigned long long>(main_st->x[2]));
+            if (read_guest(m_x0, &cur_val, sizeof(cur_val))) {
+                platform::Log("stall:   main *x0=0x%x (want!=0x%llx)", cur_val,
+                              static_cast<unsigned long long>(m_x2));
+            }
         }
-        uint64_t fp = main_st->x[29];
-        for (int f = 0; f < 8 && fp >= 0x10000000ull && fp < memory::kFastmemSize - 16ull && (fp & 7ull) == 0 &&
-                        can_read_guest(fp, 16); ++f) {
-            uint64_t nfp = 0, nlr = 0;
-            std::memcpy(&nfp, fastmem_base_ + fp, 8);
-            std::memcpy(&nlr, fastmem_base_ + fp + 8, 8);
+        uint64_t fp = m_fp;
+        for (int f = 0; f < 8 && fp >= 0x10000000ull && fp < memory::kFastmemSize - 16ull && (fp & 7ull) == 0; ++f) {
+            uint64_t frame[2]{};
+            if (!read_guest(fp, frame, sizeof(frame))) break;
+            const uint64_t nfp = frame[0];
+            const uint64_t nlr = frame[1];
             platform::Log("stall:   main bt[%d] fp=0x%llx lr=0x%llx", f,
                           static_cast<unsigned long long>(fp), static_cast<unsigned long long>(nlr));
             if (nfp <= fp) break;
@@ -6042,33 +6817,49 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
     for (size_t i = 0; i < kMaxGuestThreads; ++i) {
         if (!guest_threads_[i].used || !guest_threads_[i].started) continue;
         const auto& s = guest_threads_[i].handle.state;
-        const bool is_fin = guest_threads_[i].handle.finished;
+        const bool is_fin = __atomic_load_n(&guest_threads_[i].handle.finished, __ATOMIC_ACQUIRE);
         if (is_fin) continue;
-        const bool is_cv = (s.svc_num == 0x1c);
-        const bool is_ws = (s.svc_num == 0x18);
-        const bool is_mtx = (s.svc_num == 0x1a || s.svc_num == 0x1b);
-        const bool is_wa_hi = (s.svc_num == 0x34 && i >= 0x45u && i <= 0x68u);
-        const bool is_spin = (!is_cv && !is_ws && !is_mtx && s.svc_num != 0x34 && s.svc_num != 0x0b);
-        if (is_cv || is_spin || is_ws || is_mtx || is_wa_hi) {
-            const uint32_t s_svc = s.svc_num;
-            const uint64_t s_pc = s.pc;
-            const uint64_t s_lr = s.x[30];
-            const uint64_t s_x0 = s.x[0];
-            const uint64_t s_x1 = s.x[1];
-            const uint64_t s_fp = s.x[29];
+        const uint32_t s_svc = __atomic_load_n(&s.svc_num, __ATOMIC_RELAXED);
+        const bool is_cv = (s_svc == 0x1c);
+        const bool is_ws = (s_svc == 0x18);
+        const bool is_mtx = (s_svc == 0x1a || s_svc == 0x1b);
+        const bool is_wa = (s_svc == 0x34);
+        const bool is_slp = (s_svc == 0x0b);
+        const bool is_spin = (!is_cv && !is_ws && !is_mtx && !is_wa && !is_slp);
+        if (is_cv || is_spin || is_ws || is_mtx || is_wa || is_slp) {
+            const uint64_t s_pc = __atomic_load_n(&s.pc, __ATOMIC_RELAXED);
+            const uint64_t s_lr = __atomic_load_n(&s.x[30], __ATOMIC_RELAXED);
+            const uint64_t s_x0 = __atomic_load_n(&s.x[0], __ATOMIC_RELAXED);
+            const uint64_t s_x1 = __atomic_load_n(&s.x[1], __ATOMIC_RELAXED);
+            const uint64_t s_x2 = __atomic_load_n(&s.x[2], __ATOMIC_RELAXED);
+            const uint64_t s_x3 = __atomic_load_n(&s.x[3], __ATOMIC_RELAXED);
+            const uint64_t s_fp = __atomic_load_n(&s.x[29], __ATOMIC_RELAXED);
             uint32_t extra = 0;
-            if (s_svc == 0x18 && s_x1 >= 0x100000ull && s_x1 < 0x4000000000ull &&
-                can_read_guest(s_x1, 4)) {
-                std::memcpy(&extra, fastmem_base_ + s_x1, 4);
-            } else if (s_svc == 0x34 && s_x0 >= 0x100000ull && s_x0 < 0x4000000000ull &&
-                       can_read_guest(s_x0, 4)) {
-                std::memcpy(&extra, fastmem_base_ + s_x0, 4);
-            } else if (s_svc == 0x1a && s_x1 >= 0x100000ull && s_x1 < 0x4000000000ull &&
-                       can_read_guest(s_x1, 4)) {
-                std::memcpy(&extra, fastmem_base_ + s_x1, 4);
+            bool extra_readable = false;
+            if (s_svc == 0x18 && s_x1 >= 0x100000ull && s_x1 < 0x4000000000ull) {
+                extra_readable = read_guest(s_x1, &extra, sizeof(extra));
+            } else if (s_svc == 0x34 && s_x0 >= 0x100000ull && s_x0 < 0x4000000000ull) {
+                extra_readable = read_guest(s_x0, &extra, sizeof(extra));
+            } else if (s_svc == 0x1a && s_x1 >= 0x100000ull && s_x1 < 0x4000000000ull) {
+                extra_readable = read_guest(s_x1, &extra, sizeof(extra));
             }
             const char* kind = is_spin ? "SPIN"
-                                       : (is_cv ? "CV" : (is_ws ? "WS" : (is_mtx ? "MTX" : "WA")));
+                                       : (is_cv ? "CV"
+                                                : (is_ws ? "WS" : (is_mtx ? "MTX" : (is_wa ? "WA" : "SLP"))));
+#ifndef MARIACHII_PUBLIC_BUILD
+            if (is_ws) {
+                platform::Log("stall: thr 0x%zx %s c=%u p=%d svc=0x%x pc=0x%llx lr=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx val=0x%x(%s)",
+                              0x30000u + i, kind,
+                              s.core_id, guest_threads_[i].priority,
+                              s_svc,
+                              static_cast<unsigned long long>(s_pc),
+                              static_cast<unsigned long long>(s_lr),
+                              static_cast<unsigned long long>(s_x0),
+                              static_cast<unsigned long long>(s_x1),
+                              static_cast<unsigned long long>(s_x2),
+                              static_cast<unsigned long long>(s_x3), extra, ipc_.DebugEventName(extra));
+            } else
+#endif
             platform::Log("stall: thr 0x%zx %s c=%u p=%d svc=0x%x pc=0x%llx lr=0x%llx x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx val=0x%x",
                           0x30000u + i, kind,
                           s.core_id, guest_threads_[i].priority,
@@ -6077,11 +6868,11 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
                           static_cast<unsigned long long>(s_lr),
                           static_cast<unsigned long long>(s_x0),
                           static_cast<unsigned long long>(s_x1),
-                          static_cast<unsigned long long>(s.x[2]),
-                          static_cast<unsigned long long>(s.x[3]), extra);
+                          static_cast<unsigned long long>(s_x2),
+                          static_cast<unsigned long long>(s_x3), extra);
             if (s_svc == 0x34 && s_x0 >= 0x100000ull && s_x0 < 0x4000000000ull &&
-                can_read_guest(s_x0, 4) &&
-                ((s_x1 == kArbWaitIfEqual && extra != static_cast<uint32_t>(s.x[2])) ||
+                extra_readable &&
+                ((s_x1 == kArbWaitIfEqual && extra != static_cast<uint32_t>(s_x2)) ||
                  s_lr == 0xd10181cull)) {
                 ArbBucket& ab = BucketFor(s_x0);
                 const uint32_t wcnt = ab.waiter_count.load(std::memory_order_acquire);
@@ -6100,20 +6891,22 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
                 }
                 platform::Log("stall:   ARB_DIAG thr=0x%zx addr=0x%llx mem=0x%x exp=0x%llx wcnt=%u tr=%d in_b=%d match=%d woken=%d",
                               0x30000u + i, static_cast<unsigned long long>(s_x0), extra,
-                              static_cast<unsigned long long>(s.x[2]), wcnt, tr, in_b, match, woken);
-                if (s_lr >= 0x08020040ull && s_lr < 0x10000000ull && (s_lr & 3ull) == 0 &&
-                    can_read_guest(s_lr - 32, 64)) {
-                    const auto* lw = reinterpret_cast<const uint32_t*>(fastmem_base_ + s_lr);
-                    platform::Log("stall:   lr-32: %08x %08x %08x %08x | %08x %08x %08x %08x",
-                                  lw[-8], lw[-7], lw[-6], lw[-5], lw[-4], lw[-3], lw[-2], lw[-1]);
-                    platform::Log("stall:   lr+0:  %08x %08x %08x %08x | %08x %08x %08x %08x",
-                                  lw[0], lw[1], lw[2], lw[3], lw[4], lw[5], lw[6], lw[7]);
+                              static_cast<unsigned long long>(s_x2), wcnt, tr, in_b, match, woken);
+                if (s_lr >= 0x08020040ull && s_lr < 0x10000000ull && (s_lr & 3ull) == 0) {
+                    uint32_t lw[16]{};
+                    if (read_guest(s_lr - 32ull, lw, sizeof(lw))) {
+                        platform::Log("stall:   lr-32: %08x %08x %08x %08x | %08x %08x %08x %08x",
+                                      lw[0], lw[1], lw[2], lw[3], lw[4], lw[5], lw[6], lw[7]);
+                        platform::Log("stall:   lr+0:  %08x %08x %08x %08x | %08x %08x %08x %08x",
+                                      lw[8], lw[9], lw[10], lw[11], lw[12], lw[13], lw[14], lw[15]);
+                    }
                 }
             } else if ((s_svc == 0x1b || s_svc == 0x1a) &&
                        ((s_svc == 0x1b ? s_x0 : s_x1) >= 0x100000ull &&
                         (s_svc == 0x1b ? s_x0 : s_x1) < 0x4000000000ull)) {
                 const uint64_t maddr = (s_svc == 0x1b) ? s_x0 : s_x1;
-                const bool readable = can_read_guest(maddr, 4);
+                uint32_t mtx_probe = extra;
+                const bool readable = (s_svc == 0x1a) ? extra_readable : read_guest(maddr, &mtx_probe, sizeof(mtx_probe));
                 MtxBucket& mb = MtxBucketFor(maddr);
                 const uint32_t wcnt = mb.waiter_count.load(std::memory_order_acquire);
                 const int tr = pthread_mutex_trylock(&mb.mtx);
@@ -6150,9 +6943,11 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
             }
             {
                 uint64_t bt0_lr = 0;
-                if (s_fp >= 0x10000000ull && s_fp < memory::kFastmemSize - 16ull &&
-                    (s_fp & 7ull) == 0 && can_read_guest(s_fp, 16)) {
-                    std::memcpy(&bt0_lr, fastmem_base_ + s_fp + 8, 8);
+                if (s_fp >= 0x10000000ull && s_fp < memory::kFastmemSize - 16ull && (s_fp & 7ull) == 0) {
+                    uint64_t frame0[2]{};
+                    if (read_guest(s_fp, frame0, sizeof(frame0))) {
+                        bt0_lr = frame0[1];
+                    }
                 }
                 const uint64_t sig = (static_cast<uint64_t>(s_svc) << 48) ^ s_lr ^
                                      (bt0_lr * 0x9e3779b97f4a7c15ull);
@@ -6165,10 +6960,11 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
                     seen_bt_sig[seen_bt_cnt++] = sig;
                     uint64_t fp = s_fp;
                     for (int f = 0; f < 6 && fp >= 0x10000000ull && fp < memory::kFastmemSize - 16ull &&
-                                    (fp & 7ull) == 0 && can_read_guest(fp, 16); ++f) {
-                        uint64_t nfp = 0, nlr = 0;
-                        std::memcpy(&nfp, fastmem_base_ + fp, 8);
-                        std::memcpy(&nlr, fastmem_base_ + fp + 8, 8);
+                                    (fp & 7ull) == 0; ++f) {
+                        uint64_t frame[2]{};
+                        if (!read_guest(fp, frame, sizeof(frame))) break;
+                        const uint64_t nfp = frame[0];
+                        const uint64_t nlr = frame[1];
                         platform::Log("stall:   thr 0x%zx bt[%d] fp=0x%llx lr=0x%llx",
                                       0x30000u + i, f, static_cast<unsigned long long>(fp),
                                       static_cast<unsigned long long>(nlr));
@@ -6178,19 +6974,59 @@ void Microkernel::DumpStallState(const cpu::CpuState* main_st, bool force) {
                 }
             }
 #ifndef MARIACHII_PUBLIC_BUILD
-            if (is_spin && s_pc >= 0x08020000ull && s_pc < 0x10000000ull && (s_pc & 3ull) == 0 &&
-                can_read_guest(s_pc, 64)) {
-                bool pc_seen = false;
-                for (size_t k = 0; k < seen_pc_cnt; ++k) {
-                    if (seen_pc[k] == s_pc) { pc_seen = true; break; }
-                }
-                if (!pc_seen && seen_pc_cnt < 8u) {
-                    seen_pc[seen_pc_cnt++] = s_pc;
-                    const auto* w = reinterpret_cast<const uint32_t*>(fastmem_base_ + s_pc);
-                    platform::Log("stall:   insns@pc+0:  %08x %08x %08x %08x %08x %08x %08x %08x",
-                                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-                    platform::Log("stall:   insns@pc+32: %08x %08x %08x %08x %08x %08x %08x %08x",
-                                  w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
+            if (is_spin && s_pc >= 0x08020000ull && s_pc < memory::kFastmemSize - 192ull && (s_pc & 3ull) == 0) {
+                uint32_t w_head[16]{};
+                if (read_guest(s_pc, w_head, sizeof(w_head))) {
+                    const uint64_t s_x8 = __atomic_load_n(&s.x[8], __ATOMIC_RELAXED);
+                    const uint64_t s_x9 = __atomic_load_n(&s.x[9], __ATOMIC_RELAXED);
+                    const uint64_t s_x11 = __atomic_load_n(&s.x[11], __ATOMIC_RELAXED);
+                    const uint64_t s_x20 = __atomic_load_n(&s.x[20], __ATOMIC_RELAXED);
+                    const uint64_t s_x21 = __atomic_load_n(&s.x[21], __ATOMIC_RELAXED);
+                    platform::Log("stall:   spin_regs thr=0x%zx x8=0x%llx x9=0x%llx x11=0x%llx x20=0x%llx x21=0x%llx",
+                                  0x30000u + i,
+                                  static_cast<unsigned long long>(s_x8),
+                                  static_cast<unsigned long long>(s_x9),
+                                  static_cast<unsigned long long>(s_x11),
+                                  static_cast<unsigned long long>(s_x20),
+                                  static_cast<unsigned long long>(s_x21));
+                    if (s_x8 >= 0x100000ull && s_x8 < memory::kFastmemSize - 32ull && (s_x8 & 7ull) == 0) {
+                        uint64_t q[4]{};
+                        if (read_guest(s_x8, q, sizeof(q))) {
+                            platform::Log("stall:   [x8+0..24]: %016llx %016llx %016llx %016llx",
+                                          static_cast<unsigned long long>(q[0]),
+                                          static_cast<unsigned long long>(q[1]),
+                                          static_cast<unsigned long long>(q[2]),
+                                          static_cast<unsigned long long>(q[3]));
+                        }
+                    }
+                    bool pc_seen = false;
+                    for (size_t k = 0; k < seen_pc_cnt; ++k) {
+                        if (seen_pc[k] == s_pc) { pc_seen = true; break; }
+                    }
+                    if (!pc_seen && seen_pc_cnt < 8u) {
+                        seen_pc[seen_pc_cnt++] = s_pc;
+                        uint32_t w_prev[8]{};
+                        if (s_pc >= 0x08020020ull && read_guest(s_pc - 32ull, w_prev, sizeof(w_prev))) {
+                            platform::Log("stall:   insns@pc-32: %08x %08x %08x %08x %08x %08x %08x %08x",
+                                          w_prev[0], w_prev[1], w_prev[2], w_prev[3],
+                                          w_prev[4], w_prev[5], w_prev[6], w_prev[7]);
+                        }
+                        platform::Log("stall:   insns@pc+0:  %08x %08x %08x %08x %08x %08x %08x %08x",
+                                      w_head[0], w_head[1], w_head[2], w_head[3],
+                                      w_head[4], w_head[5], w_head[6], w_head[7]);
+                        platform::Log("stall:   insns@pc+32: %08x %08x %08x %08x %08x %08x %08x %08x",
+                                      w_head[8], w_head[9], w_head[10], w_head[11],
+                                      w_head[12], w_head[13], w_head[14], w_head[15]);
+                        uint32_t w_tail[16]{};
+                        if (read_guest(s_pc + 64ull, w_tail, sizeof(w_tail))) {
+                            platform::Log("stall:   insns@pc+64: %08x %08x %08x %08x %08x %08x %08x %08x",
+                                          w_tail[0], w_tail[1], w_tail[2], w_tail[3],
+                                          w_tail[4], w_tail[5], w_tail[6], w_tail[7]);
+                            platform::Log("stall:   insns@pc+96: %08x %08x %08x %08x %08x %08x %08x %08x",
+                                          w_tail[8], w_tail[9], w_tail[10], w_tail[11],
+                                          w_tail[12], w_tail[13], w_tail[14], w_tail[15]);
+                        }
+                    }
                 }
             }
 #endif
@@ -6289,7 +7125,7 @@ void Microkernel::BoostMutexOwner(uint32_t owner_h, int32_t waiter_prio) {
             int32_t cur = __atomic_load_n(inh_ptr, __ATOMIC_ACQUIRE);
             bool boosted = false;
             while (wp < cur) {
-                if (__atomic_compare_exchange_n(inh_ptr, &cur, wp, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                if (__atomic_compare_exchange_n(inh_ptr, &cur, wp, false, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
                     boosted = true;
                     break;
                 }
@@ -6347,6 +7183,9 @@ uint64_t Microkernel::AcquireGuestMutex(uint64_t addr, uint32_t tag, const cpu::
     if (reacquire && mb.waiter_count.load(std::memory_order_acquire) == 0u) {
         uint32_t free = 0;
         if (word->compare_exchange_strong(free, tag, std::memory_order_acq_rel)) return kResultSuccess;
+    } else if (!reacquire && ((expected_owner & 0x3fffffffu) == 0u ||
+                              word->load(std::memory_order_acquire) != (expected_owner | 0x40000000u))) {
+        return kResultSuccess;
     }
     pthread_mutex_lock(&mb.mtx);
     uint32_t cur = word->load(std::memory_order_acquire);
@@ -6417,7 +7256,17 @@ uint64_t Microkernel::AcquireGuestMutex(uint64_t addr, uint32_t tag, const cpu::
         node.stamp.Finish(static_cast<uint8_t>(priority));
         return kResultSuccess;
     }
+    return FinishMutexWait(mb, node, state, priority);
+}
+
+uint64_t Microkernel::FinishMutexWait(MtxBucket& mb, MtxWaiter& node, const cpu::CpuState& state,
+                                      int32_t priority) {
+    auto* const waiting_owner = node.waiting_owner;
     while (!node.granted && !stop_requested_.load(std::memory_order_acquire)) {
+        if (Pausing()) {
+            Park(state, WaitSite::Mutex, 0, &mb.mtx, &node.granted, nullptr, &node);
+            continue;
+        }
         MARIACHII_COND_WAIT(node.wake_cv ? node.wake_cv : &mb.cv, &mb.mtx, "AcquireGuestMutex");
     }
     if (!node.granted) {

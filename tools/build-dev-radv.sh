@@ -5,12 +5,22 @@
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 output="$root/.deps/radv-pgo-use/lib"
-jobs=${JOBS:-6}
+jobs=${JOBS:-4}
+if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "build-dev-radv.sh: JOBS must be a positive integer (got '$jobs')" >&2
+    exit 2
+fi
+for tool in meson ninja rsync git sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-dev-radv.sh: missing required host tool '$tool'" >&2
+        exit 2
+    fi
+done
 vulkan="$root/../PS5_Vulkan"
 mesa="$root/../PS5_Mesa"
-deps="$root/../PS5_Lichii/.deps"
+deps="$root/../PS5_Mariachii_deps"
 sdk="${PS5_PAYLOAD_SDK:-$deps/native/ps5-payload-sdk}"
-profile="${RADV_PGO_PROFILE:-$deps/ps5-pgo/lichii.profdata}"
+profile="${RADV_PGO_PROFILE:-$deps/ps5-pgo/mariachii.profdata}"
 work="$root/.deps/radv-pgo-use"
 source_tree="$root/.deps/radv-pgo-src"
 build="$work/build"

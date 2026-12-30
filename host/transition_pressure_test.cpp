@@ -329,9 +329,35 @@ bool Attachments() {
     CHECK(AttachmentPlacement::Growth(35 * MiB, 128 * MiB, 1900 * MiB, MiB) == 36 * MiB);
     return true;
 }
+bool PipelineIndexSelectiveRemove() {
+    mariachii::gpu::PipelineIndex idx;
+    idx.Reset();
+    auto a = idx.Begin({0x1000ull, 0x2000ull, 1ull}, 1u);
+    CHECK(a.compile);
+    idx.Publish(a.index, 11u);
+    auto b = idx.Begin({0x1000ull, 0x3000ull, 2ull}, 1u);
+    CHECK(b.compile);
+    idx.Publish(b.index, 22u);
+    auto c = idx.Begin({0x4000ull, 0x5000ull, 3ull}, 1u); // simulates GS/Mesh entry matched via pid predicate
+    CHECK(c.compile);
+    idx.Publish(c.index, 33u);
+    // Selectively remove entries matching fs==0x2000 or pid==33 without nuking entry b (pid==22).
+    const uint32_t removed = idx.RemoveIf([](const mariachii::gpu::PipelineIndex::Key& k, uint32_t pid) {
+        return k.fs == 0x2000ull || pid == 33u;
+    });
+    CHECK(removed == 2u);
+    auto b_hit = idx.Begin({0x1000ull, 0x3000ull, 2ull}, 2u);
+    CHECK(!b_hit.compile && b_hit.pipeline == 22u);
+    auto a_miss = idx.Begin({0x1000ull, 0x2000ull, 1ull}, 2u);
+    CHECK(a_miss.compile && a_miss.pipeline == 0u);
+    idx.Publish(a_miss.index, 44u);
+    auto c_miss = idx.Begin({0x4000ull, 0x5000ull, 3ull}, 2u);
+    CHECK(c_miss.compile && c_miss.pipeline == 0u);
+    return true;
+}
 } // namespace
 
 int main() {
     return CommandUploads() && ShaderAllocation() && PipelineRecovery() && CaptureSelection() &&
-                   CubeTargets() && Attachments() ? 0 : 1;
+                   CubeTargets() && Attachments() && PipelineIndexSelectiveRemove() ? 0 : 1;
 }

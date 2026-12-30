@@ -38,8 +38,9 @@ struct GeometryResidency {
         uint64_t h0, h1, h2, h3, hm, h4, h5;
     };
     static constexpr uint8_t kMissNone = 0u;
-    static constexpr uint8_t kMissSkipStatic = 1u;   // dirty or out-of-range and not present in s_static_vb
-    static constexpr uint8_t kMissCleanSampled = 2u; // clean & in-range; miss_samples[i] already computed
+    static constexpr uint8_t kMissSkipStatic = 1u;      // dirty or out-of-range and not present in s_static_vb
+    static constexpr uint8_t kMissCleanSampled = 2u;    // clean & in-range; miss_samples[i] already computed
+    static constexpr uint8_t kMissCleanNotInTable = 3u; // clean & in-range & confirmed absent from s_static_vb
 
     View view{};
     uint16_t matches[GeometryPlan::kSlots];
@@ -115,7 +116,7 @@ struct GeometryResidency {
                 *out_miss_state = in_table ? kMissNone : kMissSkipStatic;
             } else {
                 *out_samples = ReadSamples(view.guest + cpu, root.sz);
-                *out_miss_state = kMissCleanSampled;
+                *out_miss_state = in_table ? kMissCleanSampled : kMissCleanNotInTable;
             }
         }
         return kMiss;
@@ -125,6 +126,18 @@ struct GeometryResidency {
     void Probe(uint32_t first, uint32_t end, Dirty dirty) {
         const auto& p = *view.plan;
         for (auto i = first; i < end; ++i) {
+            if (i + 6u < end) {
+                __builtin_prefetch(&p.table[p.roots[i + 6u]], 0, 1);
+            }
+            if (i + 3u < end) {
+                const auto& r3 = p.table[p.roots[i + 3u]];
+                if (r3.sz >= 64u && r3.sz <= 33554432u) {
+                    __builtin_prefetch(&view.slots[Hash(r3.cpu_va)], 0, 1);
+                    if (view.guest != nullptr && r3.cpu_va < 0x4000000000ull - r3.sz) {
+                        __builtin_prefetch(view.guest + r3.cpu_va, 0, 1);
+                    }
+                }
+            }
             matches[i] = Lookup(p.table[p.roots[i]], dirty, &miss_state[i], &miss_samples[i]);
         }
     }
@@ -136,7 +149,7 @@ struct GeometryResidency {
         if (!view.plan || view.plan->roots.size() < 64) return;
         const auto n = static_cast<uint32_t>(view.plan->roots.size());
         while (checked < n && !stop.load(std::memory_order_relaxed)) {
-            const auto end = std::min(n, checked + 32u);
+            const auto end = std::min(n, checked + 128u);
             if (!read(revision, [&] { Probe(checked, end, dirty); })) break;
             checked = end;
         }
@@ -147,7 +160,11 @@ struct GeometryResidency {
     uint32_t Publish() {
         auto& p = *view.plan;
         uint32_t count = 0;
-        for (size_t i = 0; i < p.roots.size(); ++i) {
+        const size_t n = p.roots.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (i + 8u < n) {
+                __builtin_prefetch(&p.table[p.roots[i + 8u]], 1, 1);
+            }
             const auto idx = matches[i];
             if (idx == kMiss) continue;
             auto& root = p.table[p.roots[i]];

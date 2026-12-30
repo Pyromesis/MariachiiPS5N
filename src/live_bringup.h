@@ -11,6 +11,10 @@
 
 namespace mariachii {
 
+// A user-confirmed state restart stays with the current title, even if a developer
+// changes the next-launch shortcut in the meantime.
+enum class StateHandoff { None, Requested, Failed, NoPicture };
+
 // Boots a real Switch / Switch 2 ExeFS (rtld + main + subsdk* + sdk) on PS5 Pro,
 // driving the animated Game Loader on the shared VkContext/UiRenderer and wiring
 // live settings + the GPU-composited Performance Overlay into gameplay.
@@ -21,6 +25,6 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
                          const ui::LaunchSelection* launch_sel = nullptr,
                          bool* out_return_to_menu = nullptr, uint64_t* out_played_id = nullptr,
                          ui::LibraryIssue* out_issue = nullptr,
-                         bool* out_soft_restart = nullptr);
+                         bool* out_soft_restart = nullptr, StateHandoff* handoff = nullptr);
 
 } // namespace mariachii

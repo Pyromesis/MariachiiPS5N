@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Hardened Cloudflare Tunnel config: routes ONLY PS5 /v1/* ingest endpoints
+# to 127.0.0.1:8787 and rejects all other paths with 404.
+
+tunnel: replace-with-tunnel-uuid
+credentials-file: /etc/cloudflared/tunnel-credentials.json
+
+ingress:
+  - hostname: ingest.example.invalid
+    path: ^/v1/(handshake|crashes|reports(/.*)?)$
+    service: http://127.0.0.1:8787
+  - service: http_status:404

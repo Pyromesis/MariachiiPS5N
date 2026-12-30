@@ -388,23 +388,23 @@ struct GuestResidencyTest {
         constexpr uint64_t t = 8'000'000'000ull;
         const auto group = kFirst + 64;
         auto hints = [&](uint64_t now) {
-            for (auto page : {0, 2, 8, 2, 4, 10}) mem.NoteReserveReturn(group + page, now);
+            for (auto page : {0, 2, 8, 2, 4, 10}) mem.NoteReserveReturn(group + page, now, mem.CurrentPrefetchEpoch());
             mem.DrainStrideRingLocked();
             return !mem.prefetch_q_count_;
         };
         CHECK(hints(t));
-        mem.NoteReserveReturn(group + 14, t + 2'000'000'000ull);
+        mem.NoteReserveReturn(group + 14, t + 2'000'000'000ull, mem.CurrentPrefetchEpoch());
         mem.DrainStrideRingLocked();
         CHECK(!mem.prefetch_q_count_);
         mem.CancelPendingPrefetch();
         CHECK(hints(t + 2'000'000'000ull));
-        mem.NoteReserveReturn(group + 11, t + 2'005'000'000ull);
+        mem.NoteReserveReturn(group + 11, t + 2'005'000'000ull, mem.CurrentPrefetchEpoch());
         mem.DrainStrideRingLocked();
         CHECK(mem.prefetch_q_count_ == 1 && mem.prefetch_q_[0].unit_begin == group &&
               mem.prefetch_q_[0].unit_count == 16 &&
               mem.prefetch_q_[0].flags == GuestMemory::PrefetchRequest::kReserveOnly);
-        mem.PushSignalSafeStrideHint(group + 8, 8, true);
-        mem.PushSignalSafeStrideHint(group + 16, 16, true);
+        mem.PushSignalSafeStrideHint(group + 8, 8, true, mem.CurrentPrefetchEpoch());
+        mem.PushSignalSafeStrideHint(group + 16, 16, true, mem.CurrentPrefetchEpoch());
         mem.DrainStrideRingLocked();
         CHECK(mem.prefetch_q_count_ == 2 && mem.prefetch_q_[0].unit_count == 16 &&
               mem.prefetch_q_[1].unit_begin == group + 16 && mem.prefetch_q_[1].unit_count == 16);
@@ -412,11 +412,22 @@ struct GuestResidencyTest {
         mem.residency_.prefetch_warmed.store(1024);
         CHECK(mem.ReserveReadAheadFull());
         CHECK(hints(t + 2'006'000'000ull));
-        mem.NoteReserveReturn(group + 11, t + 2'007'000'000ull);
+        mem.NoteReserveReturn(group + 11, t + 2'007'000'000ull, mem.CurrentPrefetchEpoch());
         mem.DrainStrideRingLocked();
         CHECK(!mem.prefetch_q_count_);
         mem.residency_.prefetch_warmed.store(0);
         CHECK(!mem.ReserveReadAheadFull());
+        // A full budget blocked the sixth distinct page. A duplicate and
+        // two new faults cannot retry it. The ninth page may try again.
+        for (auto offset : {11, 7, 13}) mem.NoteReserveReturn(group + offset, t + 2'008'000'000ull, mem.CurrentPrefetchEpoch());
+        mem.DrainStrideRingLocked();
+        CHECK(!mem.prefetch_q_count_);
+        mem.NoteReserveReturn(group + 15, t + 2'009'000'000ull, mem.CurrentPrefetchEpoch());
+        mem.DrainStrideRingLocked();
+        CHECK(mem.prefetch_q_count_ == 1 && mem.prefetch_q_[0].unit_begin == group &&
+              mem.prefetch_q_[0].unit_count == 16 &&
+              mem.prefetch_q_[0].flags == GuestMemory::PrefetchRequest::kReserveOnly);
+        mem.CancelPendingPrefetch();
         mem.stop_stock_.store(false);
         CHECK(!pthread_create(&mem.stock_thread_, nullptr, GuestMemory::StockWorkerEntry, &mem));
         mem.stock_thread_running_ = true;
@@ -426,7 +437,7 @@ struct GuestResidencyTest {
         CHECK(mem.EnsureWarm(kFirst, Address(0)));
         CHECK(mem.EnsureWarm(kFirst + 1, Address(1)));
         CHECK(mem.unit_table_[kFirst].load() & GuestMemory::kMissingBackingBit);
-        mem.PushSignalSafeStrideHint(kFirst + 2, 4, false);
+        mem.PushSignalSafeStrideHint(kFirst + 2, 4, false, mem.CurrentPrefetchEpoch());
         mem.DrainStrideRingLocked();
         CHECK(mem.prefetch_q_count_ == 1);
         const auto req = mem.prefetch_q_[0];
@@ -481,14 +492,102 @@ struct GuestResidencyTest {
         CHECK(mem.prefetch_q_count_ == 1 && mem.prefetch_q_[0].unit_begin == kFirst + 16 &&
               mem.prefetch_q_[0].unit_count == 16 &&
               mem.prefetch_q_[0].flags == GuestMemory::PrefetchRequest::kReserveOnly);
+        const auto old_epoch = mem.CurrentPrefetchEpoch();
+        mem.CancelPendingPrefetch();
+        // An old demand restore finishes after the queue was cancelled.
+        mem.PushSignalSafeStrideHint(kFirst + 16, 12, true, old_epoch);
+        mem.DrainStrideRingLocked();
+        CHECK(!mem.prefetch_q_count_);
+        // Do not wait for the final unit. It may already be mapped and
+        // never reach the predictor. Renew just once in this group.
+        const auto issued = mem.stride_ring_write_.load();
+        mem.ContinueReserveStride(kFirst + 19);
+        mem.ContinueReserveStride(kFirst + 20);
+        CHECK(mem.stride_ring_write_.load() == issued + 1);
+        mem.ContinueReserveStride(kFirst + 21);
+        mem.ContinueReserveStride(kFirst + 22);
+        mem.ContinueReserveStride(kFirst + 23);
+        CHECK(mem.stride_ring_write_.load() == issued + 1);
+        mem.DrainStrideRingLocked();
+        CHECK(mem.prefetch_q_count_ == 1 && mem.prefetch_q_[0].unit_begin == kFirst + 24 &&
+              mem.prefetch_q_[0].unit_count == 16 &&
+              mem.prefetch_q_[0].flags == GuestMemory::PrefetchRequest::kReserveOnly);
         mem.CancelPendingPrefetch();
         CHECK(bool(mem.unit_table_[kFirst + 3].load() & GuestMemory::kMissingBackingBit) ==
               (ms.free_bytes < GuestMemory::kGameplayColdEnterWater));
         return true;
     }
 
+    static bool CompactScattered(GuestMemory& mem, size_t pages) {
+        // A partial return leaves about a quarter of each full slab empty.
+        // Consume the tail slab first so no single destination is big enough.
+        constexpr uint32_t half = PackedSlab::kCapacity * PackedSlab::kChunk / 2;
+        for (size_t p = 4; p < pages; ++p) {
+            CHECK(mem.GetUnitState(kFirst + p) == UnitState::Packed);
+            const auto slot = mem.unit_table_[kFirst + p].load() >> GuestMemory::kPhysShift;
+            CHECK(slot < GuestMemory::kMaxPackedSlots);
+            const size_t slab = mem.packed_slots_[slot].slab_idx;
+            CHECK(slab < GuestMemory::kMaxFlexPackSlabs);
+            if (p % 4 == 0 || mem.flex_slabs_[slab].pool.FreeBytes() >= half)
+                CHECK(mem.EnsureWarm(kFirst + p, Address(p)));
+        }
+        mem.ReapPackedSlots();
+        for (const auto& slab : mem.flex_slabs_)
+            if (slab.pool.Base()) CHECK(slab.pool.FreeBytes() < half);
+        const auto physical = mem.PackedDmBytes(), logical = mem.packed_bytes_.load();
+        const auto count = mem.packed_units_.load();
+        GuestMemory::LazyRangeSnap range{kBase, pages * kUnitSize, kFirst, pages, 0};
+        std::vector<uint8_t> scratch(kUnitSize);
+        auto fold = [&](bool returning = false) {
+            return mem.CompactPackedDm(scratch.data(), &range, 1, ColdReserve::kBatch, returning);
+        };
+        mem.fault_active_.store(1);
+        CHECK(fold() == 0 && fold(true) == 0);
+        mem.fault_active_.store(0);
+        ps5_memory_stats before{}, after{};
+        CHECK(ps5_memory_query(&before));
+        size_t moved = 0;
+        for (unsigned i = 0; i < 12; ++i) {
+            const size_t n = fold();
+            CHECK(n <= ColdReserve::kBatch);
+            if (!n) break;
+            moved += n;
+        }
+        CHECK(ps5_memory_query(&after));
+        CHECK(moved > ColdReserve::kBatch && physical >= mem.PackedDmBytes() + 2 * PackedSlab::kBytes);
+        CHECK(after.free_bytes - before.free_bytes == physical - mem.PackedDmBytes());
+        CHECK(fold() == 0 && count == mem.packed_units_.load() && logical == mem.packed_bytes_.load());
+
+        // Force a burst of scattered restores with one fault still reading a
+        // payload. Only other published pages may move and no new slab can grow.
+        for (size_t p = 4; p < pages; ++p)
+            if (p % 4 != 3) CHECK(mem.EnsureWarm(kFirst + p, Address(p)));
+        mem.ReapPackedSlots();
+        const auto partial = mem.PackedDmBytes();
+        const auto remaining = mem.packed_units_.load();
+        const auto held = kFirst + 7;
+        CHECK(mem.GetUnitState(held) == UnitState::Packed);
+        mem.fault_active_.store(1);
+        const auto word = mem.LockUnit(held);
+        auto& slot = mem.packed_slots_[word >> GuestMemory::kPhysShift];
+        const auto* ptr = slot.data;
+        mem.host_io_active_.store(1);
+        CHECK(!fold(true));
+        mem.host_io_active_.store(0);
+        CHECK(!fold() && fold(true) > 0);
+        CHECK(ptr == slot.data && slot.state.load() == 1u);
+        mem.UnlockUnit(held, word);
+        for (unsigned i = 0; i < 12 && fold(true); ++i) {}
+        mem.fault_active_.store(0);
+        CHECK(mem.PackedDmBytes() < partial && remaining == mem.packed_units_.load());
+        return true;
+    }
+
+    enum class ReserveTest { Reuse, Hysteresis, Fragmented };
     static bool IdleReserve(GuestMemory& mem, uint64_t capacity_mib, uint64_t window_mib,
-                            bool check_stop = false) {
+                            ReserveTest test = ReserveTest::Reuse) {
+        const bool check_stop = test == ReserveTest::Hysteresis;
+        const bool fragmented = test == ReserveTest::Fragmented;
         constexpr uint64_t mib = 1ull << 20;
         const size_t pages = (check_stop ? 896 : 128) * mib / kUnitSize;
         mariachii_host_set_dm_pool_bytes(capacity_mib * mib);
@@ -522,13 +621,21 @@ struct GuestResidencyTest {
             pattern(page);
             std::memcpy(mem.FastmemBase() + Address(page), raw.data(), kUnitSize);
         }
-        CHECK(mem.CoolRange(kFirst, pages + 4) == pages + 4);
+        if (!check_stop) {
+            CHECK(mem.CoolRange(kFirst, 1) == 1);
+            CHECK(mem.IsolatedParkedPage(mem.unit_table_[kFirst].load()));
+        }
+        const size_t start = check_stop ? 0 : 1;
+        CHECK(mem.CoolRange(kFirst + start, pages + 4 - start) == pages + 4 - start);
+        CHECK(!mem.IsolatedParkedPage(mem.unit_table_[kFirst].load()));
         for (size_t page = 0; page < pages + 4; ++page) {
             mem.park_sec_[kFirst + page].store(1);
             mem.history_[kFirst + page].no_swap_until.store(0);
         }
         mem.PinUnit(kFirst + pages + 2);
         mem.history_[kFirst + pages + 3].no_swap_until.store(UINT32_MAX);
+        const auto recent = mem.CountColdUnits(ColdReserve::kMinAge);
+        CHECK(recent.too_recent == pages + 2 && !recent.candidates && !recent.reserve_live);
         const auto census = mem.CountColdUnits(180);
         CHECK(census.mapped >= 1 && census.parked == pages + 4 && census.protected_units == 2);
         CHECK(census.candidates == pages + 2 && !census.poor_fit);
@@ -539,6 +646,38 @@ struct GuestResidencyTest {
         ps5_memory_stats before{}, after{};
         CHECK(ps5_memory_query(&before));
         CHECK(before.free_bytes > 1536 * mib && before.free_bytes < ColdReserve::kEnter);
+        if (!check_stop) {
+            // At the storage cutoff a speculative 2 MiB slab would
+            // reactivate swap writes and cool previously active pages.
+            int64_t extra = -1;
+            const uint64_t pressure = before.free_bytes - ColdReserve::kStorageFloor;
+            CHECK(sceKernelAllocateDirectMemory(0, 0, pressure, 2 * mib, 0, &extra) == 0);
+            CHECK(ps5_memory_query(&after) && after.free_bytes == ColdReserve::kStorageFloor);
+            mem.stop_stock_.store(false);
+            CHECK(pthread_create(&mem.pack_thread_, nullptr, GuestMemory::PackWorkerEntry, &mem) == 0);
+            usleep(200000);
+            mem.stop_stock_.store(true);
+            pthread_join(mem.pack_thread_, nullptr);
+            CHECK(!mem.packed_units_.load() && !mem.PackedDmBytes());
+            CHECK(mem.residency_.writes.load() == initial_writes);
+            CHECK(mem.GetUnitState(kFirst + pages + 4) == UnitState::Warm);
+            CHECK(sceKernelReleaseDirectMemory(extra, pressure) == 0);
+        }
+        if (fragmented) {
+            // Leave 2 MiB before the swap cutoff and prevent half the units
+            // of each physical block from moving. Waiting for 32 MiB of
+            // empty slots would stall indefinitely after the first slab.
+            CHECK(before.free_bytes == ColdReserve::kStorageFloor + 2 * mib);
+            for (size_t p = 1; p < pages; p += 2)
+                mem.history_[kFirst + p].no_swap_until.store(UINT32_MAX);
+            platform::MemoryAccount::GpuRequest pending(2 * mib);
+            size_t flex = 32 * mib;
+            uint16_t slab = UINT16_MAX;
+            CHECK(!mem.FlexPackAlloc(kFirst, raw.data(), 8192, &slab, &flex,
+                                     GuestMemory::SlabGrowth::Reserve));
+            CHECK(!mem.PackedDmBytes());
+        }
+        const size_t expected = fragmented ? pages / 2 : pages;
         if (check_stop) mem.host_io_active_.store(1);
         mem.stop_stock_.store(false);
         CHECK(pthread_create(&mem.pack_thread_, nullptr, GuestMemory::PackWorkerEntry, &mem) == 0);
@@ -548,7 +687,7 @@ struct GuestResidencyTest {
             CHECK(!mem.packed_units_.load());
             mem.host_io_active_.store(0);
         }
-        for (unsigned i = 0; i < (check_stop ? 1150u : 500u) && mem.packed_units_.load() < pages; ++i) {
+        for (unsigned i = 0; i < (check_stop ? 1150u : 500u) && mem.packed_units_.load() < expected; ++i) {
             if (check_stop && ps5_memory_query(&after) && after.free_bytes > ColdReserve::kExit) {
                 // Enough cold pages remain for further packing. Stop at the
                 // upper watermark, including after a fresh pressure reading.
@@ -578,6 +717,11 @@ struct GuestResidencyTest {
             CHECK(after.free_bytes < ColdReserve::kExit + 32 * mib);
             CHECK(slabs > 0 && slabs < ColdReserve::kSlabLimit);
             CHECK(mem.packed_units_.load() < pages);
+        } else if (fragmented) {
+            CHECK(mem.packed_units_.load() == expected);
+            CHECK(after.free_bytes >= before.free_bytes + 20 * mib);
+            for (size_t p = 1; p < pages; p += 2)
+                CHECK(mem.GetUnitState(kFirst + p) == UnitState::Parked);
         } else {
             CHECK(slabs >= 16 * mib && slabs < 24 * mib);
             CHECK(after.free_bytes >= before.free_bytes + 96 * mib);
@@ -586,27 +730,35 @@ struct GuestResidencyTest {
         CHECK(mem.residency_.writes.load() == initial_writes);
         const auto packed_by_reserve = mem.residency_.reserve_units.load();
         CHECK(packed_by_reserve == mem.packed_units_.load());
+        const auto packed = mem.CountColdUnits(180);
+        CHECK(packed.reserve_live == packed_by_reserve);
+        CHECK(packed.parked == packed.candidates + packed.poor_fit + packed.protected_units + packed.too_recent);
         CHECK(mem.GetUnitState(kFirst + pages + 4) == UnitState::Warm);
-        if (!check_stop) CHECK(ReserveStride(mem, pages));
+        const bool reuse = test == ReserveTest::Reuse;
+        if (reuse) {
+            CHECK(ReserveStride(mem, pages));
+            CHECK(CompactScattered(mem, pages));
+        }
         for (size_t page = pages; page < pages + 4; ++page)
             CHECK(mem.GetUnitState(kFirst + page) == UnitState::Parked);
         mem.UnpinUnit(kFirst + pages + 2);
         for (size_t page = 0; page < pages + 5; ++page) {
-            if (page < pages && (check_stop || page >= 4)) {
+            if (check_stop && page < pages) {
                 const auto state = mem.GetUnitState(kFirst + page);
-                CHECK(state == UnitState::Packed || (check_stop && state == UnitState::Parked));
+                CHECK(state == UnitState::Packed || state == UnitState::Parked);
             }
             CHECK(mem.EnsureWarm(kFirst + page, Address(page)));
             pattern(page);
             CHECK(std::memcmp(mem.FastmemBase() + Address(page), raw.data(), kUnitSize) == 0);
         }
         CHECK(mem.residency_.reads.load() == 0);
-        CHECK(mem.residency_.reserve_faults.load() + (check_stop ? 0u : 2u) == packed_by_reserve);
-        if (!check_stop) CHECK(mem.residency_.prefetch_useful.load() == 2);
+        CHECK(mem.residency_.reserve_faults.load() + (reuse ? 2u : 0u) == packed_by_reserve);
+        CHECK(!mem.CountColdUnits(180).reserve_live);
+        if (reuse) CHECK(mem.residency_.prefetch_useful.load() == 2);
         mem.ReapPackedSlots();
         CHECK(mem.PackedDmBytes() == 0);
         for (const auto& bits : mem.retired_packed_bits_) CHECK(bits.load() == 0);
-        if (!check_stop) CHECK(CompactReleased(mem));
+        if (reuse) CHECK(CompactReleased(mem));
         mariachii_host_set_flex_available(512 * mib);
         mem.Shutdown();
         CHECK(sceKernelReleaseDirectMemory(ballast, ballast_size) == 0);
@@ -1460,6 +1612,39 @@ struct GuestResidencyTest {
             }
             mem.SetPackerMode(0u);
         }
+
+        // Regression test for ReadFastmemSnapshotNoUnpack (AI-0022 / DumpStallState crash):
+        // Must copy Warm/Packed/Unbacked lazy units safely without unpacking AND zero-fill
+        // unmapped/PROT_NONE holes outside lazy_ranges_[] without SIGSEGV.
+        {
+            const uint64_t hole_gva = kBase - 4u * kUnitSize; // outside lazy range, PROT_NONE reserved
+            std::vector<uint8_t> dst(kUnitSize, 0xA5u);
+            const bool hole_ok = mem.ReadFastmemSnapshotNoUnpack(
+                mem.FastmemBase() + hole_gva, kUnitSize, dst.data(), dst.size());
+            CHECK(!hole_ok);
+            for (uint8_t b : dst) CHECK(b == 0u);
+
+            // Warm unit at page 0 + Unbacked unit at page 1 + boundary with preceding PROT_NONE hole.
+            const uint64_t p0_gva = Address(0);
+            CHECK(mem.EnsureWarm(kFirst, p0_gva));
+            std::vector<uint8_t> pattern(kUnitSize);
+            for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+            std::memcpy(mem.FastmemBase() + p0_gva, pattern.data(), pattern.size());
+
+            std::vector<uint8_t> snap(kUnitSize, 0xEEu);
+            CHECK(mem.ReadFastmemSnapshotNoUnpack(
+                mem.FastmemBase() + p0_gva, kUnitSize, snap.data(), snap.size()));
+            CHECK(std::memcmp(snap.data(), pattern.data(), kUnitSize) == 0);
+
+            // Mixed span: last 4 KiB of PROT_NONE hole + first 4 KiB of Warm page 0 -> returns false,
+            // zero-fills hole half, preserves exact Warm half, zero faults.
+            std::vector<uint8_t> mixed(8192u, 0xCCu);
+            const bool mixed_ok = mem.ReadFastmemSnapshotNoUnpack(
+                mem.FastmemBase() + p0_gva - 4096u, mixed.size(), mixed.data(), mixed.size());
+            CHECK(!mixed_ok);
+            for (size_t i = 0; i < 4096u; ++i) CHECK(mixed[i] == 0u);
+            CHECK(std::memcmp(mixed.data() + 4096u, pattern.data(), 4096u) == 0);
+        }
         return true;
     }
 };
@@ -1468,10 +1653,11 @@ struct GuestResidencyTest {
 
 int main(int argc, char** argv) {
     if (!mariachii::memory::GuestResidencyTest::IdleEncoding()) return 8;
+    using ReserveTest = mariachii::memory::GuestResidencyTest::ReserveTest;
     if (argc == 2 && std::strcmp(argv[1], "--reserve-limits") == 0) {
         for (uint64_t capacity : {11072ull, 13120ull}) {
             auto mem = std::make_unique<mariachii::memory::GuestMemory>();
-            if (!mariachii::memory::GuestResidencyTest::IdleReserve(*mem, capacity, 5696, true)) return 7;
+            if (!mariachii::memory::GuestResidencyTest::IdleReserve(*mem, capacity, 5696, ReserveTest::Hysteresis)) return 7;
         }
         return 0;
     }
@@ -1492,6 +1678,9 @@ int main(int argc, char** argv) {
                                                                capacity == 11072 ? 2112 : 4400)) return 6;
         memory.reset();
     }
+    memory = std::make_unique<mariachii::memory::GuestMemory>();
+    if (!mariachii::memory::GuestResidencyTest::IdleReserve(*memory, 11072, 1668,
+                                                           ReserveTest::Fragmented)) return 9;
     ps5_memory_stats stats{};
     return ps5_memory_query(&stats) && stats.total_bytes == stats.free_bytes ? 0 : 2;
 }

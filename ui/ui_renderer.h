@@ -77,9 +77,7 @@ public:
     static constexpr uint32_t kVirtualW = 1920;
     static constexpr uint32_t kVirtualH = 1080;
     static constexpr uint32_t kFrameSlots = 2;
-    // Extra dedicated instance-buffer slots (index 2 for FrameGen Slot 0, index 3 for follow-ups)
-    // so concurrent primary / Slot 0 / follow-up overlay draws never alias GPU vertex buffers.
-    static constexpr uint32_t kOverlaySlots = kFrameSlots + 2u;
+    static constexpr uint32_t kOverlaySlots = kFrameSlots;
     static constexpr uint32_t kMaxInstances = 4096;
     // Keep two adjacent shelves warm through rapid reversals. Each has seven
     // visible tiles and two neighbors at each end. Pin both sides of a dissolve.
@@ -172,7 +170,9 @@ public:
     // If capture_ppm_path != nullptr, reads back the presented frame to a 960x540 PPM screenshot.
     bool PresentStandaloneFrame(const char* capture_ppm_path = nullptr, const GameBackdrop* backdrop = nullptr,
                                 std::vector<uint8_t>* capture = nullptr, uint32_t scale = 2);
-    void RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const GameBackdrop& backdrop);
+    void RecordGameBackdrop(VkCommandBuffer cb, VkImage target, const GameBackdrop& backdrop, bool readback = false);
+    bool SnapshotGame(const GameBackdrop& game, UiBitmap& result);
+    void ReleaseArtwork(int32_t id);
 
     // Zero-overhead in-game overlay pass (called from ParallelRecorder on primary_cb_ right before present).
     void RecordOverlayPass(VkCommandBuffer cb, VkImageView target_view,
@@ -186,6 +186,10 @@ public:
 
 private:
     friend class StudioRenderer;
+#ifdef MARIACHII_HOST_BUILD
+    friend struct StandaloneSlotTest;
+#endif
+    void RetireStandaloneSlot(uint32_t slot);
     void ReleaseImage(int32_t slot);
     bool CreateTexture(int32_t id, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage);
     StudioRenderer studio_{};

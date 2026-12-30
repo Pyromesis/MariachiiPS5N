@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include "kernel/deadline_sched.h"
 #include "kernel/microkernel.h"
 #include "platform/hot_config.h"
 #include "platform/ps5/log.h"
@@ -1200,17 +1201,26 @@ int TestLargeBssLayoutAndHighPc() {
         cpu::CpuState s_fast{}, s_slow{};
         s_fast.svc_num = kernel::kSvcGetInfo;
         s_fast.x[1] = info_type;
+        s_fast.x[2] = 0xFFFF8001ull;
         s_slow.svc_num = kernel::kSvcGetInfo;
         s_slow.x[1] = info_type;
+        s_slow.x[2] = 0xFFFF8001ull;
         return k->TryHandleFastSvc(s_fast, 0) && s_fast.x[0] == 0u && s_fast.x[1] == want &&
                k->HandleSvc(s_slow) && s_slow.x[0] == 0u && s_slow.x[1] == want;
     };
     const bool info_ok =
+        check_get_info(2, kernel::Microkernel::kAliasBaseVa) &&
+        check_get_info(3, 0x2000000000ull) &&
+        check_get_info(4, kernel::Microkernel::kHeapBaseVa) &&
         check_get_info(14, kernel::Microkernel::kStackRegionVa) &&
         check_get_info(15, kernel::Microkernel::kStackRegionSize) &&
         check_get_info(20, kernel::Microkernel::kUserExceptionCtxVa) &&
-        kernel::Microkernel::kStackRegionVa == 0x1500000000ull &&
-        kernel::Microkernel::kStackRegionVa >= loader::MultiNsoLoader::kCodeRegionEndVa;
+        kernel::Microkernel::kAliasRegionSize == 0x2000000000ull &&
+        kernel::Microkernel::kStackRegionVa == 0x2500000000ull &&
+        kernel::Microkernel::kStackRegionVa >= loader::MultiNsoLoader::kCodeRegionEndVa &&
+        kernel::Microkernel::kAliasBaseVa + kernel::Microkernel::kAliasRegionSize <= kernel::Microkernel::kHeapBaseVa &&
+        kernel::Microkernel::kHeapBaseVa + kernel::Microkernel::kHeapRegionSize <= kernel::Microkernel::kStackRegionVa &&
+        kernel::Microkernel::kStackRegionVa + kernel::Microkernel::kStackRegionSize <= memory::kFastmemSize;
 
     // Small chain retains default unit floors; overflowing unit is rejected; large-BSS unit shifts both cursors.
     const bool layout_small_ok =
@@ -1608,6 +1618,778 @@ int TestArbitrateLockInvalidOwner() {
     return 0;
 }
 
+// Regression test for TransferMemory & ReadGuestBuffer across both lazy heap
+// (SetHeapSize -> kHeapBaseVa, e.g. hid cmd=3139 InitializeNmouse2) and
+// pre-mapped NSO .bss regions (must never clobber neighboring bytes in the
+// same 64 KiB unit).
+int TestTransferMemoryHeapAndBss() {
+    auto mem = std::make_unique<memory::GuestMemory>();
+    if (!mem->Init()) {
+        std::fprintf(stderr, "FAIL: GuestMemory::Init in TestTransferMemoryHeapAndBss\n");
+        return 1;
+    }
+    auto* fastmem = mem->FastmemBase();
+    auto k = std::make_unique<kernel::Microkernel>();
+    if (!k->Init(nullptr, fastmem, nullptr, nullptr, nullptr, mem.get())) {
+        std::fprintf(stderr, "FAIL: Microkernel::Init in TestTransferMemoryHeapAndBss\n");
+        mem->Shutdown();
+        return 1;
+    }
+
+    // 1. Pre-mapped NSO .bss 64 KiB unit at 0x9d50000 with sentinel globals on both sides
+    //    of a 48 KiB (0xc000) TransferMemory subrange [0x9d51000..0x9d5d000).
+    constexpr uint64_t kBssBase = 0x9d50000ull;
+    constexpr size_t kBssUnit = static_cast<size_t>(kBssBase / memory::kUnitSize);
+    if (!mem->EnsureWarm(kBssUnit) || !mem->MapFastmemUnit(kBssBase, kBssUnit)) {
+        std::fprintf(stderr, "FAIL: MapFastmemUnit for .bss in TestTransferMemoryHeapAndBss\n");
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    k->RegisterMemoryRegion(kBssBase, memory::kUnitSize, 4u /*CodeMutable*/, 3u /*RW*/);
+    constexpr uint64_t kSentinelA = 0xDEADBEEFCAFEBABEull;
+    constexpr uint64_t kSentinelB = 0x1122334455667788ull;
+    std::memcpy(fastmem + kBssBase + 0x20u, &kSentinelA, sizeof(kSentinelA));
+    std::memcpy(fastmem + kBssBase + 0xE020u, &kSentinelB, sizeof(kSentinelB));
+
+    cpu::CpuState st{};
+    st.svc_num = kernel::kSvcCreateTransferMemory;
+    st.x[1] = kBssBase + 0x1000ull;
+    st.x[2] = 0xc000ull;
+    st.x[3] = 3u;
+    if (!k->HandleSvc(st) || st.x[0] != 0ull || st.x[1] == 0ull) {
+        std::fprintf(stderr, "FAIL: CreateTransferMemory(.bss) rc=0x%llx\n",
+                     static_cast<unsigned long long>(st.x[0]));
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    const uint32_t bss_copy = k->CopyTransferMemory(static_cast<uint32_t>(st.x[1]), 0xc000u);
+    uint64_t read_a = 0, read_b = 0;
+    std::memcpy(&read_a, fastmem + kBssBase + 0x20u, sizeof(read_a));
+    std::memcpy(&read_b, fastmem + kBssBase + 0xE020u, sizeof(read_b));
+    if (bss_copy == 0u || read_a != kSentinelA || read_b != kSentinelB) {
+        std::fprintf(stderr, "FAIL: .bss CopyTransferMemory copy=0x%x a=0x%llx b=0x%llx\n",
+                     bss_copy, static_cast<unsigned long long>(read_a),
+                     static_cast<unsigned long long>(read_b));
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    k->ReleaseTransferMemory(bss_copy);
+
+    // 2. Lazy heap TransferMemory (SetHeapSize -> kHeapBaseVa) + untouched ReadGuestBuffer.
+    st = {};
+    st.svc_num = kernel::kSvcSetHeapSize;
+    st.x[1] = 4ull * 1024ull * 1024ull;
+    if (!k->HandleSvc(st) || st.x[0] != 0ull || st.x[1] != kernel::Microkernel::HeapBaseVa()) {
+        std::fprintf(stderr, "FAIL: SetHeapSize rc=0x%llx va=0x%llx\n",
+                     static_cast<unsigned long long>(st.x[0]),
+                     static_cast<unsigned long long>(st.x[1]));
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    const uint64_t heap_tmem_va = kernel::Microkernel::HeapBaseVa() + 0x20000ull;
+    st = {};
+    st.svc_num = kernel::kSvcCreateTransferMemory;
+    st.x[1] = heap_tmem_va;
+    st.x[2] = 0xE800ull;
+    st.x[3] = 3u;
+    if (!k->HandleSvc(st) || st.x[0] != 0ull || st.x[1] == 0ull) {
+        std::fprintf(stderr, "FAIL: CreateTransferMemory(heap) rc=0x%llx\n",
+                     static_cast<unsigned long long>(st.x[0]));
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    const uint32_t heap_copy = k->CopyTransferMemory(static_cast<uint32_t>(st.x[1]), 0xc000u);
+    if (heap_copy == 0u) {
+        std::fprintf(stderr, "FAIL: heap CopyTransferMemory returned 0\n");
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    // Verify the lazy heap transfer memory is now resident and writable without faulting.
+    std::memset(fastmem + heap_tmem_va, 0x5A, 0xc000u);
+    uint8_t check_buf[16]{};
+    const uint64_t untouched_heap_va = kernel::Microkernel::HeapBaseVa() + 0x100000ull;
+    if (!k->ReadGuestBuffer(untouched_heap_va, check_buf, sizeof(check_buf))) {
+        std::fprintf(stderr, "FAIL: ReadGuestBuffer on untouched lazy heap failed\n");
+        k->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+    k->ReleaseTransferMemory(heap_copy);
+    k->Shutdown();
+    mem->Shutdown();
+    std::printf("PASS: TestTransferMemoryHeapAndBss\n");
+    return 0;
+}
+
+int TestSwitch2OracleKernelAbi() {
+    auto k = std::make_unique<kernel::Microkernel>();
+    std::vector<uint8_t> mem(2u << 20, 0);
+    // Place fastmem buffer at guest VA 0x100000
+    uint8_t* fastmem = mem.data() - 0x100000ull;
+    if (!k->Init(nullptr, fastmem)) return 1;
+
+    // 1. SVC 0x24 (GetProcessId) & SVC 0x25 (GetThreadId)
+    cpu::CpuState st{};
+    st.svc_num = kernel::kSvcGetProcessId;
+    st.x[1] = 0xFFFF8001ull;
+    if (!k->HandleSvc(st) || st.x[0] != 0 || st.x[1] == 0) return 1;
+    st.x[1] = 0xDEADu;
+    if (!k->HandleSvc(st) || st.x[0] != 0xE401ull || st.x[1] != 0xDEADu) return 1;
+
+    st.svc_num = kernel::kSvcGetThreadId;
+    st.x[1] = 0xFFFF8001ull; // CUR_PROCESS must be rejected on GetThreadId!
+    if (!k->HandleSvc(st) || st.x[0] != 0xE401ull || st.x[1] != 0xFFFF8001ull) return 1;
+    st.x[1] = 0xFFFF8000ull; // CUR_THREAD succeeds
+    if (!k->HandleSvc(st) || st.x[0] != 0 || st.x[1] == 0) return 1;
+
+    // 2. SVC 0x29 (GetInfo) Switch 2 error precedence + preserve x1 on error
+    auto gi = [&](uint32_t t, uint32_t h, uint64_t sub, uint64_t exp_rc) -> bool {
+        cpu::CpuState s{};
+        s.svc_num = kernel::kSvcGetInfo;
+        s.x[1] = t; s.x[2] = h; s.x[3] = sub;
+        if (!k->HandleSvc(s) || s.x[0] != exp_rc) return false;
+        if (exp_rc != 0 && s.x[1] != t) return false;
+        return true;
+    };
+    if (!gi(0u, 0xFFFF8001u, 0u, 0u)) return 1;
+    if (!gi(0u, 0xFFFF8001u, 1u, 0xE801ull)) return 1;
+    if (!gi(0u, 0u, 0u, 0xE401ull)) return 1;
+    if (!gi(0u, 0u, 1u, 0xE801ull)) return 1;
+    if (!gi(8u, 0u, 0u, 0u)) return 1;
+    if (!gi(8u, 0xFFFF8001u, 0u, 0xE401ull)) return 1;
+    if (!gi(11u, 0u, 3u, 0u)) return 1;
+    if (!gi(11u, 0u, 4u, 0xE801ull)) return 1;
+    if (!gi(19u, 0xFFFF8001u, 0u, 0xF001ull)) return 1;
+    if (!gi(27u, 0xFFFF8001u, 1u, 0xE801ull)) return 1;
+    if (!gi(27u, 0u, 1u, 0xE801ull)) return 1; // sub_id checked before invalid handle
+    if (!gi(34u, 0xFFFF8001u, 1u, 0xE801ull)) return 1;
+    if (!gi(34u, 0u, 1u, 0xE801ull)) return 1;
+    if (!gi(35u, 0u, 0u, 0u)) return 1;
+    if (!gi(36u, 0xFFFF8001u, 0u, 0u)) return 1;
+    if (!gi(39u, 0xFFFF8001u, 0u, 0xF001ull)) return 1;
+
+    // 3. WaitForAddress & SignalToAddress alignment / invalid enum validation (alignment precedes enum)
+    st = {};
+    st.svc_num = kernel::kSvcWaitForAddress;
+    st.x[0] = 0x100001ull; st.x[1] = 2u; st.x[2] = 0u; st.x[3] = 0u;
+    if (!k->HandleSvc(st) || st.x[0] != 0xCC01ull) return 1;
+    st.x[0] = 0x100001ull; st.x[1] = 4u; // unaligned + invalid enum -> 0xCC01 (align before enum)
+    if (!k->HandleSvc(st) || st.x[0] != 0xCC01ull) return 1;
+    st.x[0] = 0x100004ull; st.x[1] = 3u; // WaitIfEqual64 requires 8-byte alignment
+    if (!k->HandleSvc(st) || st.x[0] != 0xCC01ull) return 1;
+    st.x[0] = 0x100000ull; st.x[1] = 4u; // aligned + invalid enum -> 0xF001
+    if (!k->HandleSvc(st) || st.x[0] != 0xF001ull) return 1;
+
+    st = {};
+    st.svc_num = kernel::kSvcSignalToAddress;
+    st.x[0] = 0x100002ull; st.x[1] = 0u; st.x[2] = 0u; st.x[3] = 1u;
+    if (!k->HandleSvc(st) || st.x[0] != 0xCC01ull) return 1;
+    st.x[0] = 0x100002ull; st.x[1] = 3u; // unaligned + invalid enum -> 0xCC01 (align before enum)
+    if (!k->HandleSvc(st) || st.x[0] != 0xCC01ull) return 1;
+    st.x[0] = 0x100000ull; st.x[1] = 3u; // aligned + invalid enum -> 0xF001
+    if (!k->HandleSvc(st) || st.x[0] != 0xF001ull) return 1;
+
+    // 4. WaitProcessWideKeyAtomic: sets *cv_word = 1 even on timeout_ns == 0 and preserves it on timeout
+    constexpr uint64_t kMtxVa = 0x101000ull;
+    constexpr uint64_t kCvVa = 0x101004ull;
+    *reinterpret_cast<uint32_t*>(fastmem + kMtxVa) = 1u;
+    *reinterpret_cast<uint32_t*>(fastmem + kCvVa) = 0u;
+    st = {};
+    st.svc_num = kernel::kSvcWaitProcessWideKeyAtomic;
+    st.x[0] = kMtxVa; st.x[1] = kCvVa; st.x[2] = 1u; st.x[3] = 0ull;
+    if (!k->HandleSvc(st) || st.x[0] != 0xEA01ull) return 1;
+    if (*reinterpret_cast<uint32_t*>(fastmem + kCvVa) != 1u) return 1;
+
+    // 5. WaitSynchronization: count > 64 -> 0xEE01, CUR_THREAD_HANDLE timeout & out_index behavior
+    constexpr uint64_t kHVa = 0x102000ull;
+    *reinterpret_cast<uint32_t*>(fastmem + kHVa) = 0xFFFF8000u;
+    st = {};
+    st.svc_num = kernel::kSvcWaitSynchronization;
+    st.x[1] = kHVa; st.x[2] = 65u; st.x[3] = 0ull;
+    if (!k->HandleSvc(st) || st.x[0] != 0xEE01ull || st.x[1] != kHVa) return 1;
+    st.x[1] = kHVa; st.x[2] = 1u; st.x[3] = 0ull; // immediate timeout preserves x1
+    if (!k->HandleSvc(st) || st.x[0] != 0xEA01ull || st.x[1] != kHVa) return 1;
+    st.x[1] = kHVa; st.x[2] = 1u; st.x[3] = 100'000ull; // blocking timeout writes -1
+    if (!k->HandleSvc(st) || st.x[0] != 0xEA01ull || st.x[1] != 0xFFFFFFFFull) return 1;
+
+    k->Shutdown();
+    std::printf("PASS: TestSwitch2OracleKernelAbi\n");
+    return 0;
+}
+
+int TestCcxLocalityAndCrossCcxWakeup() {
+    // 1. Validate scheduler CCX helpers (CCX 0 = cores 0..3, CCX 1 = cores 4..5).
+    for (uint32_t c = 0; c < 4u; ++c) {
+        if (sched::CoreCcx(c) != 0u) return 1;
+    }
+    if (sched::CoreCcx(4u) != 1u || sched::CoreCcx(5u) != 1u) return 1;
+    if (sched::CcxCoreMask(0u) != 0x0Fu || sched::CcxCoreMask(1u) != 0x30u) return 1;
+    if (sched::CoreCcx(sched::NextCoreCcxAware(2u, 0x3Full)) != 0u) return 1;
+    if (sched::CoreCcx(sched::NextCoreCcxAware(2u, 0x3Full & ~0x0Full)) != 1u) return 1;
+    if (sched::CoreCcx(sched::NextCoreCcxAware(4u, 0x3Full)) != 1u) return 1;
+    if (sched::CoreCcx(sched::NextCoreCcxAware(4u, 0x3Full & ~0x30ull)) != 0u) return 1;
+
+    // 2. Validate Microkernel::LockCore prefers same-CCX idle cores before crossing CCXs.
+    auto k = std::make_unique<kernel::Microkernel>();
+    std::vector<uint32_t> mem_vec(64u * 1024u, 0u);
+    auto* fastmem = reinterpret_cast<uint8_t*>(mem_vec.data());
+    if (!k->Init(nullptr, fastmem)) return 1;
+    k->SetMainThreadPriority(40);
+
+    cpu::CpuState cs[5]{};
+    uint32_t cores[5]{};
+    cores[0] = k->LockCore(2u, 0x3Fu, 32, cs[0]);
+    if (cores[0] != 2u) { k->Shutdown(); return 1; }
+    uint32_t used_mask = (1u << cores[0]);
+    for (int i = 1; i < 4; ++i) {
+        cores[i] = k->LockCore(2u, 0x3Fu, 32, cs[i]);
+        if (sched::CoreCcx(cores[i]) != 0u || (used_mask & (1u << cores[i])) != 0u) {
+            for (int j = i; j >= 0; --j) k->UnlockCore(cores[j], 32);
+            k->Shutdown();
+            return 1;
+        }
+        used_mask |= (1u << cores[i]);
+    }
+    if (used_mask != 0x0Fu) {
+        for (int j = 3; j >= 0; --j) k->UnlockCore(cores[j], 32);
+        k->Shutdown();
+        return 1;
+    }
+    // With all of CCX 0 busy, a new thread requesting pref_core=2 spills cleanly to CCX 1.
+    cores[4] = k->LockCore(2u, 0x3Fu, 32, cs[4]);
+    const bool spilled_to_ccx1 = (sched::CoreCcx(cores[4]) == 1u);
+    for (int j = 4; j >= 0; --j) k->UnlockCore(cores[j], 32);
+    if (!spilled_to_ccx1) { k->Shutdown(); return 1; }
+
+    // 3. Lockless WaitForAddress mismatch fast exit + empty SignalToAddress.
+    constexpr uint64_t kTurnVa = 0x4000ull;
+    constexpr uint64_t kLockVa = 0x4008ull;
+    auto* turn_word = reinterpret_cast<std::atomic<uint32_t>*>(fastmem + kTurnVa);
+    auto* lock_word = reinterpret_cast<std::atomic<uint32_t>*>(fastmem + kLockVa);
+    turn_word->store(42u, std::memory_order_release);
+
+    cpu::CpuState creator{};
+    creator.svc_num = kernel::kSvcCreateThread;
+    creator.x[1] = 0x1000; creator.x[2] = 0; creator.x[3] = 0x8000; creator.x[4] = 32; creator.x[5] = 1;
+    if (!k->HandleSvc(creator) || creator.x[0] != 0) { k->Shutdown(); return 1; }
+    const uint32_t tag_ccx0 = static_cast<uint32_t>(creator.x[1]);
+
+    creator.svc_num = kernel::kSvcCreateThread;
+    creator.x[1] = 0x1000; creator.x[2] = 0; creator.x[3] = 0x8000; creator.x[4] = 32; creator.x[5] = 4;
+    if (!k->HandleSvc(creator) || creator.x[0] != 0) { k->Shutdown(); return 1; }
+    const uint32_t tag_ccx1 = static_cast<uint32_t>(creator.x[1]);
+
+    cpu::CpuState st0{}, st1{};
+    st0.tpidrro_el0 = kernel::Microkernel::kThreadTlsBaseVa + (tag_ccx0 & 0xffu) * 0x1000ull;
+    st0.core_id = 1u;
+    st1.tpidrro_el0 = kernel::Microkernel::kThreadTlsBaseVa + (tag_ccx1 & 0xffu) * 0x1000ull;
+    st1.core_id = 4u;
+
+    st0.svc_num = kernel::kSvcWaitForAddress;
+    st0.x[0] = kTurnVa; st0.x[1] = kernel::kArbWaitIfEqual; st0.x[2] = 99u; st0.x[3] = UINT64_MAX;
+    if (!k->HandleSvc(st0) || st0.x[0] != 0xFA01ull) { k->Shutdown(); return 1; }
+
+    st1.svc_num = kernel::kSvcSignalToAddress;
+    st1.x[0] = kTurnVa; st1.x[1] = kernel::kSigSignal; st1.x[2] = 0; st1.x[3] = 1;
+    if (!k->HandleSvc(st1) || st1.x[0] != 0) { k->Shutdown(); return 1; }
+
+    // 4. Cross-CCX WaitForAddress / SignalToAddress ping-pong (CCX 0 core 1 <-> CCX 1 core 4).
+    constexpr uint32_t kIters = 200u;
+    turn_word->store(0u, std::memory_order_release);
+    std::atomic<bool> failed{false};
+    std::atomic<bool> watchdog_stop{false};
+    std::thread watchdog([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!watchdog_stop.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                failed.store(true, std::memory_order_release);
+                k->RequestStop();
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    std::thread th0([&] {
+        for (uint32_t i = 0; i < kIters && !failed.load(std::memory_order_acquire); ++i) {
+            const uint32_t my_turn = 2u * i;
+            const uint32_t next_turn = my_turn + 1u;
+            while (turn_word->load(std::memory_order_acquire) != my_turn &&
+                   !failed.load(std::memory_order_acquire)) {
+                st0.svc_num = kernel::kSvcWaitForAddress;
+                st0.x[0] = kTurnVa; st0.x[1] = kernel::kArbWaitIfEqual;
+                st0.x[2] = (my_turn == 0u) ? 0u : (my_turn - 1u);
+                st0.x[3] = UINT64_MAX;
+                if (!k->HandleSvc(st0) || (st0.x[0] != 0 && st0.x[0] != 0xFA01ull)) {
+                    failed.store(true, std::memory_order_release);
+                    k->RequestStop();
+                    return;
+                }
+            }
+            turn_word->store(next_turn, std::memory_order_release);
+            st0.svc_num = kernel::kSvcSignalToAddress;
+            st0.x[0] = kTurnVa; st0.x[1] = kernel::kSigSignal; st0.x[2] = 0; st0.x[3] = 1;
+            if (!k->HandleSvc(st0) || st0.x[0] != 0) {
+                failed.store(true, std::memory_order_release);
+                k->RequestStop();
+                return;
+            }
+        }
+    });
+    std::thread th1([&] {
+        for (uint32_t i = 0; i < kIters && !failed.load(std::memory_order_acquire); ++i) {
+            const uint32_t my_turn = 2u * i + 1u;
+            const uint32_t next_turn = my_turn + 1u;
+            while (turn_word->load(std::memory_order_acquire) != my_turn &&
+                   !failed.load(std::memory_order_acquire)) {
+                st1.svc_num = kernel::kSvcWaitForAddress;
+                st1.x[0] = kTurnVa; st1.x[1] = kernel::kArbWaitIfEqual;
+                st1.x[2] = my_turn - 1u;
+                st1.x[3] = UINT64_MAX;
+                if (!k->HandleSvc(st1) || (st1.x[0] != 0 && st1.x[0] != 0xFA01ull)) {
+                    failed.store(true, std::memory_order_release);
+                    k->RequestStop();
+                    return;
+                }
+            }
+            turn_word->store(next_turn, std::memory_order_release);
+            st1.svc_num = kernel::kSvcSignalToAddress;
+            st1.x[0] = kTurnVa; st1.x[1] = kernel::kSigSignal; st1.x[2] = 0; st1.x[3] = 1;
+            if (!k->HandleSvc(st1) || st1.x[0] != 0) {
+                failed.store(true, std::memory_order_release);
+                k->RequestStop();
+                return;
+            }
+        }
+    });
+    th0.join();
+    th1.join();
+
+    // 5. Cross-CCX ArbitrateLock / ArbitrateUnlock handoff loop.
+    lock_word->store(0u, std::memory_order_release);
+    std::atomic<uint32_t> shared_counter{0u};
+    auto lock_fn = [&](cpu::CpuState& s, uint32_t tag) {
+        uint32_t cur = 0u;
+        if (lock_word->compare_exchange_strong(cur, tag, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+        for (;;) {
+            const uint32_t expected = cur | (1u << 30);
+            if ((cur & (1u << 30)) == 0u &&
+                !lock_word->compare_exchange_strong(cur, expected, std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+                if (cur == 0u && lock_word->compare_exchange_strong(cur, tag, std::memory_order_acq_rel,
+                                                                    std::memory_order_acquire)) {
+                    return true;
+                }
+                continue;
+            }
+            s.svc_num = kernel::kSvcArbitrateLock;
+            s.x[0] = expected & ~(1u << 30);
+            s.x[1] = kLockVa;
+            s.x[2] = tag;
+            if (!k->HandleSvc(s) || s.x[0] != 0) return false;
+            if ((lock_word->load(std::memory_order_acquire) & ~(1u << 30)) == tag) return true;
+            cur = lock_word->load(std::memory_order_acquire);
+            if (cur == 0u && lock_word->compare_exchange_strong(cur, tag, std::memory_order_acq_rel,
+                                                                std::memory_order_acquire)) {
+                return true;
+            }
+        }
+    };
+    auto unlock_fn = [&](cpu::CpuState& s, uint32_t tag) {
+        uint32_t cur = tag;
+        if (lock_word->compare_exchange_strong(cur, 0u, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+        s.svc_num = kernel::kSvcArbitrateUnlock;
+        s.x[0] = kLockVa;
+        return k->HandleSvc(s) && s.x[0] == 0;
+    };
+    std::thread lx0([&] {
+        for (uint32_t i = 0; i < kIters && !failed.load(std::memory_order_acquire); ++i) {
+            if (!lock_fn(st0, tag_ccx0)) { failed.store(true); k->RequestStop(); return; }
+            shared_counter.fetch_add(1u, std::memory_order_relaxed);
+            if (!unlock_fn(st0, tag_ccx0)) { failed.store(true); k->RequestStop(); return; }
+        }
+    });
+    std::thread lx1([&] {
+        for (uint32_t i = 0; i < kIters && !failed.load(std::memory_order_acquire); ++i) {
+            if (!lock_fn(st1, tag_ccx1)) { failed.store(true); k->RequestStop(); return; }
+            shared_counter.fetch_add(1u, std::memory_order_relaxed);
+            if (!unlock_fn(st1, tag_ccx1)) { failed.store(true); k->RequestStop(); return; }
+        }
+    });
+    lx0.join();
+    lx1.join();
+    watchdog_stop.store(true, std::memory_order_release);
+    watchdog.join();
+
+    k->Shutdown();
+    if (failed.load(std::memory_order_acquire) ||
+        turn_word->load(std::memory_order_acquire) != 2u * kIters ||
+        shared_counter.load(std::memory_order_acquire) != 2u * kIters ||
+        lock_word->load(std::memory_order_acquire) != 0u) {
+        return 1;
+    }
+    std::printf("PASS: TestCcxLocalityAndCrossCcxWakeup\n");
+    return 0;
+}
+
+// Regression test for SVC 0x32 (SetThreadActivity) and SVC 0x33 (GetThreadContext3):
+// Verifies cooperative safe-point pause stops guest mutator execution, GetThreadContext3
+// requires paused state and returns exact live parked registers, and resume completes cleanly.
+int TestSetThreadActivityAndGetContext3() {
+    constexpr uint64_t kCodeBase = 0x10000000ull;
+    constexpr uint64_t kDataOff = 0x4000ull; // counter at kCodeBase + 0x4000, stop_flag at +0x4008, ctx at +0x5000
+    constexpr uint64_t kStackTop = kCodeBase + 0xF000ull;
+    std::vector<uint8_t> mem(256u * 1024u, 0);
+    auto* fastmem = mem.data() - kCodeBase;
+
+    // Worker A64 loop:
+    //   x0 = counter_va, x1 = stop_flag_va
+    //   movz x19, #0xBEEF
+    //   movk x19, #0xCAFE, lsl #16
+    // loop:
+    //   ldr  x2, [x0]
+    //   add  x2, x2, #1
+    //   str  x2, [x0]
+    //   ldr  w3, [x1]
+    //   cbz  w3, loop
+    //   svc  #0x0A (ExitThread)
+    const uint32_t prog[] = {
+        0xD297DDF3u, // movz x19, #0xBEEF
+        0xF2B95FD3u, // movk x19, #0xCAFE, lsl #16
+        0xF9400002u, // ldr  x2, [x0]
+        0x91000442u, // add  x2, x2, #1
+        0xF9000002u, // str  x2, [x0]
+        0xB9400023u, // ldr  w3, [x1]
+        0x34FFFF83u, // cbz  w3, -16 (back to ldr x2, [x0])
+        0xD4000141u, // svc  #0x0A (ExitThread)
+    };
+    std::memcpy(mem.data(), prog, sizeof(prog));
+
+    auto jit = std::make_unique<cpu::A64Jit>();
+    auto k = std::make_unique<kernel::Microkernel>();
+    if (!jit->Init(fastmem, 4u << 20) || !k->Init(jit.get(), fastmem)) return 1;
+
+    cpu::CpuState main{};
+    jit->InitState(main, 0, kCodeBase, kStackTop);
+    main.svc_num = kernel::kSvcCreateThread;
+    main.x[1] = kCodeBase;
+    main.x[2] = kCodeBase + kDataOff;
+    main.x[3] = kStackTop - 0x2000ull;
+    main.x[4] = 40;
+    main.x[5] = 1;
+    if (!k->HandleSvc(main) || main.x[0] != 0) return 1;
+    const uint32_t th = static_cast<uint32_t>(main.x[1]);
+
+    // Pass stop_flag_va in x1 via memory? Simpler: store stop_flag at counter + 8 -> patch ldr w3, [x0, #8]!
+    const uint32_t ldr_w3_x0_8 = 0xB9400803u; // ldr w3, [x0, #8]
+    std::memcpy(mem.data() + 5u * 4u, &ldr_w3_x0_8, 4u);
+
+    main.svc_num = kernel::kSvcStartThread;
+    main.x[0] = th;
+    if (!k->HandleSvc(main) || main.x[0] != 0) return 1;
+
+    auto* counter = reinterpret_cast<std::atomic<uint64_t>*>(mem.data() + kDataOff);
+    auto* stop_flag = reinterpret_cast<std::atomic<uint32_t>*>(mem.data() + kDataOff + 8u);
+    const auto t0 = std::chrono::steady_clock::now();
+    while (counter->load(std::memory_order_acquire) < 64ull) {
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(2)) {
+            k->RequestStop();
+            k->Shutdown();
+            return 1;
+        }
+        std::this_thread::yield();
+    }
+
+    // 1. GetThreadContext3 while running MUST fail with ResultInvalidState (0xFA01).
+    const uint64_t ctx_va = kCodeBase + 0x5000ull;
+    main.svc_num = kernel::kSvcGetThreadContext3;
+    main.x[0] = ctx_va;
+    main.x[1] = th;
+    if (!k->HandleSvc(main) || main.x[0] != 0xFA01u) {
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+
+    // 2. SetThreadActivity(self, Paused) MUST fail with ResultBusy (0xE801).
+    main.svc_num = kernel::kSvcSetThreadActivity;
+    main.x[0] = 0xFFFF8000u;
+    main.x[1] = 1u;
+    if (!k->HandleSvc(main) || main.x[0] != 0xE801u) {
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+
+    // 3. Pause worker via SetThreadActivity(th, 1).
+    main.svc_num = kernel::kSvcSetThreadActivity;
+    main.x[0] = th;
+    main.x[1] = 1u;
+    if (!k->HandleSvc(main) || main.x[0] != 0) {
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+
+    // 4. Verify worker completely stopped mutating guest memory while paused!
+    const uint64_t c_paused = counter->load(std::memory_order_acquire);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const uint64_t c_after = counter->load(std::memory_order_acquire);
+    if (c_after != c_paused) {
+        std::fprintf(stderr, "FAIL: TestSetThreadActivityAndGetContext3 mutated while paused (%llu -> %llu)\n",
+                     static_cast<unsigned long long>(c_paused), static_cast<unsigned long long>(c_after));
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+
+    // 5. GetThreadContext3 while paused MUST succeed and return exact parked X19, SP, and PC!
+    std::memset(mem.data() + 0x5000u, 0, 0x320);
+    main.svc_num = kernel::kSvcGetThreadContext3;
+    main.x[0] = ctx_va;
+    main.x[1] = th;
+    if (!k->HandleSvc(main) || main.x[0] != 0) {
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+    uint64_t reg_x19 = 0, reg_sp = 0, reg_pc = 0;
+    std::memcpy(&reg_x19, mem.data() + 0x5000u + 19u * 8u, 8u);
+    std::memcpy(&reg_sp, mem.data() + 0x5000u + 0xF8u, 8u);
+    std::memcpy(&reg_pc, mem.data() + 0x5000u + 0x100u, 8u);
+    if (reg_x19 != 0xCAFEBEEFull || reg_sp != kStackTop - 0x2000ull ||
+        reg_pc < kCodeBase || reg_pc >= kCodeBase + sizeof(prog)) {
+        std::fprintf(stderr, "FAIL: TestSetThreadActivityAndGetContext3 bad ctx x19=0x%llx sp=0x%llx pc=0x%llx\n",
+                     static_cast<unsigned long long>(reg_x19), static_cast<unsigned long long>(reg_sp),
+                     static_cast<unsigned long long>(reg_pc));
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+
+    // 6. Resume worker, verify counter advances, then signal stop and wait for clean exit.
+    main.svc_num = kernel::kSvcSetThreadActivity;
+    main.x[0] = th;
+    main.x[1] = 0u;
+    if (!k->HandleSvc(main) || main.x[0] != 0) {
+        k->RequestStop();
+        k->Shutdown();
+        return 1;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    while (counter->load(std::memory_order_acquire) <= c_after + 32ull) {
+        if (std::chrono::steady_clock::now() - t1 > std::chrono::seconds(2)) {
+            k->RequestStop();
+            k->Shutdown();
+            return 1;
+        }
+        std::this_thread::yield();
+    }
+    stop_flag->store(1u, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    k->RequestStop();
+    k->Shutdown();
+    std::printf("PASS: TestSetThreadActivityAndGetContext3\n");
+    return 0;
+}
+
+// Verifies that a higher-priority multi-core thread running on Core 1 gets preempted to
+// migrate onto an idle allowed core when a lower-priority pinned Core-1 waiter arrives.
+int TestHigherPrioMultiCoreMigratesForPinnedWaiter() {
+    auto k = std::make_unique<kernel::Microkernel>();
+    std::vector<uint8_t> dummy(64 * 1024, 0);
+    if (!k->Init(nullptr, dummy.data())) return 1;
+
+    cpu::CpuState st_hi{}, st_lo{};
+    int32_t p_hi = 32;
+    const uint32_t c_hi = k->LockCore(1, 0x3Fu, 32, st_hi, &p_hi);
+    if (c_hi != 1u) return 1;
+
+    std::atomic<bool> lo_got_core{false};
+    std::thread thr_lo([&] {
+        int32_t p_lo = 44;
+        const uint32_t c_lo = k->LockCore(1, 1ull << 1, 44, st_lo, &p_lo);
+        if (c_lo == 1u) lo_got_core.store(true, std::memory_order_release);
+        k->UnlockCore(c_lo, p_lo);
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!k->CorePreemptRequested(1) && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1)) {
+        std::this_thread::yield();
+    }
+    const bool preempted = k->CorePreemptRequested(1);
+    k->UnlockCore(c_hi, p_hi);
+    const uint32_t c_migrated = k->LockCore(sched::NextCoreCcxAware(c_hi, 0x3Fu), 0x3Fu, 32, st_hi, &p_hi);
+    thr_lo.join();
+    k->UnlockCore(c_migrated, p_hi);
+    k->Shutdown();
+    if (!preempted || !lo_got_core.load(std::memory_order_acquire) || c_migrated == 1u) {
+        std::fprintf(stderr, "FAIL: TestHigherPrioMultiCoreMigratesForPinnedWaiter preempt=%d lo=%d c_mig=%u\n",
+                     preempted ? 1 : 0, lo_got_core.load() ? 1 : 0, c_migrated);
+        return 1;
+    }
+    std::printf("PASS: TestHigherPrioMultiCoreMigratesForPinnedWaiter\n");
+    return 0;
+}
+
+// Regression test for unaligned 4 KiB svcMapPhysicalMemory / svcUnmapPhysicalMemory cycles,
+// tracked-unit re-warming when a fastmem PTE was reserved PROT_NONE, and >256 MiB lazy-range
+// coherence over previously tracked eager units.
+int TestUnalignedPhysRemapAndLargeLazyCoherence() {
+    auto mem = std::make_unique<memory::GuestMemory>();
+    if (!mem->Init()) {
+        std::fprintf(stderr, "FAIL: TestUnalignedPhysRemapAndLargeLazyCoherence GuestMemory::Init\n");
+        return 1;
+    }
+    auto* const fastmem = mem->FastmemBase();
+    auto jit = std::make_unique<cpu::A64Jit>();
+    if (!jit->Init(fastmem, 4u << 20, 0x10000000ull)) {
+        std::fprintf(stderr, "FAIL: TestUnalignedPhysRemapAndLargeLazyCoherence A64Jit::Init\n");
+        mem->Shutdown();
+        return 1;
+    }
+    auto k = std::make_unique<kernel::Microkernel>();
+    if (!k->Init(jit.get(), fastmem, nullptr, nullptr, nullptr, mem.get())) {
+        std::fprintf(stderr, "FAIL: TestUnalignedPhysRemapAndLargeLazyCoherence Microkernel::Init\n");
+        jit->Shutdown();
+        mem->Shutdown();
+        return 1;
+    }
+
+    auto call_svc = [&](uint32_t svc, uint64_t a0, uint64_t a1, uint64_t a2 = 0) -> uint64_t {
+        cpu::CpuState st{};
+        st.svc_num = svc;
+        st.x[0] = a0;
+        st.x[1] = a1;
+        st.x[2] = a2;
+        if (!k->HandleSvc(st)) return UINT64_MAX;
+        return st.x[0];
+    };
+
+    // 1) Shared 64 KiB boundary unit: keep [base, base+0xb000) resident while repeatedly mapping
+    //    and unmapping unaligned [base+0xb000, base+0x8c000), and verify recovery even if the
+    //    shared unit's fastmem PTE was reserved PROT_NONE before a remap.
+    constexpr uint64_t kEdgeUnit = 0x31faa0000ull;
+    constexpr uint64_t kNeighborSz = 0xb000ull;
+    constexpr uint64_t kUnalignedVa = kEdgeUnit + kNeighborSz;
+    constexpr uint64_t kUnalignedSz = 0x81000ull;
+    bool ok = (call_svc(kernel::kSvcMapPhysicalMemory, kEdgeUnit, kNeighborSz) == 0u);
+    if (ok) {
+        std::memset(fastmem + kEdgeUnit, 0xA5, kNeighborSz);
+        ok = (call_svc(kernel::kSvcMapPhysicalMemory, kUnalignedVa, kUnalignedSz) == 0u);
+    }
+    if (ok) {
+        std::memset(fastmem + kUnalignedVa, 0x5A, kUnalignedSz);
+        ok = (call_svc(kernel::kSvcUnmapPhysicalMemory, kUnalignedVa, kUnalignedSz) == 0u);
+    }
+    // Simulate a reserved PROT_NONE fastmem PTE on the still-tracked boundary unit before remap.
+    if (ok) {
+        ok = mem->ReserveFastmemRange(kEdgeUnit, memory::kUnitSize) &&
+             (call_svc(kernel::kSvcMapPhysicalMemory, kUnalignedVa, kUnalignedSz) == 0u);
+    }
+    if (ok) {
+        for (size_t i = 0; i < kNeighborSz; i += 0x1000u) {
+            if (fastmem[kEdgeUnit + i] != 0xA5) ok = false;
+        }
+        for (size_t i = 0; i < 0x5000u; i += 0x1000u) {
+            if (fastmem[kUnalignedVa + i] != 0x00) ok = false;
+        }
+        ok = ok &&
+             (call_svc(kernel::kSvcUnmapPhysicalMemory, kUnalignedVa, kUnalignedSz) == 0u) &&
+             (call_svc(kernel::kSvcUnmapPhysicalMemory, kEdgeUnit, kNeighborSz) == 0u);
+    }
+
+    // 2) > 256 MiB lazy physical mapping (num_units > 4096) over a VA whose region was previously
+    //    mapped & unmapped must evict tracked_unit_vas_ so subsequent unmap + unaligned remap
+    //    never hits a stale tracked entry pointing at a PROT_NONE fastmem PTE.
+    constexpr uint64_t kBigBase = 0x340000000ull;
+    constexpr uint64_t kBigSize = 300ull << 20; // 4800 units > 4096
+    constexpr uint64_t kInnerVa = kBigBase + 0x1000000ull;
+    if (ok) {
+        ok = (call_svc(kernel::kSvcMapPhysicalMemory, kInnerVa, 0x40000ull) == 0u) &&
+             (call_svc(kernel::kSvcUnmapPhysicalMemory, kInnerVa, 0x40000ull) == 0u) &&
+             (call_svc(kernel::kSvcMapPhysicalMemory, kBigBase, kBigSize) == 0u) &&
+             (call_svc(kernel::kSvcUnmapPhysicalMemory, kBigBase, kBigSize) == 0u) &&
+             (call_svc(kernel::kSvcMapPhysicalMemory, kInnerVa + 0xb000ull, kUnalignedSz) == 0u);
+        if (ok) {
+            fastmem[kInnerVa + 0xb000ull] = 0x3C;
+            ok = (fastmem[kInnerVa + 0xb000ull] == 0x3C) &&
+                 (call_svc(kernel::kSvcUnmapPhysicalMemory, kInnerVa + 0xb000ull, kUnalignedSz) == 0u);
+        }
+    }
+
+    k->Shutdown();
+    jit->Shutdown();
+    mem->Shutdown();
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: TestUnalignedPhysRemapAndLargeLazyCoherence\n");
+        return 1;
+    }
+    std::printf("PASS: TestUnalignedPhysRemapAndLargeLazyCoherence\n");
+    return 0;
+}
+
+int TestResetSignalVsClearEvent() {
+    auto k = std::make_unique<kernel::Microkernel>();
+    std::vector<uint8_t> dummy(64u * 1024u, 0u);
+    if (!k->Init(nullptr, dummy.data())) return 1;
+
+    constexpr uint32_t kEv = 0x5000bu;
+    bool ok = true;
+
+    auto run_path = [&](bool fast, uint32_t svc, uint32_t h, uint64_t expected) {
+        cpu::CpuState st{};
+        st.svc_num = svc;
+        st.x[0] = h;
+        const bool handled = fast ? k->TryHandleFastSvc(st, 0u) : k->HandleSvc(st);
+        if (!handled || st.x[0] != expected) {
+            std::fprintf(stderr,
+                         "FAIL: TestResetSignalVsClearEvent fast=%d svc=0x%x h=0x%x got=0x%llx exp=0x%llx\n",
+                         fast ? 1 : 0, svc, h, static_cast<unsigned long long>(st.x[0]),
+                         static_cast<unsigned long long>(expected));
+            ok = false;
+        }
+    };
+
+    for (bool fast : {true, false}) {
+        // 1. Unsignaled event: ResetSignal -> ResultInvalidState (0xFA01), ClearEvent -> Success (0).
+        run_path(fast, kernel::kSvcResetSignal, kEv, 0xFA01ull);
+        run_path(fast, kernel::kSvcClearEvent, kEv, 0ull);
+
+        // 2. Signaled event: first ResetSignal clears & returns 0; second returns 0xFA01.
+        run_path(fast, kernel::kSvcSignalEvent, kEv, 0ull);
+        run_path(fast, kernel::kSvcResetSignal, kEv, 0ull);
+        run_path(fast, kernel::kSvcResetSignal, kEv, 0xFA01ull);
+
+        // 3. Signaled event cleared by ClearEvent: ClearEvent returns 0; subsequent ResetSignal returns 0xFA01.
+        run_path(fast, kernel::kSvcSignalEvent, kEv, 0ull);
+        run_path(fast, kernel::kSvcClearEvent, kEv, 0ull);
+        run_path(fast, kernel::kSvcResetSignal, kEv, 0xFA01ull);
+
+        // 4. Invalid handles -> 0xE401; current-process pseudo-handle on ResetSignal -> 0xFA01.
+        run_path(fast, kernel::kSvcClearEvent, 0u, 0xE401ull);
+        run_path(fast, kernel::kSvcClearEvent, 0x1234u, 0xE401ull);
+        run_path(fast, kernel::kSvcResetSignal, 0u, 0xE401ull);
+        run_path(fast, kernel::kSvcResetSignal, 0x1234u, 0xE401ull);
+        run_path(fast, kernel::kSvcResetSignal, 0xFFFF8001u, 0xFA01ull);
+    }
+
+    k->Shutdown();
+    if (!ok) return 1;
+    std::printf("PASS: TestResetSignalVsClearEvent\n");
+    return 0;
+}
+
 } // namespace
 
 int RunCoreSchedSelfTest() {
@@ -1615,6 +2397,8 @@ int RunCoreSchedSelfTest() {
     if (TestAddressHandoff() != 0) return 1;
     if (TestMutexHandoff() != 0) return 1;
     if (TestArbitrateLockInvalidOwner() != 0) return 1;
+    if (TestTransferMemoryHeapAndBss() != 0) return 1;
+    if (TestSwitch2OracleKernelAbi() != 0) return 1;
     if (TestDirectWakeSeparateCvs() != 0) return 1;
     if (TestLargeBssLayoutAndHighPc() != 0) return 1;
     if (TestSimdSatNarrow() != 0) return 1;
@@ -1629,5 +2413,10 @@ int RunCoreSchedSelfTest() {
     if (TestEqualPrioPreemptedNoStarvation() != 0) return 1;
     if (TestStarveRescueGrantsGraceSlice() != 0) return 1;
     if (TestMultiTierStarveRescue() != 0) return 1;
+    if (TestCcxLocalityAndCrossCcxWakeup() != 0) return 1;
+    if (TestSetThreadActivityAndGetContext3() != 0) return 1;
+    if (TestHigherPrioMultiCoreMigratesForPinnedWaiter() != 0) return 1;
+    if (TestUnalignedPhysRemapAndLargeLazyCoherence() != 0) return 1;
+    if (TestResetSignalVsClearEvent() != 0) return 1;
     return 0;
 }

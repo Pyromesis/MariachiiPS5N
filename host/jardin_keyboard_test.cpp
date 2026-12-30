@@ -193,5 +193,125 @@ int main() {
     call(truncated, 10);
     auto result = call(truncated, 101).storage;
     CHECK(result && result->size() == 0x7d8 && result->front() && !call(truncated, 101).storage);
+
+    auto make_common_args = [&](uint32_t lib_ver) {
+        auto c = storage(0x20);
+        std::memcpy(c->data() + 8, &lib_ver, sizeof(lib_ver));
+        return c;
+    };
+
+    // Switch 2 0x160012 (SwkbdConfigNative, 0x530B) reads use_utf8 from offset 0x3AA.
+    // Case A: use_utf8 = 1 -> UTF-8 output.
+    {
+        auto nx2_utf8 = applet.Create(0, {}, {});
+        auto cfg530 = storage(0x530);
+        (*cfg530)[0x3aa] = 1u;
+        (*cfg530)[0x3bd] = 0u;
+        (*cfg530)[0x3c0] = 3u; // nx2 initial text length = 3 UTF-16 code units
+        auto init_utf16 = storage(8);
+        std::memcpy(init_utf16->data(), u"Hi!", 6);
+        call(nx2_utf8, 100, make_common_args(0x160012u));
+        call(nx2_utf8, 100, cfg530);
+        call(nx2_utf8, 100, init_utf16);
+        call(nx2_utf8, 10);
+        CHECK(applet.Snapshot(k) && k.text == u"Hi!");
+        tap(0);
+        tap(done);
+        auto nx2_out = call(nx2_utf8, 101).storage;
+        CHECK(nx2_out && nx2_out->size() >= 8u && (*nx2_out)[0] == 0u &&
+              std::memcmp(nx2_out->data() + 4, "Hi!\0", 4) == 0);
+        applet.Close(nx2_utf8);
+    }
+
+    // Case B: Switch 2 0x160012 (0x530B) with use_utf8 = 0 + use_text_check = 1 at 0x48D
+    // must send UTF-16 text-check requests, decode UTF-16 error messages, and output UTF-16.
+    {
+        auto nx2_utf16 = applet.Create(0, {}, {});
+        auto cfg530 = storage(0x530);
+        (*cfg530)[0x3aa] = 0u; // UTF-16
+        (*cfg530)[0x3c0] = 4u; // initial text length = 4 UTF-16 code units
+        (*cfg530)[0x48d] = 1u; // use_text_check
+        auto init_utf16 = storage(10);
+        std::memcpy(init_utf16->data(), u"test", 8);
+        call(nx2_utf16, 100, make_common_args(0x160012u));
+        call(nx2_utf16, 100, cfg530);
+        call(nx2_utf16, 100, init_utf16);
+        call(nx2_utf16, 10);
+        CHECK(applet.Snapshot(k) && k.text == u"test");
+        tap(0);
+        tap(done);
+        auto req = call(nx2_utf16, 104).storage;
+        uint64_t req_sz = 0;
+        CHECK(req && req->size() >= 18u);
+        std::memcpy(&req_sz, req->data(), sizeof(req_sz));
+        CHECK(req_sz == 10u && std::memcmp(req->data() + 8, u"test\0", 10) == 0);
+        auto err_verdict = storage(4 + 64);
+        (*err_verdict)[0] = 1u; // Failure
+        std::memcpy(err_verdict->data() + 4, u"Invalid name", 26);
+        call(nx2_utf16, 103, err_verdict);
+        CHECK(applet.Snapshot(k) && k.prompt == Keys::Prompt::Error && k.message == u"Invalid name");
+        tap(0);
+        tap(circle); // dismiss error
+        CHECK(applet.Snapshot(k) && k.prompt == Keys::Prompt::Editing);
+        tap(0);
+        tap(done);
+        auto req2 = call(nx2_utf16, 104).storage;
+        CHECK(req2 != nullptr);
+        auto ok_verdict = storage(4);
+        (*ok_verdict)[0] = 0u; // Success
+        call(nx2_utf16, 103, ok_verdict);
+        auto out16 = call(nx2_utf16, 101).storage;
+        CHECK(out16 && out16->size() >= 14u && (*out16)[0] == 0u &&
+              std::memcmp(out16->data() + 4, u"test\0", 10) == 0);
+        applet.Close(nx2_utf16);
+    }
+
+    // Case C: Revision 0x140010 0x530B forces UTF-8 (legacy offsets) even when d[0x3bd] == 0,
+    // while 0x140010 0x4C8B sends UTF-16 text-check requests and reads UTF-8 replies.
+    {
+        auto rev14_530 = applet.Create(0, {}, {});
+        auto cfg = storage(0x530);
+        (*cfg)[0x3bd] = 0u;
+        (*cfg)[0x3c4] = 3u; // legacy initial_string_length
+        auto init_utf16 = storage(8);
+        std::memcpy(init_utf16->data(), u"Hi!", 6);
+        call(rev14_530, 100, make_common_args(0x140010u));
+        call(rev14_530, 100, cfg);
+        call(rev14_530, 100, init_utf16);
+        call(rev14_530, 10);
+        CHECK(applet.Snapshot(k) && k.text == u"Hi!");
+        tap(0);
+        tap(done);
+        auto out = call(rev14_530, 101).storage;
+        CHECK(out && out->size() >= 8u && (*out)[0] == 0u &&
+              std::memcmp(out->data() + 4, "Hi!\0", 4) == 0);
+        applet.Close(rev14_530);
+    }
+    {
+        auto rev14_4c8 = applet.Create(0, {}, {});
+        auto cfg = storage(0x4c8);
+        (*cfg)[0x3bd] = 1u; // UTF-8 output
+        (*cfg)[0x3c4] = 2u; // initial text length
+        (*cfg)[0x3d0] = 1u; // use_text_check
+        auto init_utf16 = storage(6);
+        std::memcpy(init_utf16->data(), u"OK", 4);
+        call(rev14_4c8, 100, make_common_args(0x140010u));
+        call(rev14_4c8, 100, cfg);
+        call(rev14_4c8, 100, init_utf16);
+        call(rev14_4c8, 10);
+        tap(0);
+        tap(done);
+        auto req = call(rev14_4c8, 104).storage;
+        uint64_t req_sz = 0;
+        CHECK(req && req->size() >= 14u);
+        std::memcpy(&req_sz, req->data(), sizeof(req_sz));
+        CHECK(req_sz == 6u && std::memcmp(req->data() + 8, u"OK\0", 6) == 0); // UTF-16 text-check request
+        auto msg = storage(4 + 16);
+        (*msg)[0] = 1u;
+        std::memcpy(msg->data() + 4, "UTF8 msg", 9);
+        call(rev14_4c8, 103, msg);
+        CHECK(applet.Snapshot(k) && k.prompt == Keys::Prompt::Error && k.message == u"UTF8 msg");
+        applet.Close(rev14_4c8);
+    }
     std::puts("Jardin keyboard limits, controller and applet lifetime OK");
 }

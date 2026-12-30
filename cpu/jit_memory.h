@@ -63,7 +63,7 @@ public:
 
     // Lock-free lookup & publish in the shared guest_pc -> rx_ptr table.
     void* Lookup(uint64_t guest_pc) const;
-    bool Publish(uint64_t guest_pc, void* rx_ptr);
+    bool Publish(uint64_t guest_pc, void* rx_ptr, bool overwrite = false);
     void NotePublishedBlock() { published_blocks_.fetch_add(1, std::memory_order_relaxed); }
 
     // Quiesced-only reclamation: clears the non-flat lookup table (if dirty), rewinds

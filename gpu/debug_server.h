@@ -5,7 +5,7 @@
 
 #include "gpu/draw_packet.h"
 #include "platform/hot_config.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +14,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <pthread.h>
 #include <string>
 #include <vector>
@@ -37,6 +38,17 @@ struct DebugStatusSnapshot {
     double p99_ms = 0.0;
     uint32_t vram_mib = 0;
     uint32_t dm_free_mib = 0;
+    uint32_t compile_fail_cs = 0;
+    uint32_t compile_fail_gfx = 0;
+};
+
+struct CompileFailEntry {
+    uint64_t va = 0;
+    uint64_t aux_va = 0;
+    uint32_t wg[3]{};
+    uint8_t stage = 0; // 0 = CS, 1 = GFX, 2 = MESH
+    uint32_t hits = 0;
+    char reason[128]{};
 };
 
 struct FrameStatsSample {
@@ -69,6 +81,7 @@ struct FrameStatsSample {
     float pso_compile_ms = 0.0f;
     uint32_t jit_compiles = 0;
     uint32_t jit_reclaims = 0;
+    uint32_t swap_interval = 1u;
     bool overlap_eligible = false;
     bool overlap_active = false;
 };
@@ -146,7 +159,9 @@ struct FrameStatsCollector {
         dt_us[write_idx] = us;
         write_idx = (write_idx + 1u) & (kCapacity - 1u);
         ++count;
-        if (static_cast<double>(s.dt_ms) > kDropThresholdMs) ++drops;
+        const uint32_t sw = (s.swap_interval >= 1u && s.swap_interval <= 4u) ? s.swap_interval : 1u;
+        const double drop_thresh = (sw <= 1u) ? kDropThresholdMs : (16.67 * static_cast<double>(sw) + 1.83);
+        if (static_cast<double>(s.dt_ms) > drop_thresh) ++drops;
         if (s.dt_ms > 33.0f) ++hitch_gt33;
         if (s.dt_ms > 50.0f) ++hitch_gt50;
         if (s.dt_ms > 100.0f) ++hitch_gt100;
@@ -226,7 +241,7 @@ struct FrameStatsCollector {
         auto sub64 = [](uint64_t a, uint64_t b) -> uint64_t { return a >= b ? (a - b) : 0ull; };
         std::string out;
         out.reserve(3072);
-        char buf[1536];
+        char buf[2048];
         std::snprintf(
             buf, sizeof(buf),
             "{\"frames\":%u,\"ring_n\":%u,\"avg_dt_ms\":%.3f,\"avg_fps\":%.2f,"
@@ -240,6 +255,12 @@ struct FrameStatsCollector {
             "\"gpl_fs_n\":%llu,\"gpl_fs_ms\":%.2f,\"gpl_foi_n\":%llu,"
             "\"gpl_link_n\":%llu,\"gpl_link_ms\":%.2f,\"aco_cs_n\":%llu,\"aco_cs_ms\":%.2f,"
             "\"aco_mesh_n\":%llu,\"aco_mesh_ms\":%.2f,\"async_deferred_draws\":%llu,\"async_completed_n\":%llu,"
+#ifndef MARIACHII_PUBLIC_BUILD
+            "\"worker_compile_effort_ms\":%.2f,\"exposed_blocking_ms\":%.2f,"
+            "\"skip_compute_in_gfx\":%llu,\"skip_zero_pipeline\":%llu,\"skip_failed_shader\":%llu,"
+            "\"skip_desc_overflow\":%llu,\"skip_desc_stride\":%llu,\"skip_desc_uncommitted\":%llu,"
+            "\"jit_warmed_blocks\":%llu,\"jit_warmed_blocks_executed\":%llu,"
+#endif
             "\"gc_ms\":%.3f,\"ps_ms\":%.3f,\"pw_ms\":%.3f,\"pc_ms\":%.3f,"
             "\"parse_ms\":%.3f,\"vb_ms\":%.3f,\"tex_ms\":%.3f,\"rec_ms\":%.3f,"
             "\"wait_ms\":%.3f,\"gpu_ms\":%.3f,\"gw_ms\":%.3f,\"spw_ms\":%.3f,\"spg_ms\":%.3f,"
@@ -270,6 +291,18 @@ struct FrameStatsCollector {
             static_cast<double>(sub64(cur_pso.mesh_aco_ns, base_pso_.mesh_aco_ns)) / 1e6,
             static_cast<unsigned long long>(sub64(cur_pso.async_deferred_draws, base_pso_.async_deferred_draws)),
             static_cast<unsigned long long>(sub64(cur_pso.async_completed_n, base_pso_.async_completed_n)),
+#ifndef MARIACHII_PUBLIC_BUILD
+            static_cast<double>(sub64(cur_pso.worker_compile_effort_ns, base_pso_.worker_compile_effort_ns)) / 1e6,
+            static_cast<double>(sub64(cur_pso.exposed_blocking_ns, base_pso_.exposed_blocking_ns)) / 1e6,
+            static_cast<unsigned long long>(sub64(cur_pso.skip_compute_in_gfx, base_pso_.skip_compute_in_gfx)),
+            static_cast<unsigned long long>(sub64(cur_pso.skip_zero_pipeline, base_pso_.skip_zero_pipeline)),
+            static_cast<unsigned long long>(sub64(cur_pso.skip_failed_shader, base_pso_.skip_failed_shader)),
+            static_cast<unsigned long long>(sub64(cur_pso.skip_desc_overflow, base_pso_.skip_desc_overflow)),
+            static_cast<unsigned long long>(sub64(cur_pso.skip_desc_stride, base_pso_.skip_desc_stride)),
+            static_cast<unsigned long long>(sub64(cur_pso.skip_desc_uncommitted, base_pso_.skip_desc_uncommitted)),
+            static_cast<unsigned long long>(sub64(cur_pso.jit_warmed_blocks, base_pso_.jit_warmed_blocks)),
+            static_cast<unsigned long long>(sub64(cur_pso.jit_warmed_blocks_executed, base_pso_.jit_warmed_blocks_executed)),
+#endif
             sum_gc_ms * inv_n, sum_ps_ms * inv_n, sum_pw_ms * inv_n, sum_pc_ms * inv_n,
             sum_parse_ms * inv_n, sum_vb_ms * inv_n, sum_tex_ms * inv_n, sum_rec_ms * inv_n,
             sum_wait_ms * inv_n, sum_gpu_ms * inv_n, sum_gw_ms * inv_n, sum_spw_ms * inv_n, sum_spg_ms * inv_n,
@@ -333,13 +366,33 @@ struct DebugControlState {
 
     // The render thread owns the Vulkan allocation. A network reader may pin the
     // mapped bytes after the last fence, but never the device or command buffers.
+    static constexpr uint32_t kNativeCountBits = 8u;
+    static constexpr uint32_t kNativeCountMask = (1u << kNativeCountBits) - 1u;
+    static constexpr uint32_t kMaxPairedFrames = 64u;
     struct NativeBurst {
         std::mutex lock;
         const uint8_t* pixels = nullptr;
+        // A paired recording already fences a pre-overlay image each frame.
+        // Transfer its CPU copy to the encoder without pinning a second GPU allocation.
+        std::unique_ptr<uint8_t[]> owned;
         uint64_t width = 0, height = 0, bgra = 0, count = 0;
-        uint64_t ids[16]{};
+        uint64_t ids[kMaxPairedFrames]{};
     };
-    std::atomic<uint32_t> native_request{0}; // generation and low 5 bits of count
+    std::atomic<uint32_t> native_request{0}; // generation and low 8 bits of count
+    // One tester request owns both producers until Poll or cancellation.
+    // A producer that is still encoding an older present must not lead the
+    // selected replay frame. Publish the lower bound before the request ID.
+    uint32_t paired_native_request = 0; // mtx
+    bool paired_exact_step = false; // mtx, every explicit step must be accounted for
+    std::atomic<uint64_t> native_first_present{0};
+    uint32_t NativeRequestFor(uint64_t present) const {
+        const uint32_t id = native_request.load(std::memory_order_acquire);
+        return id && present >= native_first_present.load(std::memory_order_relaxed) ? id : 0u;
+    }
+    uint32_t StandaloneNativeRequest() const {
+        const uint32_t id = native_request.load(std::memory_order_acquire);
+        return id && native_first_present.load(std::memory_order_relaxed) == 0 ? id : 0u;
+    }
     std::shared_ptr<NativeBurst> native_result;
     bool native_done = false;
 
@@ -349,6 +402,96 @@ struct DebugControlState {
             native_result = result;
             native_done = true;
             pthread_cond_broadcast(&cv);
+        }
+        pthread_mutex_unlock(&mtx);
+    }
+
+    // Called only by the single render owner, after the submission fence and
+    // before texture capture reuses the readback buffer. Do not hold mtx over
+    // the copy. Cancellation can detach this batch while it is being filled.
+    void AppendPairedImage(uint64_t present, const void* rgba, uint32_t width, uint32_t height, bool bgra) {
+        pthread_mutex_lock(&mtx);
+        CollectAbandonedPairLocked();
+        const auto id = paired_native_request;
+        if (!id || id != NativeRequestFor(present) || native_done) {
+            pthread_mutex_unlock(&mtx);
+            return;
+        }
+        const unsigned n = id & kNativeCountMask;
+        auto batch = native_result;
+        const auto frame_cb = paired_frame_cb;
+        const auto writer = frame_cb ? capture_writer.lock() : std::shared_ptr<void>{};
+        const uint32_t mreq = capture_sequence;
+        const size_t i = batch ? batch->count : 0;
+        const bool valid = rgba && width && height && width <= 1920 && height <= 1080 &&
+                           i < n && n <= std::size(paired_present_ids) && capture_seq_index == i + 1 &&
+                           paired_present_ids[i] == present &&
+                           (!i || (batch->ids[i - 1] + 1 == present && batch->width == width &&
+                                  batch->height == height && bool(batch->bgra) == bgra));
+        pthread_mutex_unlock(&mtx);
+        if (!valid) {
+            PublishNativeBurst(id, batch);
+            return;
+        }
+        if (frame_cb) {
+            if (!writer || !frame_cb(writer.get(), mreq, present, static_cast<const uint8_t*>(rgba),
+                                     width, height, bgra)) {
+                PublishNativeBurst(id, batch);
+                return;
+            }
+            if (!batch) batch = std::make_shared<NativeBurst>();
+            {
+                std::lock_guard<std::mutex> guard(batch->lock);
+                if (native_request.load(std::memory_order_acquire) != id) return;
+                if (!i) {
+                    batch->width = width;
+                    batch->height = height;
+                    batch->bgra = bgra;
+                }
+                batch->ids[i] = present;
+                ++batch->count;
+            }
+            pthread_mutex_lock(&mtx);
+            if (paired_native_request == id && native_request.load(std::memory_order_relaxed) == id && !native_done) {
+                native_result = std::move(batch);
+                native_done = native_result->count == n;
+                if (native_done) pthread_cond_broadcast(&cv);
+            }
+            pthread_mutex_unlock(&mtx);
+            return;
+        }
+        const size_t stride = size_t(width) * height * 4;
+        if (!batch) batch = std::make_shared<NativeBurst>();
+        std::unique_ptr<uint8_t[]> first;
+        if (!i) {
+            first.reset(new (std::nothrow) uint8_t[stride * n]);
+            if (!first) {
+                PublishNativeBurst(id, nullptr);
+                return;
+            }
+        }
+        {
+            // A stalled sequence can hand off its complete prefix. Do not race
+            // the encoder moving ownership, or hold the command lock over a frame.
+            std::lock_guard<std::mutex> guard(batch->lock);
+            if (native_request.load(std::memory_order_acquire) != id) return;
+            if (first) {
+                batch->owned = std::move(first);
+                batch->pixels = batch->owned.get();
+                batch->width = width;
+                batch->height = height;
+                batch->bgra = bgra;
+            }
+            if (!batch->owned) return;
+            std::memcpy(batch->owned.get() + stride * i, rgba, stride);
+            batch->ids[i] = present;
+            ++batch->count;
+        }
+        pthread_mutex_lock(&mtx);
+        if (paired_native_request == id && native_request.load(std::memory_order_relaxed) == id && !native_done) {
+            native_result = std::move(batch);
+            native_done = native_result->count == n;
+            if (native_done) pthread_cond_broadcast(&cv);
         }
         pthread_mutex_unlock(&mtx);
     }
@@ -368,14 +511,72 @@ struct DebugControlState {
     uint32_t capture_sequence = 0;
     uint64_t capture_at = 0; // Optional present selector set before the headless runner starts.
     uint32_t capture_width = 0, capture_height = 0;
-    uint32_t capture_seq_frames = 1u; // 1 = single .mframe, 2..8 = multi-frame .mseq
+    uint32_t capture_seq_frames = 1u; // 1 = single .mframe, 2..64 = multi-frame .mseq
     uint32_t capture_seq_index = 0u;
+    uint64_t paired_present_ids[kMaxPairedFrames]{}; // selected replay order, under mtx
     bool capture_trigger_pass_delta = false;
     uint32_t capture_prev_passes = 0u;
     bool capture_prev_passes_valid = false;
     uint32_t capture_stage1_wait = 0u;
+    bool capture_require_draws = false;
+    uint32_t capture_empty_wait = 0u;
+    uint32_t capture_flush_wait = 0u;
     bool capture_started = false;
-    static bool SendCaptureChunk(void* ctx, uint32_t request, const uint8_t* data, size_t n);
+    using CaptureChunkFn = bool (*)(void* writer, uint32_t request, unsigned frame, const uint8_t* data, size_t n);
+    using PairedFrameFn = bool (*)(void* writer, uint32_t request, uint64_t present, const uint8_t* rgba,
+                                   uint32_t width, uint32_t height, bool bgra);
+    using CaptureTcpSendFn = bool (*)(int fd, const void* data, size_t len);
+    CaptureChunkFn capture_chunk_cb = nullptr;
+    PairedFrameFn paired_frame_cb = nullptr;
+    // Each active callback pins just its original destination. Replacing or
+    // canceling a request can retire the hooks while the writer drains.
+    std::weak_ptr<void> capture_writer;
+    std::atomic<uint32_t> abandoned_pair{0};
+    void RetirePairLocked(uint32_t id) {
+        if (!id || id != capture_sequence || !capture_chunk_cb || !paired_native_request) return;
+        auto native = paired_native_request;
+        native_request.compare_exchange_strong(native, 0, std::memory_order_acq_rel);
+        if (native == paired_native_request || !native) native_result.reset();
+        req_mframe.compare_exchange_strong(id, 0, std::memory_order_acq_rel);
+        capture_writer.reset();
+        capture_chunk_cb = nullptr;
+        paired_frame_cb = nullptr;
+        capture_seq_frames = 1;
+        capture_empty_wait = 0;
+        capture_flush_wait = 0;
+        capture_require_draws = false;
+        paired_native_request = 0;
+        paired_exact_step = false;
+        mframe_chunks.clear();
+    }
+    void CollectAbandonedPairLocked() {
+        RetirePairLocked(abandoned_pair.exchange(0, std::memory_order_acq_rel));
+    }
+    CaptureTcpSendFn capture_tcp_send_fn = nullptr;
+    static inline bool SendCaptureChunk(void* ctx, uint32_t request, const uint8_t* data, size_t n) {
+        if (!ctx) return false;
+        auto& state = *static_cast<DebugControlState*>(ctx);
+        // Serialize against timeout, client close and request replacement.
+        pthread_mutex_lock(&state.mtx);
+        if (state.req_mframe.load(std::memory_order_acquire) != request) {
+            pthread_mutex_unlock(&state.mtx);
+            return false;
+        }
+        if (const auto send = state.capture_chunk_cb) {
+            const auto writer = state.capture_writer.lock();
+            const unsigned frame = state.capture_seq_index;
+            pthread_mutex_unlock(&state.mtx);
+            return writer && send(writer.get(), request, frame, data, n);
+        }
+        char hdr[64];
+        const int hn = std::snprintf(hdr, sizeof(hdr), "BIN %zu\n", n);
+        const auto send_fn = state.capture_tcp_send_fn;
+        const bool ok = send_fn != nullptr && state.capture_fd >= 0 && hn > 0 &&
+                        send_fn(state.capture_fd, hdr, static_cast<size_t>(hn)) &&
+                        send_fn(state.capture_fd, data, n);
+        pthread_mutex_unlock(&state.mtx);
+        return ok;
+    }
 
     std::atomic<uint32_t> req_return_to_menu{0};
     std::atomic<bool> req_quit{false};
@@ -398,6 +599,7 @@ struct DebugControlState {
     using HotRestoreBaselineFn = bool (*)(void* user, std::string* out_json);
     using HotSlotStateFn = bool (*)(void* user, const char* slot_name, HotSlotState* out_state);
     using HotStatusModFn = std::string (*)(void* user);
+    using HotWakeFn = void (*)(void* user);
     void* hot_user = nullptr;
     HotLoadFn hot_load_fn = nullptr;
     HotUnloadModFn hot_unload_fn = nullptr;
@@ -405,6 +607,8 @@ struct DebugControlState {
     HotRestoreBaselineFn hot_restore_baseline_fn = nullptr;
     HotSlotStateFn hot_slot_state_fn = nullptr;
     HotStatusModFn hot_status_fn = nullptr;
+    void* hot_wake_user = nullptr;
+    HotWakeFn hot_wake_fn = nullptr;
 
     // Live remote controller injection via TCP debug server (`pad [--player 1..8] <BTN> [ms] [lx,ly] [rx,ry]`).
     static constexpr uint32_t kMaxRemotePads = 8;
@@ -434,6 +638,15 @@ struct DebugControlState {
 
     DebugStatusSnapshot last_status{};
     FrameStatsCollector frame_stats{};
+#if (defined(MARIACHII_TESTER_BUILD) || defined(MARIACHII_HOST_BUILD)) && !defined(MARIACHII_PUBLIC_BUILD)
+    struct IncidentFrame {
+        uint64_t present;
+        uint32_t dt_us, gpu_us, dm_free_mib, faults, compiles;
+    };
+    static constexpr unsigned kIncidentFrames = 180;
+    IncidentFrame incident_frames[kIncidentFrames]{};
+    unsigned incident_at = 0, incident_count = 0;
+#endif
 
     inline bool HasRejectedShaders() const {
         return reject_count.load(std::memory_order_relaxed) != 0u;
@@ -459,6 +672,15 @@ struct DebugControlState {
         pthread_mutex_lock(&mtx);
         last_status = s;
         frame_stats.Record(f);
+#if (defined(MARIACHII_TESTER_BUILD) || defined(MARIACHII_HOST_BUILD)) && !defined(MARIACHII_PUBLIC_BUILD)
+        auto micros = [](float value) -> uint32_t {
+            return value > 0 && value < 60000 ? uint32_t(value * 1000.0f + 0.5f) : 0;
+        };
+        incident_frames[incident_at] = {s.present_num, micros(f.dt_ms), micros(f.gpu_ms),
+                                        s.dm_free_mib, f.faults, f.pso_compiles};
+        incident_at = (incident_at + 1) % kIncidentFrames;
+        incident_count = std::min(incident_count + 1, kIncidentFrames);
+#endif
         pthread_mutex_unlock(&mtx);
     }
 
@@ -466,6 +688,83 @@ struct DebugControlState {
         pthread_mutex_lock(&mtx);
         frame_stats.Reset();
         pthread_mutex_unlock(&mtx);
+    }
+
+    static constexpr uint32_t kMaxCompileFails = 64u;
+    CompileFailEntry compile_fails[kMaxCompileFails]{};
+    uint32_t compile_fail_count = 0;
+    uint32_t compile_fail_cs_unique = 0;
+    uint32_t compile_fail_gfx_unique = 0;
+    uint32_t compile_fail_cs_hits = 0;
+    uint32_t compile_fail_gfx_hits = 0;
+
+    void ResetCompileFails() {
+        pthread_mutex_lock(&mtx);
+        compile_fail_count = 0;
+        compile_fail_cs_unique = 0;
+        compile_fail_gfx_unique = 0;
+        compile_fail_cs_hits = 0;
+        compile_fail_gfx_hits = 0;
+        for (auto& e : compile_fails) e = CompileFailEntry{};
+        pthread_mutex_unlock(&mtx);
+    }
+
+    void RecordCompileFail(uint8_t stage, uint64_t va, uint64_t aux_va,
+                           const uint32_t wg[3], const char* reason) {
+        pthread_mutex_lock(&mtx);
+        if (stage == 0u) ++compile_fail_cs_hits;
+        else ++compile_fail_gfx_hits;
+        for (uint32_t i = 0; i < compile_fail_count; ++i) {
+            auto& e = compile_fails[i];
+            if (e.stage == stage && e.va == va && e.aux_va == aux_va) {
+                ++e.hits;
+                pthread_mutex_unlock(&mtx);
+                return;
+            }
+        }
+        if (stage == 0u) ++compile_fail_cs_unique;
+        else ++compile_fail_gfx_unique;
+        if (compile_fail_count < kMaxCompileFails) {
+            auto& e = compile_fails[compile_fail_count++];
+            e.va = va;
+            e.aux_va = aux_va;
+            e.stage = stage;
+            e.hits = 1u;
+            if (wg != nullptr) {
+                e.wg[0] = wg[0];
+                e.wg[1] = wg[1];
+                e.wg[2] = wg[2];
+            } else {
+                e.wg[0] = e.wg[1] = e.wg[2] = 0u;
+            }
+            std::snprintf(e.reason, sizeof(e.reason), "%.127s", (reason && reason[0]) ? reason : "unknown");
+        }
+        pthread_mutex_unlock(&mtx);
+    }
+
+    std::string FormatCompileFails() {
+        pthread_mutex_lock(&mtx);
+        std::string out;
+        char hdr[192];
+        std::snprintf(hdr, sizeof(hdr),
+                      "compile_fails cs_unique=%u cs_hits=%u gfx_unique=%u gfx_hits=%u stored=%u/%u\n",
+                      compile_fail_cs_unique, compile_fail_cs_hits,
+                      compile_fail_gfx_unique, compile_fail_gfx_hits,
+                      compile_fail_count, kMaxCompileFails);
+        out.append(hdr);
+        for (uint32_t i = 0; i < compile_fail_count; ++i) {
+            const auto& e = compile_fails[i];
+            const char* st = (e.stage == 0u) ? "CS" : ((e.stage == 2u) ? "MESH" : "GFX");
+            char row[320];
+            std::snprintf(row, sizeof(row),
+                          "  [%u] %s va=0x%llx aux=0x%llx wg=%ux%ux%u hits=%u | %s\n",
+                          i, st, static_cast<unsigned long long>(e.va),
+                          static_cast<unsigned long long>(e.aux_va),
+                          e.wg[0], e.wg[1], e.wg[2], e.hits, e.reason);
+            out.append(row);
+        }
+        pthread_mutex_unlock(&mtx);
+        return out;
     }
 
     std::string DumpFrameStatsJson() {
@@ -504,6 +803,15 @@ struct DebugControlState {
     void* mem_user = nullptr;
     void (*dump_threads)(void* user) = nullptr;
     void* dump_threads_user = nullptr;
+
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Layer 6A (.mboot) deterministic boot-choreography trace control (persists across soft-restart).
+    std::atomic<uint32_t> mboot_arm_presents{0u};
+    void* mboot_user = nullptr;
+    bool (*mboot_export_fn)(void* user, std::vector<uint8_t>& out, std::string* err) = nullptr;
+    std::string (*mboot_status_fn)(void* user, uint32_t armed_presents) = nullptr;
+    void (*mboot_stop_fn)(void* user) = nullptr;
+#endif
 
     // cs_info: bindings and uniforms of the first dispatch running this compute shader (answered like pass_draws).
     std::atomic<uint64_t> req_cs_info_va{0};
@@ -545,7 +853,8 @@ struct DebugControlState {
     // frame may only sample the result and have no record of the producer.
     uint32_t SelectMframe(uint64_t present, const std::vector<PassBatch>& passes,
                           bool has_stage1 = true, uint32_t* out_seq_index = nullptr,
-                          uint32_t* out_seq_total = nullptr, bool* out_triggered_delta = nullptr) {
+                          uint32_t* out_seq_total = nullptr, bool* out_triggered_delta = nullptr,
+                          bool had_midframe_flush = false) {
         const uint32_t request = req_mframe.load(std::memory_order_acquire);
         if (!request || present < capture_at) return 0;
         pthread_mutex_lock(&mtx);
@@ -560,14 +869,34 @@ struct DebugControlState {
                 return 0;
             }
             const uint32_t idx = capture_seq_index++;
+            if (paired_native_request && idx < std::size(paired_present_ids)) paired_present_ids[idx] = present;
             if (out_seq_index) *out_seq_index = idx;
             if (out_seq_total) *out_seq_total = seq_total;
             if (out_triggered_delta) *out_triggered_delta = capture_trigger_pass_delta;
             pthread_mutex_unlock(&mtx);
             return request;
         }
-        if (!has_stage1 && capture_at == 0ull && capture_stage1_wait < 2u) {
+        if (!paired_exact_step && !has_stage1 && capture_at == 0ull && capture_stage1_wait < 2u) {
             ++capture_stage1_wait;
+            pthread_mutex_unlock(&mtx);
+            return 0;
+        }
+        if (!paired_exact_step && capture_require_draws && capture_at == 0ull && capture_empty_wait < 12u) {
+            bool any_draw = false;
+            for (const auto& pass : passes) {
+                if (pass.draw_count != 0u) {
+                    any_draw = true;
+                    break;
+                }
+            }
+            if (!any_draw) {
+                ++capture_empty_wait;
+                pthread_mutex_unlock(&mtx);
+                return 0;
+            }
+        }
+        if (!paired_exact_step && had_midframe_flush && capture_at == 0ull && capture_flush_wait < 8u) {
+            ++capture_flush_wait;
             pthread_mutex_unlock(&mtx);
             return 0;
         }
@@ -597,6 +926,13 @@ struct DebugControlState {
         if (selected) {
             capture_started = true;
             capture_seq_index = 1u;
+            if (paired_native_request) {
+                paired_present_ids[0] = present;
+                native_first_present.store(present, std::memory_order_relaxed);
+                native_request.store(paired_native_request, std::memory_order_release);
+                // Cancellation may have raced publication of the first image.
+                CollectAbandonedPairLocked();
+            }
             if (out_seq_index) *out_seq_index = 0u;
             if (out_seq_total) *out_seq_total = seq_total;
             if (out_triggered_delta) *out_triggered_delta = capture_trigger_pass_delta;
@@ -633,6 +969,12 @@ public:
     void Stop();
 
     DebugControlState* State() { return &state_; }
+
+#ifndef MARIACHII_PUBLIC_BUILD
+    // Process-wide .mboot boot-choreography arm count that survives in-process soft-restart.
+    static uint32_t MbootArmPresents();
+    static void SetMbootArmPresents(uint32_t presents);
+#endif
 
 private:
     static void* ThreadEntry(void* arg);

@@ -15,7 +15,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-OUNCE_DEVKIT_DIR="${OUNCE_DEVKIT_DIR:-${HOME}/Desktop/Switch2_Tools/ounce-devkit-main}"
+OUNCE_DEVKIT_DIR="${OUNCE_DEVKIT_DIR:-${REPO_ROOT}/../ounce-devkit}"
 OUNCE_IMAGE="${OUNCE_IMAGE:-ounce-devkit}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}/build-host/ounce_roms}"
 WORK_DIR="${OUT_DIR}/.work"
@@ -121,7 +121,9 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
     exit 1
 fi
 
-BUILD_SCRIPT="set -eu; JOBS=\$(nproc);"
+jobs="${JOBS:-4}"
+[[ "$jobs" =~ ^[1-4]$ ]] || jobs=4
+BUILD_SCRIPT="set -eu; JOBS=$jobs;"
 for t in "${TARGETS[@]}"; do
     BUILD_SCRIPT+=" echo '==> [ounce-devkit] Building ${t}.nro...'; make -C '${t}' -j\"\${JOBS}\";"
 done

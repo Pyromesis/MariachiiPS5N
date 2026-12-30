@@ -5,8 +5,13 @@
 #include "ui/menu.h"
 #include "ui/creator.h"
 #include "ui/tests/home_preview.h"
+#include "ui/tests/menu_surface.h"
 #include "ui/menu_audio.h"
 #include "ui/perf_overlay.h"
+#include "ui/quick_view.h"
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+#include "ui/frontend.h"
+#endif
 #include "ui/jardin_keyboard.h"
 #include "ui/assets.h"
 #include "ui/artwork.h"
@@ -19,6 +24,7 @@
 #include <memory>
 #include <filesystem>
 #include <fstream>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <algorithm>
 #include <png.h>
@@ -33,142 +39,58 @@ using namespace mariachii;
 
 void TestArtworkService();
 
-namespace {
-
-void Require(bool ok, const char* what) {
-    if (!ok) {
-        std::fprintf(stderr, "menu test failed: %s\n", what);
-        std::exit(1);
-    }
-}
-
-struct Surface {
-    gpu::VkContext vk;
-    gpu::DeviceBumpBuffer readback;
-    VkImage image{};
-    VkImageView target{};
-    VkDeviceMemory mem{};
-    VkCommandPool pool{};
-    VkCommandBuffer cb{};
-    uint32_t frame = 0;
-    std::string output;
-
-    explicit Surface(const char* dir) : output(dir ? dir : "") {
-        Require(vk.Init(false), "Vulkan context");
-        auto& size = vk.swapchain_extent;
-        size = output.empty() ? VkExtent2D{768, 432} : VkExtent2D{1920, 1080};
-        VkImageCreateInfo ci{};
-        ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-        ci.imageType = VK_IMAGE_TYPE_2D;
-        ci.format = vk.swapchain_format;
-        ci.extent = {size.width, size.height, 1};
-        ci.samples = VK_SAMPLE_COUNT_1_BIT;
-        ci.mipLevels = ci.arrayLayers = 1;
-        ci.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-        Require(!vk.CreateImage(vk.device, &ci, nullptr, &image), "create target");
-        VkMemoryRequirements req{};
-        vk.GetImageMemoryRequirements(vk.device, image, &req);
-        VkMemoryAllocateInfo ai{};
-        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.allocationSize = req.size;
-        ai.memoryTypeIndex = vk.FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        Require(!vk.AllocateMemory(vk.device, &ai, nullptr, &mem) &&
-                    !vk.BindImageMemory(vk.device, image, mem, 0),
-                "target memory");
-        VkImageViewCreateInfo vi{};
-        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-        vi.image = image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = ci.format;
-        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        Require(!vk.CreateImageView(vk.device, &vi, nullptr, &target), "target view");
-        VkCommandPoolCreateInfo pi{};
-        pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-        pi.queueFamilyIndex = vk.graphics_queue_family;
-        Require(!vk.CreateCommandPool(vk.device, &pi, nullptr, &pool), "pool");
-        VkCommandBufferAllocateInfo alloc{};
-        alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        alloc.commandPool = pool;
-        alloc.commandBufferCount = 1;
-        Require(!vk.AllocateCommandBuffers(vk.device, &alloc, &cb), "buffer");
-        Require(readback.Init(&vk, size.width * size.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT) &&
-                    readback.IsCoherent(),
-                "mapped readback");
-    }
-
-    ~Surface() {
-        readback.Shutdown();
-        vk.DestroyCommandPool(vk.device, pool, nullptr);
-        vk.DestroyImageView(vk.device, target, nullptr);
-        vk.DestroyImage(vk.device, image, nullptr);
-        vk.FreeMemory(vk.device, mem, nullptr);
-        vk.Shutdown();
-    }
-
-    uint64_t Draw(ui::UiRenderer& ren, const std::string& name, bool compact_hud = false) {
-        const auto size = vk.swapchain_extent;
-        vk.ResetCommandPool(vk.device, pool, 0);
-        VkCommandBufferBeginInfo begin{};
-        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        Require(!vk.BeginCommandBuffer(cb, &begin), "begin");
-        VkImageMemoryBarrier b{};
-        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = image;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-        ren.RecordMenu(cb, target, frame++ % ui::UiRenderer::kFrameSlots);
-        b.srcAccessMask = b.dstAccessMask;
-        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b.oldLayout = b.newLayout;
-        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                              0, 0, nullptr, 0, nullptr, 1, &b);
-        VkBufferImageCopy copy{};
-        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        copy.imageExtent = {size.width, size.height, 1};
-        vk.CmdCopyImageToBuffer(cb, image, b.newLayout, readback.Handle(), 1, &copy);
-        VkMemoryBarrier host{};
-        host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        vk.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0,
-                              nullptr, 0, nullptr);
-        Require(!vk.EndCommandBuffer(cb), "end");
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cb;
-        Require(!vk.QueueSubmit(vk.graphics_queue, 1, &si, VK_NULL_HANDLE) && !vk.DeviceWaitIdle(vk.device),
-                "submit");
-        auto* data = readback.MappedBase();
-        uint64_t hash = 0;
-        size_t bright = 0, dark = 0;
-        const size_t pixels = size.width * size.height;
-        for (size_t i = 0; i < pixels; ++i) {
-            const int y = data[4 * i] + data[4 * i + 1] + data[4 * i + 2];
-            hash = hash * 1099511628211ULL + y;
-            bright += y > 440;
-            dark += y < 275;
+namespace mariachii::ui {
+// A retained menu can still own either mapped slot when a guest frame
+// replaces it. Instrument the actual fence wait and inspect the old bytes.
+struct StandaloneSlotTest {
+    static bool Run(UiRenderer& r) {
+        auto& vk = *r.ctx_;
+        static PFN_vkWaitForFences original;
+        static VkFence expected;
+        static uint8_t* bytes;
+        static uint32_t retired;
+        original = vk.WaitForFences;
+        vk.WaitForFences = [](VkDevice device, uint32_t count, const VkFence* list, VkBool32 all,
+                              uint64_t timeout) -> VkResult {
+            if (count == 1 && list[0] == expected && bytes[0] == 0xab) ++retired;
+            return original(device, count, list, all, timeout);
+        };
+        bool ok = true;
+        VkSubmitInfo empty{};
+        empty.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        for (unsigned slot = 0; slot < UiRenderer::kFrameSlots; ++slot) {
+            expected = r.fences_[slot];
+            bytes = r.inst_buf_[slot].MappedBase();
+            bytes[0] = 0xab;
+            vk.ResetFence(expected);
+            if (vk.QueueSubmit(vk.graphics_queue, 1, &empty, expected) != VK_SUCCESS) {
+                ok = false;
+                break;
+            }
+            r.fence_submitted_[slot] = true;
+            r.BeginBuild();
+            r.DrawRect(0, 0, 100, 100, 0, {1, 1, 1, 1});
+            std::vector<std::pair<int32_t, std::pair<uint32_t, uint32_t>>> runs;
+            retired = 0;
+            r.FlushInstancesToSlot(slot ^ 1, runs);
+            ok &= r.fence_submitted_[slot] && retired == 0;
+            r.FlushInstancesToSlot(slot, runs);
+            ok &= !runs.empty() && !r.fence_submitted_[slot] && retired == 1 && bytes[0] != 0xab;
+            r.FlushInstancesToSlot(slot, runs);
+            ok &= retired == 1;
+            r.WaitIdle();
         }
-        const size_t min_bright = compact_hud ? 12u : pixels / 1400;
-        Require(bright > min_bright && dark > pixels / 1800, name.c_str());
-        if (!output.empty()) {
-            png_image png{};
-            png.version = PNG_IMAGE_VERSION;
-            png.width = size.width;
-            png.height = size.height;
-            png.format = PNG_FORMAT_BGRA;
-            Require(
-                png_image_write_to_file(&png, (output + "/" + name + ".png").c_str(), 0, data, 0, nullptr) != 0,
-                "write screenshot");
-        }
-        return hash;
+        vk.WaitForFences = original;
+        r.BeginBuild();
+        return ok;
     }
 };
+} // namespace mariachii::ui
+
+namespace {
+
+using ui::test::Require;
+using ui::test::Surface;
 
 // Sample strokes and gaps inside the projected button caps, away from the
 // socket rims. These points distinguish the four outlines from position dots.
@@ -280,8 +202,6 @@ void TestConfiguration() {
     MariachiiConfig cfg{};
     Require(!cfg.dark && cfg.music && cfg.volume == 45 && cfg.sounds,
             "light default, music and navigation sounds");
-    Require(cfg.frame_gen_mode == FrameGenMode::MihawkGen && cfg.frame_gen_target_fps == 120u,
-            "adaptive frame generation defaults to MihawkGen at 120 FPS");
     Require(cfg.music_track == 0 && std::string(kMenuSongs[0].title) == "Window Seat" && cfg.sound_volume == 70,
             "default song and sound volume");
     const auto standard = cfg.buttons;
@@ -341,8 +261,6 @@ void TestConfiguration() {
     cfg.download_artwork = false;
     cfg.interface_language = InterfaceIndex("fr");
     cfg.anisotropy_mode = 2;
-    cfg.frame_gen_mode = FrameGenMode::Lsfg4;
-    cfg.frame_gen_target_fps = 90u;
     cfg.dark = true;
     Require(cfg.Save(path.c_str()), "save");
     FILE* saved = std::fopen(path.c_str(), "rb");
@@ -357,8 +275,8 @@ void TestConfiguration() {
                 restored.Rank("entry1") == 1 && restored.finishes[1] == 3 && restored.IsFavorite("entry0") &&
                 !restored.music && !restored.sounds && restored.dark && !restored.vsync_locked_60 &&
                 restored.music_track == 2 && restored.sound_volume == 35 &&
-                !restored.download_artwork && restored.interface_language == InterfaceIndex("fr") && restored.CatalogLanguage() == 3 && restored.anisotropy_mode == 2 &&
-                restored.frame_gen_mode == FrameGenMode::Lsfg4 && restored.frame_gen_target_fps == 90u,
+                !restored.download_artwork && restored.interface_language == InterfaceIndex("fr") && restored.CatalogLanguage() == 3 &&
+                restored.anisotropy_mode == 2,
             "restore");
     for (uint32_t id = 0; id < kAvatarCount; ++id) {
         cfg.avatar = id;
@@ -1268,7 +1186,6 @@ void TestPerfOverlay(Surface& surface, ui::UiRenderer& renderer) {
     cfg.overlay_hotkey = 1;
     cfg.overlay_theme = OverlayTheme::Jardin;
     prime();
-    overlay.SetFrameGenStatus(FrameGenMode::MihawkGen, 59.9f, 119.8f, 120);
     draw("jardin_large");
     overlay.SetMode(OverlayMode::Compact);
     draw("jardin_compact");
@@ -1351,13 +1268,6 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
         Require(renderer.MeasureText(kFFmpegCredit, 19) <= 440 &&
                     renderer.MeasureText(kFFmpegCredit, 21) <= 814, "FFmpeg credit fits both panels");
         EachLabel(i, check);
-        for (const auto* instruction : {Words(i).dll_browse, Words(i).dll_transfer,
-                                        Words(i).dll_rescan_hint, Words(i).dll_runtime}) {
-            if (renderer.MeasureText(instruction, 16) > 837) {
-                std::fprintf(stderr, "Long setup text in %s: %s\n", locale.tag, instruction);
-                Require(false, "setup instructions fit without truncation");
-            }
-        }
         JardinKeyboard typing;
         typing.allow_return = true;
         typing.shift = JardinKeyboard::Shift::Once;
@@ -1399,15 +1309,6 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             key(13);
             key(0);
             picture("display");
-            key(13);
-            key(13);
-            key(13);
-            key(0);
-            Require(menu.Current() == Page::FrameGenSetup, "localized graphics setup");
-            picture("graphics_setup");
-            key(1);
-            key(12);
-            key(12);
             key(12);
             key(12);
             picture("online");
@@ -1453,36 +1354,16 @@ void TestInterfaceLanguages(Surface& surface, ui::UiRenderer& renderer) {
             // Build the overlay and let the offscreen surface submit its queued primitives.
             overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
             Require(!renderer.RightToLeft(), "the English performance overlay resets menu direction");
-            const uint64_t h_off = surface.Draw(renderer, std::string("performance_") + locale.tag);
+            const auto full = surface.Draw(renderer, std::string("performance_") + locale.tag);
             if (i == 0) {
-                // Verify FrameGen HUD enhancements across Full, Compact, and Minimal for MihawkGen & LSFG 4.
-                overlay.SetFrameGenStatus(FrameGenMode::MihawkGen, 60.0f, 120.0f, 120u);
-                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-                const uint64_t h_mg_full = surface.Draw(renderer, "perf_mihawkgen_full");
-                Require(h_mg_full != h_off, "Full overlay reflects MihawkGen base->gen FPS");
-
                 overlay.SetMode(OverlayMode::Compact);
                 overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-                const uint64_t h_mg_compact = surface.Draw(renderer, "perf_mihawkgen_compact", true);
-
+                const auto compact = surface.Draw(renderer, "perf_compact", true);
                 overlay.SetMode(OverlayMode::Minimal);
                 overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-                const uint64_t h_mg_min = surface.Draw(renderer, "perf_mihawkgen_minimal", true);
-
-                overlay.SetFrameGenStatus(FrameGenMode::Lsfg4, 48.0f, 120.0f, 120u);
-                overlay.SetMode(OverlayMode::Full);
-                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-                const uint64_t h_ls_full = surface.Draw(renderer, "perf_lsfg4_full");
-                Require(h_ls_full != h_mg_full && h_mg_compact != h_mg_min,
-                        "Full/Compact/Minimal overlays reflect distinct LSFG 4 vs MihawkGen telemetry");
-
-                overlay.SetMode(OverlayMode::Compact);
-                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-                surface.Draw(renderer, "perf_lsfg4_compact", true);
-
-                overlay.SetMode(OverlayMode::Minimal);
-                overlay.Render(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, 0, 0);
-                surface.Draw(renderer, "perf_lsfg4_minimal", true);
+                const auto minimal = surface.Draw(renderer, "perf_minimal", true);
+                Require(full != compact && full != minimal && compact != minimal,
+                        "native telemetry has three distinct layouts");
             }
         }
     }
@@ -1858,36 +1739,28 @@ void TestMenu(Surface& surface, ui::UiRenderer& renderer) {
     shot(Page::Display, "vsync");
     key(0);
     Require(cfg.vsync_locked_60, "VSync on");
-    Require(cfg.frame_gen_mode == FrameGenMode::MihawkGen && cfg.frame_gen_target_fps == 120u,
-            "Display defaults: MihawkGen @ 120 FPS");
-    key(13); // Row 1: Frame Generation
+    key(13);
     key(15);
-    Require(cfg.frame_gen_mode == FrameGenMode::Lsfg4, "FrameGen cycle MihawkGen -> LSFG 4");
-    key(15);
-    Require(cfg.frame_gen_mode == FrameGenMode::Off, "FrameGen cycle LSFG 4 -> Off");
-    key(15);
-    Require(cfg.frame_gen_mode == FrameGenMode::MihawkGen, "FrameGen cycle Off -> MihawkGen");
-    key(13); // Row 2: Frame Generation Target
-    key(15);
-    Require(cfg.frame_gen_target_fps == 144u, "Adaptive target 120 -> 144");
-    key(15);
-    Require(cfg.frame_gen_target_fps == 60u, "Adaptive target wraps 144 -> 60");
-    key(15);
-    Require(cfg.frame_gen_target_fps == 75u, "Adaptive target 60 -> 75");
-    key(15);
-    Require(cfg.frame_gen_target_fps == 90u, "Adaptive target 75 -> 90");
-    key(15);
-    Require(cfg.frame_gen_target_fps == 120u, "Adaptive target 90 -> 120");
-    key(13); // Row 3: LSFG 4 Setup (User DLL)
+    Require(!cfg.background_art && cfg.show_logos, "backgrounds follow VSync");
     key(0);
-    shot(Page::FrameGenSetup, "framegen_setup");
-    key(0); // Re-scan DLL status
-    Require(menu.Current() == Page::FrameGenSetup, "Re-scan keeps setup page open");
+    key(13);
+    key(0);
+    Require(cfg.background_art && !cfg.show_logos, "independent logo setting");
+    key(15);
+    key(13);
+    const bool clock = cfg.clock24;
+    key(0);
+    Require(cfg.clock24 != clock && cfg.vsync_locked_60, "clock leaves VSync unchanged");
+    key(0);
+    for (int i = 0; i < 4; ++i) key(12);
+    key(0);
+    Require(menu.Current() == Page::ClearArtwork, "moving up from VSync wraps to clear artwork");
     key(1);
-    Require(menu.Current() == Page::Display, "Circle returns from LSFG 4 Setup to Display");
-    key(12);
-    key(12);
-    key(12);
+    Require(menu.Current() == Page::Display, "cancel returns to display");
+    key(13);
+    key(15);
+    Require(!cfg.vsync_locked_60, "the row after clear artwork is VSync");
+    key(0);
     const auto title_key = menu.Selected()->id_key;
     const auto original_title = menu.Selected()->title;
     key(1);
@@ -2112,10 +1985,371 @@ void TestJardin(Surface& surface, ui::UiRenderer& renderer) {
     Require(!overlay.IsVisible(), "detach keyboard on shutdown");
 }
 
+// Measure paused UI work separately from intentional animation delays. Each
+// draw here includes GPU idle, full 1080p readback and a host pixel check.
+void QuickSoak(Surface& surface, ui::UiRenderer& r) {
+    using namespace ui::sol;
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+    };
+    auto descriptors = [] {
+        return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
+                             std::filesystem::directory_iterator{});
+    };
+    auto peak = [] {
+        rusage ru{};
+        Require(getrusage(RUSAGE_SELF, &ru) == 0, "measure menu resident memory");
+        return static_cast<long>(ru.ru_maxrss);
+    };
+    Require(surface.vk.swapchain_extent.width == 1920 && surface.vk.swapchain_extent.height == 1080,
+            "measure a full-size render");
+    Menu m;
+    m.states_available = true;
+    m.profile = m.prefs.map = ui::PadMap::Default(false);
+    Store files;
+    View view;
+    uint64_t t = 1000;
+    auto tick = [&](unsigned ms, uint32_t held) { return m.Tick(t += ms, Input{held}); };
+    auto draw = [&] {
+        view.Draw(r, m, files);
+        return surface.Draw(r, "quick_soak");
+    };
+    long initial = 0;
+    for (int i = 0; i < 100; ++i) {
+        // Vary the captured frame between visits. Match the real session's
+        // ownership transfer without charging fixture creation to menu entry.
+        ui::UiBitmap clean{1920, 1080, {}};
+        clean.rgba.resize(size_t(clean.w) * clean.h * 4, 255);
+        clean.rgba[0] = uint8_t(i);
+        const auto start = Clock::now();
+        Require(view.Open(r, std::move(clean), "Mariachii"), "reopen Sol");
+        const double prepare = ms(start);
+        Require(!view.Original().rgba.empty() && view.Original().rgba[0] == i, "fresh game image");
+        m.Open(t, 0);
+        Require(tick(16, ui::PadMap::masks[0]) == Action::None && !m.closing, "no held button leak");
+        tick(240, 0);
+        const auto entry = draw();
+        const double open = ms(start);
+        const auto input = Clock::now();
+        tick(16, ui::PadMap::masks[13]);
+        const double focus = ms(input);
+        Require(m.focus == 1 && m.focused == t, "focus advances on first event");
+        tick(160, 0);
+        Require(draw() != entry, "native menu changes after focus");
+        const double focused = ms(input);
+        tick(16, ui::PadMap::masks[1]);
+        Require(tick(189, 0) == Action::None && tick(1, 0) == Action::Resume, "one resume per close");
+        const auto close = Clock::now();
+        view.Close(r);
+        const double release = ms(close);
+        const long fds = descriptors();
+        if (!i) initial = fds;
+        Require(fds <= initial, "menu open/close leaked descriptors");
+        std::printf("sol_soak %d prepare_ms=%.6f open_ms=%.6f focus_ms=%.6f visible_ms=%.6f "
+                    "close_ms=%.6f fds=%ld peak_kib=%ld\n",
+                    i + 1, prepare, open, focus, focused, release, fds, peak());
+    }
+}
+
+void TestQuickMenu(Surface& surface, ui::UiRenderer& r, const char* art = nullptr) {
+    using namespace ui::sol;
+    // The console prepares the library's supplemental alphabet before launch.
+    const char* long_title = "مغامرة في حقل الزهور · A long localized sample title for a wide display";
+    ui::GameLibrary library;
+    library.Entries().emplace_back().title = long_title;
+    r.PrepareTitles(library, ui::InterfaceIndex("ar"));
+    Require(r.HasGlyphs(long_title), "native overlay has shaped title glyphs");
+    ui::UiBitmap frame;
+    if (art) {
+        std::vector<uint8_t> bytes;
+        Require(ui::ReadBytes(art, bytes) && Store::Decode(bytes, frame), "preview input");
+    } else {
+        r.BeginBuild();
+        r.DrawGradientRect(0, 0, 1920, 1080, 0, ui::Color::Hex(0x292158), ui::Color::Hex(0xff9d5d));
+        r.DrawRect(410, 282, 262, 262, 131, ui::Color::Hex(0xffe69b));
+        r.DrawHills(0, 540, 1920, 540, ui::Color::Hex(0x743056), ui::Color::Hex(0x291531));
+        surface.Draw(r, "quick_scene");
+        const auto size = surface.vk.swapchain_extent;
+        Require(r.SnapshotGame({surface.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,size.width,size.height,false},frame)
+                    && frame.w == 1920 && frame.h == 1080 && frame.rgba[3] == 255, "capture clean frame");
+    }
+    Store storage;
+    View view;
+    Menu m;
+    m.preview_slots = true;
+    Require(view.Open(r, std::move(frame), "Mariachii"), "open Quick Menu");
+    auto thumb = Store::Resize(view.Original(), 320, 180);
+    view.Thumbnail(r, 0, thumb);
+    view.Thumbnail(r, 1, Store::Filtered(thumb, Filter::Dusk));
+    m.slots[0] = {10000000, 280000};
+    m.slots[1] = {20000000, 533000};
+    m.motion_available = true;
+    m.Open(1, 765000);
+    auto draw = [&](Page page, int row, const char* name, unsigned wait = 1500) {
+        m.Change(page, row);
+        m.time += wait;
+        view.Draw(r, m, storage);
+        return surface.Draw(r, name);
+    };
+    auto opening = draw(Page::Main, 0, "quick_open", 172);
+    auto main_frame = draw(Page::Main, 0, "quick_main");
+    Require(opening != main_frame, "opening animation");
+    Require(draw(Page::Save, 2, "quick_save") != main_frame, "native slot preview");
+    m.restore_allowed = false;
+    Require(draw(Page::Main, 1, "quick_protected") != main_frame, "visible protected restore");
+    m.restore_allowed = true;
+    m.slots[2].status = SlotStatus::Incompatible;
+    m.slots[3].status = SlotStatus::Corrupt;
+    m.slots[4].status = SlotStatus::Unreadable;
+    draw(Page::Save, 2, "quick_incompatible");
+    m.slot = 0;
+    m.confirm = Action::Load;
+    draw(Page::Confirm, 0, "quick_rewind");
+    m.Toast("State loaded");
+    draw(Page::Main, 0, "quick_loaded", 630);
+    m.Toast("State changed. Nothing loaded.", true);
+    draw(Page::Load, 0, "quick_failed_restore", 630);
+    m.message.clear();
+    m.resume = {10000000, 284000};
+    view.Thumbnail(r, kSlots, thumb);
+    m.prefs.quick_resume = m.resume_failed = true;
+    draw(Page::Continue, 0, "quick_resume_retry");
+    draw(Page::Quit, 0, "quick_resume_retained");
+    m.resume = {};
+    m.quit_failed = true;
+    draw(Page::Quit, 0, "quick_quit_failed");
+    m.prefs.quick_resume = m.resume_failed = m.quit_failed = false;
+    m.confirm = Action::Save;
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    m.report.state = platform::tester::UploadState::Partial;
+    m.report.report_id = "sol-sample";
+    m.report.native_frames = 3;
+    m.report.attachment_count = 4;
+    m.report.error = "Capture timed out";
+    draw(Page::Delivery, 0, "quick_partial");
+    m.SetDelivery(false, true);
+    draw(Page::Delivery, 1, "quick_uploaded_copy");
+    m.confirm = Action::DiscardUpload;
+    draw(Page::Confirm, 0, "quick_remove_copy");
+    m.SetDelivery(false, false);
+    m.report.state = platform::tester::UploadState::Done;
+    m.report.native_frames = 6;
+    m.report.attachment_count = 8;
+    m.report.payload_type = "mseq";
+    m.report.error.clear();
+    draw(Page::Delivery, 0, "quick_received");
+    draw(Page::ReportBug, 1, "quick_reports");
+    // Hold the UI animation clock still. Replacing the sharp picture must
+    // not disturb a single pixel of the backdrop, controls or report panel.
+    auto original = view.Original();
+    m.step_input.dir[0] = 1;
+    m.step_input.dir[1] = 2;
+    m.step_input.dir[2] = 5;
+    m.step_input.held = 1;
+    Require(m.step_input.Summary(true) == "4 inputs", "all selected inputs counted in the step row");
+    Require(r.HasGlyphs(StepInput::buttons[10]), "minus button has a supported label");
+    draw(Page::StepInputs, 1, "quick_inputs");
+    draw(Page::ReportBug, 4, "quick_step_before");
+    const auto extent = surface.vk.swapchain_extent;
+    const size_t pixels = size_t(extent.width) * extent.height;
+    auto* data = surface.readback.MappedBase();
+    std::vector<uint8_t> before(data, data + pixels * 4);
+    auto picture = [&](uint8_t value) {
+        auto frame = thumb;
+        for (size_t i = 0; i < frame.rgba.size(); i += 4) {
+            frame.rgba[i] = value;
+            frame.rgba[i + 1] = 55;
+            frame.rgba[i + 2] = 235 - value;
+            frame.rgba[i + 3] = 255;
+        }
+        return frame;
+    };
+    view.Frame(r, picture(77), false);
+    view.Draw(r, m, storage);
+    surface.Draw(r, "quick_step_after");
+    size_t changed = 0, outside = 0;
+    for (size_t i = 0; i < pixels; ++i) {
+        if (std::equal(before.data() + 4*i, before.data() + 4*i + 4, data + 4*i)) continue;
+        const auto x = (i % extent.width) * 1440 / extent.width;
+        const auto y = (i / extent.width) * 810 / extent.height;
+        ++changed;
+        if (x < 46 || x > 810 || y < 181 || y > 615) ++outside;
+    }
+    Require(changed > pixels / 6 && outside == 0, "Step affects only the clean game picture");
+    view.Frame(r, std::move(original), false);
+    m.report_action = Action::ReportAudioSoftlock;
+    for (int symptom = 0; symptom < 3; ++symptom) {
+        m.symptom = symptom;
+        draw(Page::ReportReview, 0, Menu::symptoms[symptom]);
+    }
+    m.symptom = 0;
+    m.replay_ready = true;
+    m.attached_frames = 48640;
+    draw(Page::ReportReview, 4, "quick_audio_review");
+    m.report = {};
+    m.report.state = platform::tester::UploadState::Done;
+    m.report.report_id = "sample-audio-receipt";
+    m.report.attachment_count = 1;
+    m.report.paused_only = m.report.paused_fallback = m.report.audio_attached = true;
+    draw(Page::Delivery, 0, "quick_audio_receipt");
+    m.attached_frames = 0;
+    m.report_action = Action::ReportFlicker;
+    m.Change(Page::ReportReview, 4);
+    m.time += 1500;
+    m.loop_paused = true;
+    std::vector<ui::UiBitmap> frames(Menu::kFlickerFrames);
+    for (unsigned i = 0; i < frames.size(); ++i) frames[i] = picture(20 + i * 40);
+    Require(view.InstallLoop(r, std::move(frames)), "load all six review pictures");
+    std::array<uint8_t, Menu::kFlickerFrames> colors{};
+    const size_t center = 4 * (extent.width * size_t(extent.height / 2) + extent.width / 4);
+    for (unsigned i = 0; i <= colors.size(); ++i) {
+        m.loop_base = i % colors.size();
+        view.Draw(r, m, storage);
+        surface.Draw(r, "quick_flicker_" + std::to_string(i));
+        if (i == colors.size()) Require(data[center] == colors[0], "loop returns to the first frame");
+        else {
+            Require(std::find(colors.begin(), colors.begin() + i, data[center]) == colors.begin() + i,
+                    "each frame of the loop shows its own picture");
+            colors[i] = data[center];
+        }
+    }
+    // Exercise > 8 frame Flicker slider and ping-pong loop scrubber (24 frames).
+    m.flicker_frames = 24;
+    std::vector<ui::UiBitmap> long_frames(24);
+    for (unsigned i = 0; i < long_frames.size(); ++i) long_frames[i] = picture(uint8_t(10 + i * 9));
+    Require(view.InstallLoop(r, std::move(long_frames)), "load 24-frame flicker loop");
+    m.loop_base = 0;
+    view.Draw(r, m, storage);
+    const uint8_t first_long_px = data[center];
+    m.loop_base = 23;
+    view.Draw(r, m, storage);
+    surface.Draw(r, "quick_flicker_24");
+    Require(data[center] != first_long_px, "24-frame loop updates active frame via ping-pong texture");
+    m.loop_paused = m.replay_ready = false;
+    m.loop_base = 0;
+    m.flicker_frames = 36;
+    draw(Page::ReportReview, 0, "quick_flicker_slider");
+    m.flicker_frames = Menu::kFlickerFrames;
+    draw(Page::ReportReview, 3, "quick_consent");
+    m.report_note = u"تظهر الصورة للحظة بعد القفز في المنطقة الثانية مع الأصدقاء 123 · Test";
+    Require(r.HasGlyphs(ui::KeyboardUtf8(m.report_note).c_str()), "native tester note has shaped glyphs");
+    draw(Page::ReportReview, 2, "quick_note_rtl");
+    m.report_note.clear();
+#endif
+    draw(Page::Map, 1, "quick_map");
+    if (!surface.output.empty()) {
+        draw(Page::Tools, 0, "quick_tools");
+        draw(Page::Motion, 1, "quick_motion");
+        draw(Page::Quit, 0, "quick_quit");
+        draw(Page::Confirm, 0, "quick_replace");
+        draw(Page::Load, 1, "quick_load");
+        draw(Page::Photo, 0, "quick_photo");
+        draw(Page::Gallery, 0, "quick_gallery");
+        draw(Page::Help, 0, "quick_help");
+        draw(Page::Assign, 1, "quick_assign");
+        m.earned = 3;
+        m.prefs.model = 1;
+        m.prefs.finish[1] = 6;
+        draw(Page::Map, 7, "quick_pair");
+        m.earned = 6;
+        m.prefs.model = 2;
+        m.prefs.finish[2] = 7;
+        draw(Page::Map, 14, "quick_pro");
+    }
+    view.Close(r);
+    if (art) return;
+    for (const bool bright : {false, true}) {
+        ui::UiBitmap solid;
+        solid.w = 1920;
+        solid.h = 1080;
+        solid.rgba.resize(4 * solid.w * solid.h, bright ? 255 : 0);
+        for (size_t i = 3; i < solid.rgba.size(); i += 4) solid.rgba[i] = 255;
+        Require(view.Open(r, std::move(solid), long_title), "open native contrast preview");
+        draw(Page::Main, 0, bright ? "quick_bright" : "quick_dark");
+        draw(Page::Photo, 0, bright ? "quick_photo_bright" : "quick_photo_dark");
+        view.Close(r);
+    }
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    ui::TesterNotice notice;
+    notice.Presented(1);
+    auto disclosure = [&](int theme, uint64_t now, const char* name) {
+        ui::TesterNotice::DrawCard(r, ui::kPalettes[theme]);
+        notice.DrawContents(r, ui::kPalettes[theme], now);
+        return surface.Draw(r, name);
+    };
+    auto first = disclosure(0, 1, "quick_notice");
+    Require(first != disclosure(0, ui::TesterNotice::duration, "quick_notice_last"),
+            "visible closed tester countdown");
+    Require(first != disclosure(1, 1, "quick_notice_dark"), "dark tester disclosure");
+
+    // Verify Offline Mode is completely disabled in closed tester builds.
+    {
+        namespace fs = std::filesystem;
+        char tdir[] = "/tmp/maria-tester-nooffline-XXXXXX";
+        Require(::mkdtemp(tdir) != nullptr, "tester offline check dir");
+        const fs::path base(tdir);
+        std::ofstream(base / "offline.mode") << "1\n";
+        ui::MariachiiConfig tcfg;
+        tcfg.data_root = tdir;
+        Require(!ui::MariachiiConfig::OfflineModeAllowed(), "offline mode disallowed in tester build");
+        Require(ui::Players::Open(tcfg) && !tcfg.offline, "existing offline.mode marker ignored in tester build");
+        Require(!ui::Players::SetOffline(tcfg, true) && !tcfg.offline, "SetOffline(true) refused in tester build");
+        Require(ui::Players::SetOffline(tcfg, false) && !fs::exists(base / "offline.mode"),
+                "SetOffline(false) cleans stale marker");
+        // First-run download notice: Circle cannot enable offline mode; Settings -> Display omits Offline Mode row.
+        ui::GameLibrary empty_lib;
+        ui::Menu tmenu(empty_lib, tcfg);
+        tmenu.LoadImages(r);
+        float tnow = 1.f;
+        auto tpress = [&](int k) {
+            ui::MenuInput inp{};
+            inp.pressed = inp.held = ui::PadMap::masks[k];
+            inp.directions = inp.pressed & 0xf0u;
+            return tmenu.Step(inp, tnow += .05f);
+        };
+        tmenu.Draw(r, tnow += .05f);
+        surface.Draw(r, "tester_download_notice");
+        Require(tcfg.NeedsDownloadNotice(), "download notice shown before acceptance");
+        tpress(1); // Circle must not enable offline mode
+        Require(!tcfg.offline && tcfg.NeedsDownloadNotice() && !fs::exists(base / "offline.mode"),
+                "Circle cannot enter offline mode in closed tester build");
+        tpress(0); // Cross accepts
+        Require(!tcfg.offline && tcfg.downloads_explained, "Cross accepts notice while staying online");
+        // Navigate Settings -> Display (index 3), Up from row 0 wraps directly to Clear Artwork (row 6, no Offline row).
+        for (int k : {9, 13, 13, 13, 0, 12}) tpress(k);
+        Require(tmenu.Current() == ui::Page::Display, "on Display settings page");
+        tmenu.Draw(r, tnow += .05f);
+        surface.Draw(r, "tester_display_no_offline");
+        tpress(0);
+        Require(tmenu.Current() == ui::Page::ClearArtwork && !tcfg.offline,
+                "Display page omits Offline Mode so last row opens Clear Artwork");
+        tmenu.ReleaseImages(r);
+        fs::remove_all(base);
+    }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     TestEventRules();
+    if (argc == 2 && std::string_view(argv[1]) == "--quick-soak") {
+        Surface surface(nullptr, true);
+        ui::UiRenderer renderer;
+        Require(renderer.Init(&surface.vk), "init Quick Menu soak");
+        QuickSoak(surface, renderer);
+        return 0;
+    }
+    if ((argc == 2 && std::string_view(argv[1]) == "--quick") ||
+        ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--quick")) {
+        Surface surface(argc == 2 ? nullptr : argv[1]);
+        ui::UiRenderer renderer;
+        Require(renderer.Init(&surface.vk), "init Quick Menu");
+        Require(ui::StandaloneSlotTest::Run(renderer), "retire the previous slot before overwriting mapped instances");
+        TestQuickMenu(surface, renderer, argc == 4 ? argv[3] : nullptr);
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "--overlay") {
         Surface surface(argv[1]);
         ui::UiRenderer renderer;
@@ -2173,6 +2407,7 @@ int main(int argc, char** argv) {
     Require(ren.Init(&surface.vk), "init UI");
     TestPerfOverlay(surface, ren);
     TestJardin(surface, ren);
+    TestQuickMenu(surface, ren);
     TestDownloads(surface, ren);
     TestStudio(surface, ren);
     Require(ren.MeasureText("™", 80, true) > 0 && ren.MeasureText("é", 24) == ren.MeasureText("e", 24) &&

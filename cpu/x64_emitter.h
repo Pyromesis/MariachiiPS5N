@@ -49,6 +49,7 @@ public:
     // copy_end_. Raw bytes, helper calls and control transfers kill all copies.
     void RememberGpr(uint32_t slot, Reg src) {
         if (copy_end_ != cur_) std::memset(copy_tags_, 0, sizeof(copy_tags_));
+        else if (copy_tags_[copy_regs_[slot]] == slot + 1u) copy_tags_[copy_regs_[slot]] = 0;
         copy_end_ = cur_;
         copy_regs_[slot] = src;
         copy_tags_[src] = static_cast<uint8_t>(slot + 1u);
@@ -67,6 +68,47 @@ public:
         return true;
     }
     void ForgetGpr() { copy_end_ = nullptr; }
+    void InvalidateGpr(Reg r) {
+        if (copy_end_ == cur_) copy_tags_[r] = 0;
+    }
+
+    struct GprCopySnapshot {
+        bool valid = false;
+        Reg regs[32]{};
+        uint8_t tags[16]{};
+    };
+    GprCopySnapshot SaveGprState() const {
+        GprCopySnapshot s{};
+        if (copy_end_ == cur_) {
+            s.valid = true;
+            std::memcpy(s.regs, copy_regs_, sizeof(copy_regs_));
+            std::memcpy(s.tags, copy_tags_, sizeof(copy_tags_));
+        }
+        return s;
+    }
+    void RestoreGprState(const GprCopySnapshot& s) {
+        if (!s.valid) {
+            copy_end_ = nullptr;
+            return;
+        }
+        copy_end_ = cur_;
+        std::memcpy(copy_regs_, s.regs, sizeof(copy_regs_));
+        std::memcpy(copy_tags_, s.tags, sizeof(copy_tags_));
+    }
+    static GprCopySnapshot IntersectGprState(const GprCopySnapshot& a, const GprCopySnapshot& b) {
+        GprCopySnapshot out{};
+        if (!a.valid || !b.valid) return out;
+        out.valid = true;
+        for (uint32_t slot = 0; slot < 32u; ++slot) {
+            const Reg ra = a.regs[slot];
+            const Reg rb = b.regs[slot];
+            if (ra == rb && a.tags[ra] == slot + 1u && b.tags[rb] == slot + 1u) {
+                out.regs[slot] = ra;
+                out.tags[ra] = static_cast<uint8_t>(slot + 1u);
+            }
+        }
+        return out;
+    }
 
     void Emit8(uint8_t v) {
         if (cur_ < end_) {
@@ -102,6 +144,7 @@ public:
     void CmpImm32(Reg dst, int32_t imm, bool is64 = true);
     void TestImm32(Reg dst, int32_t imm, bool is64 = true);
     void TestMem8Imm(Reg base, int32_t disp, uint8_t mask);
+    void TestMem32Imm(Reg base, int32_t disp, uint32_t mask);
     void BitTest32(Reg bits, Reg index);
     void Lahf() { Emit8(0x9F); }
     void Sahf() { Emit8(0x9E); }
@@ -150,6 +193,7 @@ public:
     void OrMemReg32(Reg base, int32_t disp, Reg src);
     void AddMemImm32(Reg base, int32_t disp, int32_t imm, bool is64 = true);
     void SubMemImm32(Reg base, int32_t disp, int32_t imm, bool is64 = true);
+    void SubMem32IndexedScaleImm(Reg base, Reg idx, uint8_t scale_pow2, int32_t disp, int32_t imm);
     void Lea(Reg dst, Reg base, int32_t disp, bool is64 = true);
     void LeaIndexedScale(Reg dst, Reg base, Reg idx, uint8_t scale_pow2, int32_t disp = 0, bool is64 = true);
     void CmpRipRelImm8(int32_t rel32, uint8_t imm8);
@@ -214,6 +258,8 @@ public:
     void Pause();
     void Mfence();
     void Nop();
+    void Stmxcsr(Reg base, int32_t disp);
+    void Ldmxcsr(Reg base, int32_t disp);
 
     // --- SSE / NEON (128-bit & scalar FP) ---
     void MovdquLoad(Xmm dst, Reg base, int32_t disp);
@@ -259,6 +305,9 @@ public:
     void Crc32(Reg dst, Reg src, uint32_t size_bytes); // SSE4.2 hardware CRC32C (1, 2, 4, or 8 bytes)
     void Palignr(Xmm dst, Xmm src, uint8_t imm8);
     void Pshufb(Xmm dst, Xmm src);
+    void Phaddw(Xmm dst, Xmm src);
+    void Phaddd(Xmm dst, Xmm src);
+    void Pmulhrsw(Xmm dst, Xmm src);
     void Paddusb(Xmm dst, Xmm src);
     void Paddusw(Xmm dst, Xmm src);
     void Paddsb(Xmm dst, Xmm src);
@@ -353,6 +402,8 @@ public:
     void Roundsd(Xmm dst, Xmm src, uint8_t mode);
     void Ucomiss(Xmm lhs, Xmm rhs);
     void Ucomisd(Xmm lhs, Xmm rhs);
+    void Comiss(Xmm lhs, Xmm rhs);
+    void Comisd(Xmm lhs, Xmm rhs);
     void Cvtsi2ss(Xmm dst, Reg src, bool is64 = true);
     void Cvtsi2sd(Xmm dst, Reg src, bool is64 = true);
     void Cvttss2si(Reg dst, Xmm src, bool is64 = true);
@@ -360,6 +411,7 @@ public:
     void MovGprToXmm(Xmm dst, Reg src, bool is64 = true);
     void MovXmmToGpr(Reg dst, Xmm src, bool is64 = true);
     void Movmskps(Reg dst, Xmm src);
+    void Pmovmskb(Reg dst, Xmm src);
     void Vfmadd231ps(Xmm dst, Xmm src1, Xmm src2);  // dst = +(src1 * src2) + dst
     void Vfnmadd231ps(Xmm dst, Xmm src1, Xmm src2); // dst = -(src1 * src2) + dst
     void Vfmadd231pd(Xmm dst, Xmm src1, Xmm src2);
@@ -409,6 +461,57 @@ public:
     void Pextrd(Reg dst, Xmm src, uint8_t lane);
     void Pextrq(Reg dst, Xmm src, uint8_t lane);
 
+    // --- VEX 128-bit & AVX2/FMA3 256-bit (YMM) ---
+    void Vzeroupper();
+    void Vmovdqa(Xmm dst, Xmm src);
+    void VmovdquLoad(Xmm dst, Reg base, int32_t disp);
+    void VmovdquStore(Reg base, int32_t disp, Xmm src);
+    void VmovdquLoadIndexed(Xmm dst, Reg base, Reg idx, int32_t disp = 0);
+    void VmovdquStoreIndexed(Reg base, Reg idx, int32_t disp, Xmm src);
+    void Vpaddb(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddw(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddd(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddq(Xmm dst, Xmm src1, Xmm src2);
+    void Vpsubb(Xmm dst, Xmm src1, Xmm src2);
+    void Vpsubw(Xmm dst, Xmm src1, Xmm src2);
+    void Vpmullw(Xmm dst, Xmm src1, Xmm src2);
+    void Vpmulld(Xmm dst, Xmm src1, Xmm src2);
+    void Vpshufd(Xmm dst, Xmm src, uint8_t imm8);
+
+    void VmovdquLoad256(Xmm dst, Reg base, int32_t disp);
+    void VmovdquStore256(Reg base, int32_t disp, Xmm src);
+    void VmovdquLoadIndexed256(Xmm dst, Reg base, Reg idx, int32_t disp = 0);
+    void VmovdquStoreIndexed256(Reg base, Reg idx, int32_t disp, Xmm src);
+    void Vinserti128(Xmm dst, Xmm src1, Xmm src2, uint8_t imm8);
+    void Vextracti128(Xmm dst, Xmm src, uint8_t imm8);
+    void VbroadcastssReg256(Xmm dst, Xmm src);
+    void Vaddps256(Xmm dst, Xmm src1, Xmm src2);
+    void Vsubps256(Xmm dst, Xmm src1, Xmm src2);
+    void Vmulps256(Xmm dst, Xmm src1, Xmm src2);
+    void Vdivps256(Xmm dst, Xmm src1, Xmm src2);
+    void Vfmadd231ps256(Xmm dst, Xmm src1, Xmm src2);
+    void Vfnmadd231ps256(Xmm dst, Xmm src1, Xmm src2);
+    void Vaddpd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vsubpd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vmulpd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vdivpd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vfmadd231pd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vfnmadd231pd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddb256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddw256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpaddq256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpsubb256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpsubw256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpsubd256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpsubq256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpand256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpandn256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpor256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpxor256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpmullw256(Xmm dst, Xmm src1, Xmm src2);
+    void Vpmulld256(Xmm dst, Xmm src1, Xmm src2);
+
 private:
     void EmitBytes(const void* data, size_t len) {
         if (cur_ + len <= end_) {
@@ -424,6 +527,9 @@ private:
     void EmitSIB(uint8_t scale, uint8_t index, uint8_t base);
     void EmitMemBaseDisp(uint8_t reg_field, Reg base, int32_t disp);
     void EmitMemIndexed(uint8_t reg_field, Reg base, Reg idx, int32_t disp);
+    void EmitMemIndexedScale(uint8_t reg_field, Reg base, Reg idx, uint8_t scale_pow2, int32_t disp);
+    void EmitVex3(uint8_t map_sel, bool w, bool l256, uint8_t pp,
+                  uint8_t reg, uint8_t vvvv, uint8_t rm_idx, uint8_t rm_base);
 
     uint8_t* start_;
     uint8_t* cur_;
@@ -443,6 +549,13 @@ private:
                 e.copy_tags_[reg] = 0;
                 e.copy_end_ = e.cur_;
             }
+        }
+    };
+    struct KeepCopies {
+        X64Emitter& e;
+        bool live = e.copy_end_ == e.cur_;
+        ~KeepCopies() {
+            if (live) e.copy_end_ = e.cur_;
         }
     };
     // Only guest fastmem stores are disjoint from the CPU state file.

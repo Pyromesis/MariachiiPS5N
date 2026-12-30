@@ -29,6 +29,10 @@ class ZstdSeekIndex {
 public:
     static constexpr uint64_t kMaxIndexableWindow = 16ull * 1024ull * 1024ull;
     static constexpr uint64_t kMinIndexableSize = 24ull * 1024ull * 1024ull;
+    static constexpr uint64_t kDefaultTargetIndexBytes = 256ull * 1024ull * 1024ull;
+    static constexpr uint64_t kTitleTargetIndexBytes = 640ull * 1024ull * 1024ull;
+    static constexpr uint64_t kRamTitleTargetIndexBytes = 256ull * 1024ull * 1024ull;
+    static constexpr uint64_t kMaxStride = 512ull * 1024ull * 1024ull;
 
     struct DirEntry {
         uint64_t decomp_off = 0;
@@ -46,10 +50,17 @@ public:
     ZstdSeekIndex(const ZstdSeekIndex&) = delete;
     ZstdSeekIndex& operator=(const ZstdSeekIndex&) = delete;
 
+    // Computes an adaptive checkpoint stride capped to `target_index_bytes` under conservative
+    // worst-case (incompressible window) sizing so multi-archive titles stay inside PS5 UFS's
+    // fast-write burst ceiling without sacrificing bounded random-seek latency.
+    static uint64_t ComputeAdaptiveStride(uint64_t raw_size, uint64_t max_window,
+                                          uint64_t target_index_bytes = kDefaultTargetIndexBytes);
+
     // Probes the first zstd frame header of an extent to check whether it is eligible
     // for compact checkpoint indexing (single- or multi-frame zstd with windowSize <= 16 MiB).
     static bool ProbeIndexable(int nup_fd, uint64_t extent_offset, uint64_t extent_size,
-                               uint64_t raw_size, uint64_t* out_window_size = nullptr);
+                               uint64_t raw_size, uint64_t* out_window_size = nullptr,
+                               bool* out_single_frame_exact = nullptr);
 
     // Opens an existing valid .zidx file from disk in O(1) (<1 ms).
     bool OpenExisting(const char* zidx_path, int nup_fd, uint64_t extent_offset,
@@ -57,15 +68,29 @@ public:
 
     // Builds a new .zidx checkpoint file in a single streaming pass over the compressed
     // extent, atomically renames it into place, and opens it for serving reads.
-    // `stride_override` == 0 selects an adaptive stride targeting <= 256 MiB index size.
+    // `stride_override` == 0 selects an adaptive stride targeting `target_index_bytes`.
     bool BuildAndOpen(const char* zidx_path, const char* member_name,
                       int nup_fd, uint64_t extent_offset, uint64_t extent_size,
                       uint64_t raw_size, std::atomic<uint64_t>* shared_done_bytes = nullptr,
-                      uint64_t stride_override = 0);
+                      uint64_t stride_override = 0,
+                      uint64_t target_index_bytes = kDefaultTargetIndexBytes);
+
+    // Builds a RAM-resident seekable checkpoint index with zero disk writes during boot/gameplay.
+    // Call FlushToDisk() at session end to persist `persist_path` for < 1 ms reuse next launch.
+    bool BuildInMemory(const char* persist_path, const char* member_name,
+                       int nup_fd, uint64_t extent_offset, uint64_t extent_size,
+                       uint64_t raw_size, std::atomic<uint64_t>* shared_done_bytes = nullptr,
+                       uint64_t stride_override = 0,
+                       uint64_t target_index_bytes = kDefaultTargetIndexBytes);
+
+    // Persists a RAM-resident checkpoint index atomically to `persist_path` (single writer).
+    bool FlushToDisk();
 
     void Close();
 
-    bool IsOpen() const { return zidx_fd_ >= 0 && !entries_.empty(); }
+    bool IsOpen() const { return (zidx_fd_ >= 0 || !ram_checkpoints_.empty()) && !entries_.empty(); }
+    uint64_t RamBytes() const { return ram_bytes_; }
+    bool HasPendingPersist() const { return persist_pending_; }
     uint64_t RawSize() const { return raw_size_; }
     uint64_t WindowSize() const { return window_size_; }
     size_t CheckpointCount() const { return entries_.size(); }
@@ -96,6 +121,10 @@ private:
     uint64_t window_size_ = 0;
     uint64_t stride_est_ = 0;
     std::vector<DirEntry> entries_;
+    std::vector<std::vector<uint8_t>> ram_checkpoints_;
+    std::string persist_path_;
+    uint64_t ram_bytes_ = 0;
+    bool persist_pending_ = false;
 
     mutable pthread_mutex_t pool_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     mutable pthread_cond_t pool_cv_ = PTHREAD_COND_INITIALIZER;

@@ -12,9 +12,15 @@
 #include <memory>
 #include <pthread.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mariachii::cpu {
+
+namespace a64_jit_internal {
+enum class InsnEmitStatus : uint8_t;
+struct InsnEmitCtx;
+} // namespace a64_jit_internal
 
 struct JitStats {
     uint64_t compiles = 0;
@@ -86,7 +92,21 @@ public:
     size_t ReclaimColdCacheNow(int restore_prio = 730);
     // Live hot-swap invalidation consumer (scope: 1=tier2, 2=all).
     size_t InvalidateCache(uint32_t scope);
+    // Activates exact FPCR/FPSR lowering once a guest observes FPSR and enables non-default FZ/DN.
+    // Returns true on the one-time false->true transition so callers can invalidate stale fast blocks.
+    bool EnableFpcrExactMode() {
+        if (!fpcr_exact_mode_.exchange(true, std::memory_order_acq_rel)) {
+            fpcr_reclaim_pending_.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+    void NoteFpsrObserved() { fpsr_observed_.store(true, std::memory_order_release); }
+    bool FpsrObserved() const { return fpsr_observed_.load(std::memory_order_acquire); }
+    bool IsFpcrExactMode() const { return fpcr_exact_mode_.load(std::memory_order_acquire); }
     uint64_t Tier2Promotions() const { return tier2_promotions_.load(std::memory_order_relaxed); }
+    uint64_t Tier2CodeBytes() const { return tier2_code_bytes_.load(std::memory_order_relaxed); }
+    size_t Tier2RegionCount() const;
     uint64_t InlinedCalls() const { return inlined_calls_.load(std::memory_order_relaxed); }
     size_t FlatTableEntries() const { return flat_table_entries_; }
     uint32_t JitEpoch() const { return jit_epoch_.load(std::memory_order_acquire); }
@@ -94,10 +114,16 @@ public:
 
     // Looks up or compiles the A64 block/function at guest_pc, returning its RX pointer.
     void* GetOrCompile(uint64_t guest_pc);
+    // Compiles and publishes a Tier-2 optimized region for `entry_pc` (returns RX pointer).
+    void* CompileRegionTier2(uint64_t entry_pc, size_t bytes_per_insn = 512);
+    // Loop-backedge OSR promotion entry point (called from Tier-1 loop probe cold stub).
+    void* PromoteFromLoop(uint32_t core_id, uint64_t entry_pc, uint64_t loop_pc, uint32_t slot);
     // Start once after loading and registering static text, before guest execution.
     bool StartTranslationPlan(const TranslationPlan::Text* text, size_t n, const char* path);
     bool Warming() const { return warming_.load(std::memory_order_acquire); }
     void StopWarmup();
+    void StartTier2Worker();
+    void StopTier2Worker();
     // Only after guest shutdown, including other users of the compilation cache.
     bool SaveTranslationPlan() const;
 
@@ -115,6 +141,12 @@ public:
 
     // Unified guest CNTPCT tick (matches inline MRS CNTPCT_EL0 epoch and GuestCounterHz).
     uint64_t CurrentGuestTick() const;
+    // Only the dispatcher barrier may change the epoch. Existing translated
+    // blocks read these two values from the thread state on every counter read.
+    void FreezeCounter();
+    void FreezeCounterAt(uint64_t tick);
+    void ResumeCounter(uint64_t tick, unsigned multiplier);
+    void SyncCounter(CpuState& state) const;
 
     JitStats GetStats() const;
 #ifndef MARIACHII_PUBLIC_BUILD
@@ -126,6 +158,10 @@ public:
                 cold_ns_.exchange(0, std::memory_order_relaxed),
                 queued_ns_.exchange(0, std::memory_order_relaxed)};
     }
+    uint64_t WarmedBlocks() const { return warmed_blocks_.load(std::memory_order_relaxed); }
+    uint64_t WarmedBlocksExecuted() const { return warmed_blocks_executed_.load(std::memory_order_relaxed); }
+    void NoteWarmedBlockCompiled(uint64_t guest_pc);
+    void NoteWarmedBlockExecuted(uint64_t guest_pc);
 #endif
 
 private:
@@ -142,7 +178,26 @@ private:
     void EmitReadWatchStub();
     // bytes_per_insn sizes the code slice; on emitter overflow the region is recompiled with twice as much.
     void* CompileRegion(uint64_t entry_pc, size_t bytes_per_insn = 256);
-    void* CompileAndPublish(uint64_t pc);
+    struct Tier2OsrTarget {
+        uint64_t loop_pc = 0;
+        const uint8_t* osr_rx = nullptr;
+    };
+    struct Tier1EntrySite {
+        int32_t* rw_disp = nullptr;
+        const uint8_t* rx_next_rip = nullptr;
+    };
+    struct Tier2BuildMeta {
+        uint32_t code_bytes = 0;
+        Tier1EntrySite entry_site{};
+        std::vector<Tier2OsrTarget> osr_targets;
+    };
+    void* CompileRegionImpl(uint64_t entry_pc, size_t bytes_per_insn, bool is_tier2, Tier2BuildMeta* out_meta = nullptr);
+    friend struct a64_jit_internal::InsnEmitCtx;
+    a64_jit_internal::InsnEmitStatus TryEmitIntInsn(a64_jit_internal::InsnEmitCtx& ictx);
+    a64_jit_internal::InsnEmitStatus TryEmitMemAtomicInsn(a64_jit_internal::InsnEmitCtx& ictx);
+    a64_jit_internal::InsnEmitStatus TryEmitFpSimdInsn(a64_jit_internal::InsnEmitCtx& ictx);
+    void* PublishTier2Locked(uint64_t entry_pc, void* compiled, const Tier2BuildMeta& meta);
+    void* CompileAndPublish(uint64_t pc, bool record_in_plan = true);
     void WarmStaticRegions();
     std::unique_ptr<TranslationPlan> plan_;
     std::string plan_path_;
@@ -151,6 +206,29 @@ private:
     bool warm_started_{};
     std::atomic<bool> warm_stop_{false}, warming_{false};
     std::atomic<uint32_t> compile_waiters_{0};
+#ifndef MARIACHII_PUBLIC_BUILD
+    std::atomic<uint64_t> warmed_blocks_{0};
+    std::atomic<uint64_t> warmed_blocks_executed_{0};
+    std::atomic<bool> has_warmed_unhit_{false};
+    pthread_mutex_t warmed_pcs_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_set<uint64_t> warmed_pcs_;
+#endif
+    static constexpr size_t kTier2QueueSize = 256u;
+    struct Tier2Job {
+        uint64_t pc = 0;
+        uint32_t epoch = 0;
+    };
+    Tier2Job tier2_queue_[kTier2QueueSize]{};
+    uint32_t tier2_q_head_ = 0;
+    uint32_t tier2_q_tail_ = 0;
+    pthread_mutex_t tier2_q_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t tier2_q_cv_ = PTHREAD_COND_INITIALIZER;
+    pthread_t tier2_thread_{};
+    std::atomic<bool> tier2_bg_active_{false};
+    std::atomic<bool> tier2_bg_stop_{false};
+    bool tier2_thread_started_ = false;
+    void Tier2WorkerLoop();
+    bool EnqueueTier2Job(uint64_t guest_pc);
     void* MaybePromoteTier2(uint64_t guest_pc, uint32_t core_id);
 
     JitMemory jit_mem_{};
@@ -173,6 +251,8 @@ private:
     // Owned by compile_mutex_ and discarded with the code epoch.
     struct SharedExits {
         const uint8_t* preempt_reg = nullptr;
+        const uint8_t* preempt_pc = nullptr;
+        const uint8_t* flat_lookup = nullptr;
         const uint8_t* dyn_jump = nullptr;
         const uint8_t* jmp_rcx = nullptr;
         const uint8_t* ret_miss = nullptr;
@@ -208,6 +288,9 @@ private:
         return false;
     }
     std::atomic<bool> reclaim_requested_{false};
+    std::atomic<bool> fpsr_observed_{false};
+    std::atomic<bool> fpcr_exact_mode_{false};
+    std::atomic<bool> fpcr_reclaim_pending_{false};
     std::atomic<uint32_t> jit_epoch_{0};
     pthread_mutex_t reclaim_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     uint64_t init_ns_ = 0;
@@ -216,13 +299,14 @@ private:
     uint64_t quiet_sample_compiles_ = 0;
 
     uint64_t guest_counter_hz_ = kSwitch2CounterHz;
-    uint64_t cntpct_mul_ = 0;
-    uint64_t cntpct_base_ = 0;
+    uint64_t normal_cntpct_mul_ = 0;
+    std::atomic<uint64_t> cntpct_mul_{0}, cntpct_base_{0};
+    std::atomic<uint32_t> counter_epoch_{0};
 
-    pthread_mutex_t compile_mutex_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_mutex_t compile_mutex_ = PTHREAD_MUTEX_INITIALIZER;
     struct PendingBranchPatch {
-        uint8_t* rw_jmp = nullptr;
-        const uint8_t* rx_jmp = nullptr;
+        int32_t* rw_disp = nullptr;
+        const uint8_t* rx_next_rip = nullptr;
     };
     struct PendingPatchList {
         PendingBranchPatch inline_p[2]{};
@@ -237,16 +321,38 @@ private:
             }
         }
     };
+    struct Tier2Record {
+        uint64_t entry_pc = 0;
+        uint32_t flat_idx = 0;
+        bool in_flat = false;
+        uint32_t tier1_off = 0;
+        uint32_t tier2_off = 0;
+        uint32_t code_bytes = 0;
+        const uint8_t* tier1_rx = nullptr;
+        const uint8_t* tier2_rx = nullptr;
+        Tier1EntrySite tier1_entry{};
+        std::vector<Tier2OsrTarget> osr_targets;
+        std::vector<PendingBranchPatch> patched_sites;
+    };
     static constexpr size_t kMaxPendingPatchTargets = 131072u;
-    std::unordered_map<uint32_t, PendingPatchList> pending_patches_;
+    static constexpr size_t kMaxTier1PatchTargets = 65536u;
     static constexpr size_t kHotPcTableSize = 2048u;
+    static constexpr uint32_t kTier1HitShift = 12u;
+    static constexpr size_t kTier1HitSlots = 1u << kTier1HitShift; // 4096 per core -> 128 KiB total
+    std::unordered_map<uint32_t, PendingPatchList> pending_patches_;
+    std::unordered_map<uint32_t, std::vector<PendingBranchPatch>> tier1_branch_sites_;
+    std::unordered_map<uint32_t, Tier1EntrySite> tier1_entry_sites_;
+    std::unordered_map<uint64_t, Tier2Record> tier2_regions_;
+    std::unique_ptr<uint32_t[]> tier1_hits_;
     struct HotPcEntry {
         uint64_t pc;
         uint32_t hits;
         uint8_t promoted;
     };
     HotPcEntry hot_pcs_[kHotPcTableSize]{};
+    std::atomic<bool> tier2_seen_enabled_{false};
     std::atomic<uint64_t> tier2_promotions_{0};
+    std::atomic<uint64_t> tier2_code_bytes_{0};
     std::atomic<uint64_t> compiles_{0};
     std::atomic<uint64_t> cache_hits_{0};
 #ifndef MARIACHII_PUBLIC_BUILD

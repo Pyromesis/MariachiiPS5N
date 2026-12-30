@@ -1,21 +1,43 @@
 #!/usr/bin/env bash
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Adapted from PS5_Lichii/ps5/tools/build-ffmpeg.sh (2026-12-19).
-# Keep editable sources, build products and installs in Mariachii's own directory.
+# Build editable FFmpeg and dav1d media libraries in Mariachii's own directory.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 libs="$root/.."
-if [[ -f "$root/sources/PS5_Mesa/meson.build" ]]; then libs="$root/sources"; fi
-sdk="${PS5_PAYLOAD_SDK:-$libs/PS5_Lichii/.deps/native/ps5-payload-sdk}"
+if [[ -f "$root/sources/PS5_Mesa/meson.build" ]]; then
+    libs="$root/sources"
+    sdk="${PS5_PAYLOAD_SDK:-$root/build/deps/native/ps5-payload-sdk}"
+else
+    sdk="${PS5_PAYLOAD_SDK:-$libs/PS5_Mariachii_deps/native/ps5-payload-sdk}"
+fi
 export PS5_PAYLOAD_SDK="$sdk"
 work="$root/build/media"
 prefix="$work/install"
 jobs=${JOBS:-4}
+if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "build-media.sh: JOBS must be a positive integer (got '$jobs')" >&2
+    exit 2
+fi
+for tool in tar sha256sum; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-media.sh: missing required host tool '$tool'" >&2
+        exit 2
+    fi
+done
 archives=${MEDIA_ARCHIVES:-$root/sources}
 if [[ ! -d $archives && -z ${MEDIA_ARCHIVES:-} ]]; then
-    archives="$root/../PS5_Lichii/.deps/downloads"
+    archives="$root/../PS5_Mariachii_deps/downloads"
 fi
+
+_tmp_unpack=""
+cleanup_tmp_unpack() {
+    if [[ -n "$_tmp_unpack" ]]; then
+        rm -rf -- "$_tmp_unpack"
+        _tmp_unpack=""
+    fi
+}
+trap cleanup_tmp_unpack EXIT ERR
 
 prepare() {
     local name=$1 file="$archives/$2" digest=$3
@@ -24,10 +46,10 @@ prepare() {
         return
     fi
     printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
-    local tmp
-    tmp=$(mktemp -d "$work/unpack.XXXXXX")
-    tar --no-same-owner -xf "$file" --strip-components=1 -C "$tmp"
-    mv -T "$tmp" "$work/$name"
+    _tmp_unpack=$(mktemp -d "$work/unpack.XXXXXX")
+    tar --no-same-owner -xf "$file" --strip-components=1 -C "$_tmp_unpack"
+    mv -T "$_tmp_unpack" "$work/$name"
+    _tmp_unpack=""
 }
 
 mkdir -p "$work"
@@ -42,6 +64,16 @@ case "${1:-}" in
 esac
 
 mkdir -p "$prefix/lib/pkgconfig" "$work/empty-libs" "$work/ffmpeg-build"
+for tool in nasm clang meson ninja make pkg-config; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-media.sh: missing required host tool '$tool'" >&2
+        exit 2
+    fi
+done
+if [[ ! -x "$sdk/bin/prospero-clang" ]]; then
+    echo "build-media.sh: missing PS5 SDK compiler at $sdk/bin/prospero-clang" >&2
+    exit 2
+fi
 nasm=$(command -v nasm)
 host_cc=$(command -v clang)
 cat > "$work/cross.ini" <<EOF
@@ -65,7 +97,11 @@ c_args = ['-march=znver2', '-fno-omit-frame-pointer']
 [properties]
 needs_exe_wrapper = true
 EOF
-meson setup "$work/dav1d-build" "$work/dav1d" --cross-file "$work/cross.ini" --prefix="$prefix" --libdir=lib \
+dav1d_opts=()
+if [[ -f "$work/dav1d-build/build.ninja" ]]; then
+    dav1d_opts+=(--reconfigure)
+fi
+meson setup "${dav1d_opts[@]}" "$work/dav1d-build" "$work/dav1d" --cross-file "$work/cross.ini" --prefix="$prefix" --libdir=lib \
     --buildtype=release -Denable_tools=false -Denable_tests=false -Denable_examples=false
 ninja -j "$jobs" -C "$work/dav1d-build" install
 "$sdk/bin/prospero-ar" rc "$work/empty-libs/libm.a"
@@ -87,7 +123,7 @@ PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig" "$work/ffmpeg/configure" --prefix="$pr
     --enable-static --disable-shared --enable-pic --disable-programs --disable-doc --disable-debug \
     --disable-autodetect --disable-avdevice --disable-avformat --disable-swresample --disable-network \
     --disable-everything --enable-libdav1d \
-    --enable-decoder=h264,vp8,vp9,libdav1d --enable-parser=h264,vp8,vp9,av1 \
+    --enable-decoder=h264,hevc,vp8,vp9,libdav1d --enable-parser=h264,hevc,vp8,vp9,av1 \
     --enable-filter=yadif,scale,format,null \
     --extra-cflags="-fno-omit-frame-pointer" --extra-ldflags="-L$work/empty-libs"
 make -j"$jobs"

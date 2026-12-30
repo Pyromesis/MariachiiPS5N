@@ -1466,6 +1466,13 @@ bool HotLoader::HasPending(HotSlot slot) const noexcept {
     return has_pending_atomic_[si].load(std::memory_order_acquire);
 }
 
+bool HotLoader::HasAnyPending() const noexcept {
+    for (uint32_t si = 0u; si < kHotSlotCount; ++si) {
+        if (has_pending_atomic_[si].load(std::memory_order_acquire)) return true;
+    }
+    return false;
+}
+
 uint64_t HotLoader::Invocations(HotSlot slot) const noexcept {
     const uint32_t si = static_cast<uint32_t>(slot);
     if (si >= kHotSlotCount) return 0ull;

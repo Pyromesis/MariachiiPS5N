@@ -11,6 +11,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(MARIACHII_PUBLIC_BUILD "Build with distribution defaults and compile sibling libraries from source" OFF)
+option(MARIACHII_TESTER_BUILD "Enable closed dev-tester telemetry & bug-report pipeline" OFF)
+set(MARIACHII_TESTER_REQUIRED_HOST "" CACHE STRING
+    "Optional compile-time required hostname for tester.ini server_url (empty = unpinned)")
+if(MARIACHII_PUBLIC_BUILD)
+    set(MARIACHII_TESTER_BUILD OFF CACHE BOOL "Disabled in public builds" FORCE)
+    set(MARIACHII_TESTER_REQUIRED_HOST "" CACHE STRING "Disabled in public builds" FORCE)
+endif()
 option(MARIACHII_PS5_SAMPLE "Keep frame pointers for PC sampling" OFF)
 set(MARIACHII_PGO_MODE "off" CACHE STRING "PGO mode: off, gen, or use")
 set(MARIACHII_PGO_PROFILE "" CACHE FILEPATH "Path to merged .profdata file when MARIACHII_PGO_MODE=use")
@@ -20,37 +27,92 @@ set(PS5_PAYLOAD_SDK "$ENV{PS5_PAYLOAD_SDK}" CACHE PATH "Path to PS5 Payload SDK"
 set(MARIACHII_RADV_DIR "" CACHE PATH "Path to RADV release directory (lib/libvulkan_radeon.ps5.a + include/)")
 
 if(NOT MARIACHII_RADV_DIR)
-    if(EXISTS "${CMAKE_SOURCE_DIR}/.deps/radv-release/lib/libvulkan_radeon.ps5.a")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/build/deps/radv-release/lib/libvulkan_radeon.ps5.a")
+        set(MARIACHII_RADV_DIR "${CMAKE_SOURCE_DIR}/build/deps/radv-release")
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/.deps/radv-release/lib/libvulkan_radeon.ps5.a")
         set(MARIACHII_RADV_DIR "${CMAKE_SOURCE_DIR}/.deps/radv-release")
-    elseif(EXISTS "${CMAKE_SOURCE_DIR}/../PS5_Lichii/.deps/radv-release/lib/libvulkan_radeon.ps5.a")
-        set(MARIACHII_RADV_DIR "${CMAKE_SOURCE_DIR}/../PS5_Lichii/.deps/radv-release")
+    elseif(EXISTS "${CMAKE_SOURCE_DIR}/../PS5_Mariachii_deps/radv-release/lib/libvulkan_radeon.ps5.a")
+        set(MARIACHII_RADV_DIR "${CMAKE_SOURCE_DIR}/../PS5_Mariachii_deps/radv-release")
     endif()
 endif()
 
 set(MARIACHII_RADV_ARCHIVE "${MARIACHII_RADV_DIR}/lib/libvulkan_radeon.ps5.a" CACHE FILEPATH "Path to RADV static archive")
-set(MARIACHII_LICHII_DIR "${CMAKE_SOURCE_DIR}/../PS5_Lichii" CACHE PATH "Path to PS5_Lichii sources")
-file(GLOB MARIACHII_BOOST_INCS "${MARIACHII_LICHII_DIR}/.cache/cpm/boost/1.92.0/libs/*/include")
-set(MARIACHII_LICHII_BUILD "${MARIACHII_LICHII_DIR}/build/ps5")
-set(MARIACHII_ZSTD_LIB "${MARIACHII_LICHII_BUILD}/_deps/zstd-build/lib/libzstd.a")
-set(MARIACHII_PORTS_PREFIX "${MARIACHII_LICHII_DIR}/.deps/pacbrew/opt/ps5-payload-sdk/target/user/homebrew"
+set(_mariachii_dev_deps "${CMAKE_SOURCE_DIR}/../PS5_Mariachii_deps")
+if(EXISTS "${CMAKE_SOURCE_DIR}/sources/zstd/build/cmake/CMakeLists.txt")
+    set(_mariachii_zstd_src "${CMAKE_SOURCE_DIR}/sources/zstd")
+else()
+    set(_mariachii_zstd_src "${_mariachii_dev_deps}/cpm/zstd/33618c8")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/sources/opus/CMakeLists.txt")
+    set(_mariachii_opus_src "${CMAKE_SOURCE_DIR}/sources/opus")
+else()
+    set(_mariachii_opus_src "${_mariachii_dev_deps}/cpm/opus/a3f0ec02b3")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/sources/spirv-headers/include/spirv/unified1/spirv.hpp")
+    set(_mariachii_spirv_inc "${CMAKE_SOURCE_DIR}/sources/spirv-headers/include")
+else()
+    set(_mariachii_spirv_inc "${_mariachii_dev_deps}/cpm/spirv-headers/vulkan-sdk-1.4.341.0/include")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/sources/stb/stb_image.h")
+    set(_mariachii_stb_inc "${CMAKE_SOURCE_DIR}/sources/stb")
+else()
+    set(_mariachii_stb_inc "${_mariachii_dev_deps}/stb")
+endif()
+set(MARIACHII_ZSTD_SRC "${_mariachii_zstd_src}" CACHE PATH "Path to zstd sources")
+set(MARIACHII_OPUS_SRC "${_mariachii_opus_src}" CACHE PATH "Path to opus sources")
+set(MARIACHII_SPIRV_HEADERS_INC "${_mariachii_spirv_inc}" CACHE PATH "Path to SPIRV-Headers include directory")
+set(MARIACHII_STB_INC "${_mariachii_stb_inc}" CACHE PATH "Path to stb headers")
+set(MARIACHII_ZSTD_LIB "${_mariachii_dev_deps}/lib/libzstd.a")
+set(MARIACHII_PORTS_PREFIX "${_mariachii_dev_deps}/pacbrew/opt/ps5-payload-sdk/target/user/homebrew"
     CACHE PATH "Console image, font, compression and XML libraries")
 set(MARIACHII_ZSTD_INC "${MARIACHII_PORTS_PREFIX}/include")
-set(MARIACHII_FFMPEG_PREFIX "${MARIACHII_LICHII_DIR}/.deps/ps5-prefix" CACHE PATH "FFmpeg and dav1d prefix for relinking")
+set(MARIACHII_FFMPEG_PREFIX "${_mariachii_dev_deps}/ps5-prefix" CACHE PATH "FFmpeg and dav1d prefix for relinking")
 set(MARIACHII_RUNTIME_PREFIX "" CACHE PATH "Optional replacement LLVM runtime installation for relinking")
 set(MARIACHII_PORTS_LIB "${MARIACHII_PORTS_PREFIX}/lib")
 set(MARIACHII_CURL_DIR "${CMAKE_SOURCE_DIR}/build/artwork-http/install"
     CACHE PATH "Home curl + mbedTLS prefix")
-set(MARIACHII_OPUS_LIB "${MARIACHII_LICHII_BUILD}/_deps/opus-build/libopus.a")
-set(MARIACHII_OPUS_INC "${MARIACHII_LICHII_DIR}/.cache/cpm/opus/a3f0ec02b3/include")
-set(MARIACHII_SHADER_RECOMPILER_LIB "${MARIACHII_LICHII_BUILD}/src/shader_recompiler/libshader_recompiler.a")
-set(MARIACHII_SIRIT_LIB "${MARIACHII_LICHII_BUILD}/_deps/sirit-build/src/libsirit.a")
-set(MARIACHII_FMT_LIB "${MARIACHII_LICHII_BUILD}/_deps/fmt-build/libfmt.a")
+set(MARIACHII_OPUS_LIB "${_mariachii_dev_deps}/lib/libopus.a")
+set(MARIACHII_OPUS_INC "${MARIACHII_OPUS_SRC}/include")
 
 include(ui/overlay_version.cmake)
+execute_process(COMMAND git -C "${CMAKE_SOURCE_DIR}" rev-parse --short=12 HEAD
+                OUTPUT_VARIABLE MARIACHII_GIT_REV
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                RESULT_VARIABLE _git_rev_rc
+                ERROR_QUIET)
+if(NOT _git_rev_rc EQUAL 0 OR NOT MARIACHII_GIT_REV)
+    set(MARIACHII_GIT_REV "source")
+endif()
+set(MARIACHII_NATIVE_SOURCES
+    shader/native/atomics.cpp
+    shader/native/descriptor.cpp
+    shader/native/exits.cpp
+    shader/native/float.cpp
+    shader/native/flow.cpp
+    shader/native/graphics.cpp
+    shader/native/images.cpp
+    shader/native/index_set.cpp
+    shader/native/integer.cpp
+    shader/native/link.cpp
+    shader/native/matrix.cpp
+    shader/native/maxwell.cpp
+    shader/native/memory.cpp
+    shader/native/mesh.cpp
+    shader/native/module.cpp
+    shader/native/pairs.cpp
+    shader/native/patch.cpp
+    shader/native/primitive.cpp
+    shader/native/program.cpp
+    shader/native/warp.cpp
+)
+
+include("${CMAKE_CURRENT_SOURCE_DIR}/state/sources.cmake")
 add_executable(mariachii-ps5
+    ${state_sources}
     platform/ps5/log.cpp
     platform/memory_account.cpp
     platform/hot_loader.cpp
+    platform/mcrash.cpp
     platform/ps5/clock.cpp
     platform/ps5/fast_mem.cpp
     platform/ps5/heap_fallback.cpp
@@ -64,16 +126,39 @@ add_executable(mariachii-ps5
     video/host1x_vic.cpp
     video/host1x_video.cpp
     memory/guest_memory.cpp
+    memory/page_codec.cpp
     cpu/jit_memory.cpp
     cpu/x64_emitter.cpp
     cpu/a64_jit.cpp
+    cpu/a64_jit_int.cpp
+    cpu/a64_jit_mem_atomic.cpp
+    cpu/a64_jit_fp_simd.cpp
+    cpu/a64_jit_tier2.cpp
     kernel/ipc_hle.cpp
+    kernel/ipc_hid.cpp
+    kernel/ipc_gpu_va.cpp
+    kernel/ipc_save_fs.cpp
+    kernel/ipc_audio.cpp
+    kernel/ipc_nvdrv.cpp
+    kernel/ipc_vi.cpp
+    kernel/ipc_video.cpp
+    kernel/ipc_fs.cpp
+    kernel/ipc_am.cpp
+    kernel/ipc_sys.cpp
+    kernel/ipc_account_net.cpp
+    kernel/ipc_gpu_submit.cpp
+    kernel/ipc_hle_state.cpp
+    kernel/mboot.cpp
+    kernel/pad_features.cpp
+    kernel/ipc_pad.cpp
     kernel/software_keyboard.cpp
     kernel/ipc_hle_gpu.cpp
     kernel/vertex_preflight.cpp
     kernel/microkernel.cpp
+    kernel/guest_pause.cpp
     loader/nro_loader.cpp
     loader/nso_loader.cpp
+    loader/zbic_decompress.cpp
     loader/npdm.cpp
     loader/nup_archive.cpp
     loader/zstd_seek.cpp
@@ -87,27 +172,31 @@ add_executable(mariachii-ps5
     gpu/mme64_jit.cpp
     gpu/tegra_swizzle.cpp
     gpu/texture_cache.cpp
+    gpu/texture_codec.cpp
     gpu/nvn2_hle.cpp
     gpu/parallel_recorder_init.cpp
     gpu/parallel_recorder_rt.cpp
     gpu/image_registry.cpp
     gpu/parallel_recorder_ssbo.cpp
     gpu/parallel_recorder_resolve.cpp
+    gpu/parallel_recorder_resolve_cs.cpp
     gpu/parallel_recorder_draws.cpp
     gpu/parallel_recorder_frame.cpp
-    gpu/framegen/adaptive_scheduler.cpp
-    gpu/framegen/lsfg4_loader.cpp
-    gpu/framegen/dxbc_to_spirv.cpp
-    gpu/framegen/mihawkgen_engine.cpp
-    gpu/framegen/lsfg4_engine.cpp
-    gpu/framegen/framegen_manager.cpp
+    gpu/parallel_recorder_frame_submit.cpp
     gpu/debug_server.cpp
     gpu/mframe.cpp
     gpu/stage1_front.cpp
+    gpu/stage1_pass_emit.cpp
+    gpu/stage1_compute_dma.cpp
+    gpu/stage1_maxwell3d.cpp
+    gpu/stage1_gpfifo.cpp
     gpu/lxtrace_stream.cpp
     shader/spirv_builder.cpp
     shader/nx2_sass_compiler.cpp
-    shader/lichii_sass_bridge.cpp
+    shader/spirv_cache.cpp
+    shader/compiler_registry.cpp
+    shader/heap_access.cpp
+    ${MARIACHII_NATIVE_SOURCES}
     shader/pipeline_cache.cpp
     ui/config.cpp
     ui/library.cpp
@@ -122,6 +211,9 @@ add_executable(mariachii-ps5
     ui/events.cpp
     ui/ui_renderer.cpp
     ui/perf_overlay.cpp
+    ui/quick_menu.cpp
+    ui/quick_store.cpp
+    ui/quick_view.cpp
     ui/jardin_keyboard.cpp
     ui/jardin_keyboard_view.cpp
     ui/frontend.cpp
@@ -141,10 +233,23 @@ add_executable(mariachii-ps5
     src/phase3_tests.cpp
     src/phase4_tests.cpp
     src/live_bringup.cpp
+    src/live_state_backend.cpp
+    src/quick_session.cpp
     src/main.cpp
 )
 
-set(MARIACHII_ZSTD_SRC "${MARIACHII_LICHII_DIR}/.cache/cpm/zstd/33618c8")
+include("${CMAKE_CURRENT_SOURCE_DIR}/shader/compiler.cmake")
+mariachii_compiler(mariachii-ps5 FALSE)
+
+if(MARIACHII_TESTER_BUILD AND NOT MARIACHII_PUBLIC_BUILD)
+    target_sources(mariachii-ps5 PRIVATE platform/tester_client.cpp src/report_capture.cpp)
+    target_compile_definitions(mariachii-ps5 PRIVATE MARIACHII_TESTER_BUILD=1)
+    if(NOT "${MARIACHII_TESTER_REQUIRED_HOST}" STREQUAL "")
+        target_compile_definitions(mariachii-ps5 PRIVATE
+            "MARIACHII_TESTER_REQUIRED_HOST=\"${MARIACHII_TESTER_REQUIRED_HOST}\"")
+    endif()
+endif()
+
 target_include_directories(mariachii-ps5 PRIVATE
     "${CMAKE_SOURCE_DIR}"
     "${CMAKE_SOURCE_DIR}/platform/ps5"
@@ -154,28 +259,29 @@ target_include_directories(mariachii-ps5 PRIVATE
     "${MARIACHII_ZSTD_SRC}/lib"
     "${MARIACHII_ZSTD_INC}"
     "${MARIACHII_OPUS_INC}"
-    "${MARIACHII_LICHII_DIR}/externals/stb"
+    "${MARIACHII_STB_INC}"
 )
 
 target_include_directories(mariachii-ps5 SYSTEM PRIVATE
     "${MARIACHII_ZSTD_INC}/freetype2"
     "${MARIACHII_ZSTD_INC}/fribidi")
-set(LICHII_DIR "${MARIACHII_LICHII_DIR}")
-include(shader/config/sources.cmake)
+target_compile_definitions(mariachii-ps5 PRIVATE "MARIACHII_GIT_REV=\"${MARIACHII_GIT_REV}\"")
 if(MARIACHII_PUBLIC_BUILD)
     target_compile_definitions(mariachii-ps5 PRIVATE MARIACHII_PUBLIC_BUILD=1)
     include(platform/ps5/cmake/source-libraries.cmake)
 else()
-    set(MARIACHII_TEXTURE_OBJECTS
-        "${MARIACHII_LICHII_BUILD}/src/video_core/CMakeFiles/video_core.dir/textures/astc.cpp.o"
-        "${MARIACHII_LICHII_BUILD}/src/video_core/CMakeFiles/video_core.dir/textures/workers.cpp.o"
-        "${MARIACHII_LICHII_BUILD}/src/common/CMakeFiles/common.dir/zbic_compression.cpp.o")
+    set(MARIACHII_ZBIC_ZSTD_DIR
+        "${_mariachii_dev_deps}/cpm/zbic/11b08f2712264bbed731545085cbd9702096ceb7/src"
+        CACHE PATH "Path to hexkyz/zstd zstd.c for ZBIC decompression")
+    set_property(SOURCE loader/zbic_decompress.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${MARIACHII_ZBIC_ZSTD_DIR}"
+    )
 endif()
+# hexkyz/zstd FSE_readNCount_bic reads U32 bicCounter[] through short*; guard against TBAA miscompilation (e.g. under PGO).
+set_property(SOURCE loader/zbic_decompress.cpp APPEND PROPERTY
+    COMPILE_OPTIONS -fno-strict-aliasing
+)
 target_link_libraries(mariachii-ps5 PRIVATE
-    "${MARIACHII_SHADER_RECOMPILER_LIB}"
-    "${MARIACHII_SIRIT_LIB}"
-    ${MARIACHII_TEXTURE_OBJECTS}
-    "${MARIACHII_FMT_LIB}"
     "${MARIACHII_ZSTD_LIB}"
     "${MARIACHII_FFMPEG_PREFIX}/lib/libavcodec.a"
     "${MARIACHII_FFMPEG_PREFIX}/lib/libswscale.a"
@@ -194,16 +300,11 @@ target_link_libraries(mariachii-ps5 PRIVATE
     "${MARIACHII_PORTS_LIB}/libminizip.a"
 )
 
-target_sources(mariachii-ps5 PRIVATE host/lichii_common_shim.cpp ${shader_config_sources})
-set_source_files_properties(${shader_config_sources} PROPERTIES COMPILE_DEFINITIONS "ARCHITECTURE_x86_64=1")
 set_property(SOURCE loader/zstd_seek.cpp APPEND PROPERTY
     INCLUDE_DIRECTORIES "${MARIACHII_ZSTD_SRC}/lib;${MARIACHII_ZSTD_SRC}/lib/common;${MARIACHII_ZSTD_SRC}/lib/decompress"
 )
-set_property(SOURCE shader/lichii_sass_bridge.cpp host/lichii_common_shim.cpp ${shader_config_sources} APPEND PROPERTY
-    COMPILE_OPTIONS "-fexceptions;-Wno-shadow;-Wno-conversion;-Wno-missing-field-initializers"
-)
-set_property(SOURCE shader/lichii_sass_bridge.cpp host/lichii_common_shim.cpp ${shader_config_sources} APPEND PROPERTY
-    INCLUDE_DIRECTORIES "${MARIACHII_LICHII_DIR}/src;${MARIACHII_LICHII_BUILD}/src;${MARIACHII_LICHII_DIR}/.cache/cpm/fmt/12.1.0/include;${MARIACHII_LICHII_DIR}/.cache/cpm/sirit/v1.0.5/include;${MARIACHII_LICHII_DIR}/.cache/cpm/spirv-headers/vulkan-sdk-1.4.341.0/include;${MARIACHII_BOOST_INCS}"
+set_property(SOURCE shader/heap_access.cpp ${MARIACHII_NATIVE_SOURCES} APPEND PROPERTY
+    INCLUDE_DIRECTORIES "${MARIACHII_SPIRV_HEADERS_INC}"
 )
 
 target_compile_options(mariachii-ps5 PRIVATE

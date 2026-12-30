@@ -53,9 +53,7 @@ int32_t scePthreadSetaffinity(pthread_t thread, uint64_t mask);
 int32_t scePthreadSetprio(pthread_t thread, int prio);
 int32_t sceKernelUsleep(uint32_t microseconds);
 
-static inline uint64_t sceKernelGetTscFrequency(void) {
-    return 0; // 0: guest counter runs at calibrated host monotonic clock rate
-}
+uint64_t sceKernelGetTscFrequency(void);
 
 // Host test control for simulated PS5 Direct Memory pool capacity.
 void mariachii_host_set_dm_pool_bytes(uint64_t bytes);

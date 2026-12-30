@@ -243,12 +243,24 @@ bool JitMemory::EnsureCommitted(size_t needed_bytes) {
 
 JitSlice JitMemory::Reserve(size_t max_bytes) {
     const size_t aligned = (max_bytes + 15ull) & ~15ull;
-    const size_t off = write_offset_.fetch_add(aligned, std::memory_order_relaxed);
-    if (off + aligned > cache_size_) {
+    if (aligned == 0u || aligned > cache_size_) {
         return {};
+    }
+    size_t off = write_offset_.load(std::memory_order_relaxed);
+    for (;;) {
+        if (off > cache_size_ || aligned > cache_size_ - off) {
+            return {};
+        }
+        if (write_offset_.compare_exchange_weak(off, off + aligned,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+            break;
+        }
     }
     if (off + aligned > committed_bytes_.load(std::memory_order_acquire)) {
         if (!EnsureCommitted(off + aligned)) {
+            size_t expected = off + aligned;
+            write_offset_.compare_exchange_strong(expected, off, std::memory_order_relaxed);
             return {};
         }
     }
@@ -283,7 +295,7 @@ void* JitMemory::Lookup(uint64_t guest_pc) const {
     return nullptr;
 }
 
-bool JitMemory::Publish(uint64_t guest_pc, void* rx_ptr) {
+bool JitMemory::Publish(uint64_t guest_pc, void* rx_ptr, bool overwrite) {
     if (table_ == nullptr || guest_pc == 0 || rx_ptr == nullptr) {
         return false;
     }
@@ -299,6 +311,10 @@ bool JitMemory::Publish(uint64_t guest_pc, void* rx_ptr) {
             return true;
         }
         if (expected == guest_pc) {
+            if (overwrite) {
+                e.code.store(rx_ptr, std::memory_order_release);
+                return true;
+            }
             // Another core already published this block
             return false;
         }

@@ -53,6 +53,40 @@ void X64Emitter::EmitMemIndexed(uint8_t reg_field, Reg base, Reg idx, int32_t di
     }
 }
 
+void X64Emitter::EmitMemIndexedScale(uint8_t reg_field, Reg base, Reg idx, uint8_t scale_pow2, int32_t disp) {
+    const uint8_t b = base & 7u;
+    const uint8_t sc = scale_pow2 & 3u;
+    if (disp == 0 && b != 5) {
+        EmitModRM(0, reg_field, 4);
+        EmitSIB(sc, idx, base);
+    } else if (disp >= -128 && disp <= 127) {
+        EmitModRM(1, reg_field, 4);
+        EmitSIB(sc, idx, base);
+        Emit8(static_cast<uint8_t>(disp));
+    } else {
+        EmitModRM(2, reg_field, 4);
+        EmitSIB(sc, idx, base);
+        Emit32(static_cast<uint32_t>(disp));
+    }
+}
+
+void X64Emitter::EmitVex3(uint8_t map_sel, bool w, bool l256, uint8_t pp,
+                          uint8_t reg, uint8_t vvvv, uint8_t rm_idx, uint8_t rm_base) {
+    const uint8_t b1 = static_cast<uint8_t>(
+        ((reg & 8u) ? 0u : 0x80u) |
+        ((rm_idx & 8u) ? 0u : 0x40u) |
+        ((rm_base & 8u) ? 0u : 0x20u) |
+        (map_sel & 0x1Fu));
+    const uint8_t b2 = static_cast<uint8_t>(
+        (w ? 0x80u : 0u) |
+        ((static_cast<uint8_t>(~vvvv) & 0x0Fu) << 3) |
+        (l256 ? 0x04u : 0u) |
+        (pp & 0x03u));
+    Emit8(0xC4);
+    Emit8(b1);
+    Emit8(b2);
+}
+
 void X64Emitter::MovImm64(Reg dst, uint64_t imm) {
     GprWrite write{*this, dst};
     if (imm == 0) {
@@ -137,12 +171,14 @@ void X64Emitter::Xor(Reg dst, Reg src, bool is64) {
 }
 
 void X64Emitter::Cmp(Reg lhs, Reg rhs, bool is64) {
+    KeepCopies keep{*this};
     EmitRex(is64, rhs, 0, lhs);
     Emit8(0x39);
     EmitModRM(3, rhs, lhs);
 }
 
 void X64Emitter::Test(Reg lhs, Reg rhs, bool is64) {
+    KeepCopies keep{*this};
     EmitRex(is64, rhs, 0, lhs);
     Emit8(0x85);
     EmitModRM(3, rhs, lhs);
@@ -199,6 +235,7 @@ void X64Emitter::XorImm32(Reg dst, int32_t imm, bool is64) {
 }
 
 void X64Emitter::CmpImm32(Reg dst, int32_t imm, bool is64) {
+    KeepCopies keep{*this};
     EmitRex(is64, 0, 0, dst);
     if (imm >= -128 && imm <= 127) {
         Emit8(0x83); EmitModRM(3, 7, dst); Emit8(static_cast<uint8_t>(imm));
@@ -208,6 +245,7 @@ void X64Emitter::CmpImm32(Reg dst, int32_t imm, bool is64) {
 }
 
 void X64Emitter::TestImm32(Reg dst, int32_t imm, bool is64) {
+    KeepCopies keep{*this};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xF7);
     EmitModRM(3, 0, dst);
@@ -215,19 +253,30 @@ void X64Emitter::TestImm32(Reg dst, int32_t imm, bool is64) {
 }
 
 void X64Emitter::TestMem8Imm(Reg base, int32_t disp, uint8_t mask) {
+    KeepCopies keep{*this};
     EmitRex(false, 0, 0, base);
     Emit8(0xF6);
     EmitMemBaseDisp(0, base, disp);
     Emit8(mask);
 }
 
+void X64Emitter::TestMem32Imm(Reg base, int32_t disp, uint32_t mask) {
+    KeepCopies keep{*this};
+    EmitRex(false, 0, 0, base);
+    Emit8(0xF7);
+    EmitMemBaseDisp(0, base, disp);
+    Emit32(mask);
+}
+
 void X64Emitter::BitTest32(Reg bits, Reg index) {
+    KeepCopies keep{*this};
     EmitRex(false, index, 0, bits);
     Emit8(0x0F); Emit8(0xA3);
     EmitModRM(3, index, bits);
 }
 
 void X64Emitter::ImulImm32(Reg dst, Reg src, uint32_t imm) {
+    GprWrite write{*this, dst};
     EmitRex(false, dst, 0, src);
     Emit8(0x69);
     EmitModRM(3, dst, src);
@@ -235,49 +284,60 @@ void X64Emitter::ImulImm32(Reg dst, Reg src, uint32_t imm) {
 }
 
 void X64Emitter::Neg(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xF7);
     EmitModRM(3, 3, dst);
 }
 
 void X64Emitter::Not(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xF7);
     EmitModRM(3, 2, dst);
 }
 
 void X64Emitter::Imul(Reg dst, Reg src, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, dst, 0, src);
     Emit8(0x0F); Emit8(0xAF);
     EmitModRM(3, dst, src);
 }
 
 void X64Emitter::MulRax(Reg src, bool is64) {
+    GprWrite w1{*this, RAX};
+    GprWrite w2{*this, RDX};
     EmitRex(is64, 0, 0, src);
     Emit8(0xF7);
     EmitModRM(3, 4, src);
 }
 
 void X64Emitter::ImulRax(Reg src, bool is64) {
+    GprWrite w1{*this, RAX};
+    GprWrite w2{*this, RDX};
     EmitRex(is64, 0, 0, src);
     Emit8(0xF7);
     EmitModRM(3, 5, src);
 }
 
 void X64Emitter::DivRax(Reg src, bool is64) {
+    GprWrite w1{*this, RAX};
+    GprWrite w2{*this, RDX};
     EmitRex(is64, 0, 0, src);
     Emit8(0xF7);
     EmitModRM(3, 6, src);
 }
 
 void X64Emitter::IdivRax(Reg src, bool is64) {
+    GprWrite w1{*this, RAX};
+    GprWrite w2{*this, RDX};
     EmitRex(is64, 0, 0, src);
     Emit8(0xF7);
     EmitModRM(3, 7, src);
 }
 
-void X64Emitter::Cqo() { Emit8(0x48); Emit8(0x99); }
-void X64Emitter::Cdq() { Emit8(0x99); }
+void X64Emitter::Cqo() { GprWrite w{*this, RDX}; Emit8(0x48); Emit8(0x99); }
+void X64Emitter::Cdq() { GprWrite w{*this, RDX}; Emit8(0x99); }
 
 void X64Emitter::ShlImm(Reg dst, uint8_t shift, bool is64) {
     GprWrite write{*this, dst};
@@ -304,21 +364,25 @@ void X64Emitter::RorImm(Reg dst, uint8_t shift, bool is64) {
 }
 
 void X64Emitter::ShlCl(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xD3); EmitModRM(3, 4, dst);
 }
 
 void X64Emitter::ShrCl(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xD3); EmitModRM(3, 5, dst);
 }
 
 void X64Emitter::SarCl(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xD3); EmitModRM(3, 7, dst);
 }
 
 void X64Emitter::RorCl(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0xD3); EmitModRM(3, 1, dst);
 }
@@ -354,6 +418,7 @@ void X64Emitter::Movzx8To32(Reg dst, Reg src) {
 }
 
 void X64Emitter::Setcc(Cc cc, Reg dst_low8) {
+    GprWrite write{*this, dst_low8};
     EmitRex(false, 0, 0, dst_low8, dst_low8 >= 4);
     Emit8(0x0F);
     Emit8(static_cast<uint8_t>(0x90u | cc));
@@ -361,6 +426,7 @@ void X64Emitter::Setcc(Cc cc, Reg dst_low8) {
 }
 
 void X64Emitter::Cmovcc(Cc cc, Reg dst, Reg src, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, dst, 0, src);
     Emit8(0x0F);
     Emit8(static_cast<uint8_t>(0x40u | cc));
@@ -467,6 +533,19 @@ void X64Emitter::SubMemImm32(Reg base, int32_t disp, int32_t imm, bool is64) {
     }
 }
 
+void X64Emitter::SubMem32IndexedScaleImm(Reg base, Reg idx, uint8_t scale_pow2, int32_t disp, int32_t imm) {
+    EmitRex(false, 0, idx, base);
+    if (imm >= -128 && imm <= 127) {
+        Emit8(0x83);
+        EmitMemIndexedScale(5, base, idx, scale_pow2, disp);
+        Emit8(static_cast<uint8_t>(imm));
+    } else {
+        Emit8(0x81);
+        EmitMemIndexedScale(5, base, idx, scale_pow2, disp);
+        Emit32(static_cast<uint32_t>(imm));
+    }
+}
+
 void X64Emitter::Lea(Reg dst, Reg base, int32_t disp, bool is64) {
     GprWrite write{*this, dst};
     EmitRex(is64, dst, 0, base);
@@ -559,12 +638,14 @@ void X64Emitter::LoadIndexed8Sx64(Reg dst, Reg base, Reg idx, int32_t disp) {
 }
 
 void X64Emitter::Bswap(Reg dst, bool is64) {
+    GprWrite write{*this, dst};
     EmitRex(is64, 0, 0, dst);
     Emit8(0x0F);
     Emit8(static_cast<uint8_t>(0xC8u + (dst & 7u)));
 }
 
 void X64Emitter::Lzcnt(Reg dst, Reg src, bool is64) {
+    GprWrite write{*this, dst};
     Emit8(0xF3);
     EmitRex(is64, dst, 0, src);
     Emit8(0x0F); Emit8(0xBD);
@@ -650,6 +731,7 @@ void X64Emitter::Push(Reg r) {
 }
 
 void X64Emitter::Pop(Reg r) {
+    GprWrite write{*this, r};
     if (r >= 8) Emit8(0x41);
     Emit8(static_cast<uint8_t>(0x58u + (r & 7u)));
 }
@@ -743,6 +825,16 @@ void X64Emitter::Pause() { Emit8(0xF3); Emit8(0x90); }
 // which serializes the pipeline on AMD Zen 2). Only used at standalone A64 DMB/DSB/STLR sites.
 void X64Emitter::Mfence() { Emit8(0xF0); Emit8(0x80); Emit8(0x0C); Emit8(0x24); Emit8(0x00); }
 void X64Emitter::Nop() { Emit8(0x90); }
+void X64Emitter::Stmxcsr(Reg base, int32_t disp) {
+    EmitRex(false, 0, 0, base);
+    Emit8(0x0F); Emit8(0xAE);
+    EmitMemBaseDisp(3, base, disp);
+}
+void X64Emitter::Ldmxcsr(Reg base, int32_t disp) {
+    EmitRex(false, 0, 0, base);
+    Emit8(0x0F); Emit8(0xAE);
+    EmitMemBaseDisp(2, base, disp);
+}
 
 // --- SSE / NEON ---
 
@@ -881,6 +973,7 @@ void X64Emitter::Pmovsxbw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0
 void X64Emitter::Pmovsxwd(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x23); EmitModRM(3, dst, src); }
 void X64Emitter::Pmovsxdq(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x25); EmitModRM(3, dst, src); }
 void X64Emitter::Crc32(Reg dst, Reg src, uint32_t size_bytes) {
+    GprWrite write{*this, dst};
     if (size_bytes == 2u) Emit8(0x66);
     Emit8(0xF2);
     if (size_bytes == 8u) {
@@ -894,6 +987,9 @@ void X64Emitter::Crc32(Reg dst, Reg src, uint32_t size_bytes) {
 }
 void X64Emitter::Palignr(Xmm dst, Xmm src, uint8_t imm8) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x3A); Emit8(0x0F); EmitModRM(3, dst, src); Emit8(imm8); }
 void X64Emitter::Pshufb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x00); EmitModRM(3, dst, src); }
+void X64Emitter::Phaddw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x01); EmitModRM(3, dst, src); }
+void X64Emitter::Phaddd(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x02); EmitModRM(3, dst, src); }
+void X64Emitter::Pmulhrsw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x38); Emit8(0x0B); EmitModRM(3, dst, src); }
 void X64Emitter::Paddusb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xDC); EmitModRM(3, dst, src); }
 void X64Emitter::Paddusw(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xDD); EmitModRM(3, dst, src); }
 void X64Emitter::Paddsb(Xmm dst, Xmm src) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xEC); EmitModRM(3, dst, src); }
@@ -987,13 +1083,16 @@ void X64Emitter::Roundss(Xmm dst, Xmm src, uint8_t mode) { Emit8(0x66); EmitRex(
 void X64Emitter::Roundsd(Xmm dst, Xmm src, uint8_t mode) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x3A); Emit8(0x0B); EmitModRM(3, dst, src); Emit8(mode); }
 void X64Emitter::Ucomiss(Xmm lhs, Xmm rhs) { EmitRex(false, lhs, 0, rhs); Emit8(0x0F); Emit8(0x2E); EmitModRM(3, lhs, rhs); }
 void X64Emitter::Ucomisd(Xmm lhs, Xmm rhs) { Emit8(0x66); EmitRex(false, lhs, 0, rhs); Emit8(0x0F); Emit8(0x2E); EmitModRM(3, lhs, rhs); }
+void X64Emitter::Comiss(Xmm lhs, Xmm rhs) { EmitRex(false, lhs, 0, rhs); Emit8(0x0F); Emit8(0x2F); EmitModRM(3, lhs, rhs); }
+void X64Emitter::Comisd(Xmm lhs, Xmm rhs) { Emit8(0x66); EmitRex(false, lhs, 0, rhs); Emit8(0x0F); Emit8(0x2F); EmitModRM(3, lhs, rhs); }
 void X64Emitter::Cvtsi2ss(Xmm dst, Reg src, bool is64) { Emit8(0xF3); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x2A); EmitModRM(3, dst, src); }
 void X64Emitter::Cvtsi2sd(Xmm dst, Reg src, bool is64) { Emit8(0xF2); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x2A); EmitModRM(3, dst, src); }
-void X64Emitter::Cvttss2si(Reg dst, Xmm src, bool is64) { Emit8(0xF3); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x2C); EmitModRM(3, dst, src); }
-void X64Emitter::Cvttsd2si(Reg dst, Xmm src, bool is64) { Emit8(0xF2); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x2C); EmitModRM(3, dst, src); }
-void X64Emitter::MovGprToXmm(Xmm dst, Reg src, bool is64) { Emit8(0x66); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x6E); EmitModRM(3, dst, src); }
-void X64Emitter::MovXmmToGpr(Reg dst, Xmm src, bool is64) { Emit8(0x66); EmitRex(is64, src, 0, dst); Emit8(0x0F); Emit8(0x7E); EmitModRM(3, src, dst); }
-void X64Emitter::Movmskps(Reg dst, Xmm src) { EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x50); EmitModRM(3, dst, src); }
+void X64Emitter::Cvttss2si(Reg dst, Xmm src, bool is64) { GprWrite write{*this, dst}; Emit8(0xF3); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x2C); EmitModRM(3, dst, src); }
+void X64Emitter::Cvttsd2si(Reg dst, Xmm src, bool is64) { GprWrite write{*this, dst}; Emit8(0xF2); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x2C); EmitModRM(3, dst, src); }
+void X64Emitter::MovGprToXmm(Xmm dst, Reg src, bool is64) { KeepCopies keep{*this}; Emit8(0x66); EmitRex(is64, dst, 0, src); Emit8(0x0F); Emit8(0x6E); EmitModRM(3, dst, src); }
+void X64Emitter::MovXmmToGpr(Reg dst, Xmm src, bool is64) { GprWrite write{*this, dst}; Emit8(0x66); EmitRex(is64, src, 0, dst); Emit8(0x0F); Emit8(0x7E); EmitModRM(3, src, dst); }
+void X64Emitter::Movmskps(Reg dst, Xmm src) { GprWrite write{*this, dst}; EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x50); EmitModRM(3, dst, src); }
+void X64Emitter::Pmovmskb(Reg dst, Xmm src) { GprWrite write{*this, dst}; Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0xD7); EmitModRM(3, dst, src); }
 
 static inline uint8_t Vex0F38Rxb(Xmm dst, Xmm src2) {
     return static_cast<uint8_t>(0xE2u ^ ((dst >= 8 ? 0x80u : 0u) | (src2 >= 8 ? 0x20u : 0u)));
@@ -1136,7 +1235,138 @@ void X64Emitter::Vpunpckhqdq(Xmm dst, Xmm src1, Xmm src2) { Emit8(0xC4); Emit8(V
 void X64Emitter::Vshufps(Xmm dst, Xmm src1, Xmm src2, uint8_t imm8) { Emit8(0xC4); Emit8(Vex0FRxb(dst, src2)); Emit8(static_cast<uint8_t>((~src1 & 0xFu) << 3)); Emit8(0xC6); EmitModRM(3, dst, src2); Emit8(imm8); }
 void X64Emitter::Pinsrd(Xmm dst, Reg src, uint8_t lane) { Emit8(0x66); EmitRex(false, dst, 0, src); Emit8(0x0F); Emit8(0x3A); Emit8(0x22); EmitModRM(3, dst, src); Emit8(lane & 3u); }
 void X64Emitter::Pinsrq(Xmm dst, Reg src, uint8_t lane) { Emit8(0x66); EmitRex(true, dst, 0, src); Emit8(0x0F); Emit8(0x3A); Emit8(0x22); EmitModRM(3, dst, src); Emit8(lane & 1u); }
-void X64Emitter::Pextrd(Reg dst, Xmm src, uint8_t lane) { Emit8(0x66); EmitRex(false, src, 0, dst); Emit8(0x0F); Emit8(0x3A); Emit8(0x16); EmitModRM(3, src, dst); Emit8(lane & 3u); }
-void X64Emitter::Pextrq(Reg dst, Xmm src, uint8_t lane) { Emit8(0x66); EmitRex(true, src, 0, dst); Emit8(0x0F); Emit8(0x3A); Emit8(0x16); EmitModRM(3, src, dst); Emit8(lane & 1u); }
+void X64Emitter::Pextrd(Reg dst, Xmm src, uint8_t lane) { GprWrite write{*this, dst}; Emit8(0x66); EmitRex(false, src, 0, dst); Emit8(0x0F); Emit8(0x3A); Emit8(0x16); EmitModRM(3, src, dst); Emit8(lane & 3u); }
+void X64Emitter::Pextrq(Reg dst, Xmm src, uint8_t lane) { GprWrite write{*this, dst}; Emit8(0x66); EmitRex(true, src, 0, dst); Emit8(0x0F); Emit8(0x3A); Emit8(0x16); EmitModRM(3, src, dst); Emit8(lane & 1u); }
+
+void X64Emitter::Vzeroupper() {
+    KeepCopies keep{*this};
+    Emit8(0xC5);
+    Emit8(0xF8);
+    Emit8(0x77);
+}
+
+void X64Emitter::Vmovdqa(Xmm dst, Xmm src) {
+    KeepCopies keep{*this};
+    if (dst == src) return;
+    EmitVex3(1, false, false, 1, dst, 0, 0, src);
+    Emit8(0x6F);
+    EmitModRM(3, dst, src);
+}
+
+void X64Emitter::VmovdquLoad(Xmm dst, Reg base, int32_t disp) {
+    KeepCopies keep{*this};
+    EmitVex3(1, false, false, 2, dst, 0, 0, base);
+    Emit8(0x6F);
+    EmitMemBaseDisp(dst, base, disp);
+}
+
+void X64Emitter::VmovdquStore(Reg base, int32_t disp, Xmm src) {
+    EmitVex3(1, false, false, 2, src, 0, 0, base);
+    Emit8(0x7F);
+    EmitMemBaseDisp(src, base, disp);
+}
+
+void X64Emitter::VmovdquLoadIndexed(Xmm dst, Reg base, Reg idx, int32_t disp) {
+    KeepCopies keep{*this};
+    EmitVex3(1, false, false, 2, dst, 0, idx, base);
+    Emit8(0x6F);
+    EmitMemIndexed(dst, base, idx, disp);
+}
+
+void X64Emitter::VmovdquStoreIndexed(Reg base, Reg idx, int32_t disp, Xmm src) {
+    GuestStore store{*this, base};
+    EmitVex3(1, false, false, 2, src, 0, idx, base);
+    Emit8(0x7F);
+    EmitMemIndexed(src, base, idx, disp);
+}
+
+void X64Emitter::Vpaddb(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xFC); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpaddw(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xFD); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpaddd(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xFE); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpaddq(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xD4); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpsubb(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xF8); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpsubw(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xF9); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpmullw(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, src1, 0, src2); Emit8(0xD5); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpmulld(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(2, false, false, 1, dst, src1, 0, src2); Emit8(0x40); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpshufd(Xmm dst, Xmm src, uint8_t imm8) { KeepCopies keep{*this}; EmitVex3(1, false, false, 1, dst, 0, 0, src); Emit8(0x70); EmitModRM(3, dst, src); Emit8(imm8); }
+
+void X64Emitter::VmovdquLoad256(Xmm dst, Reg base, int32_t disp) {
+    KeepCopies keep{*this};
+    EmitVex3(1, false, true, 2, dst, 0, 0, base);
+    Emit8(0x6F);
+    EmitMemBaseDisp(dst, base, disp);
+}
+
+void X64Emitter::VmovdquStore256(Reg base, int32_t disp, Xmm src) {
+    EmitVex3(1, false, true, 2, src, 0, 0, base);
+    Emit8(0x7F);
+    EmitMemBaseDisp(src, base, disp);
+}
+
+void X64Emitter::VmovdquLoadIndexed256(Xmm dst, Reg base, Reg idx, int32_t disp) {
+    KeepCopies keep{*this};
+    EmitVex3(1, false, true, 2, dst, 0, idx, base);
+    Emit8(0x6F);
+    EmitMemIndexed(dst, base, idx, disp);
+}
+
+void X64Emitter::VmovdquStoreIndexed256(Reg base, Reg idx, int32_t disp, Xmm src) {
+    GuestStore store{*this, base};
+    EmitVex3(1, false, true, 2, src, 0, idx, base);
+    Emit8(0x7F);
+    EmitMemIndexed(src, base, idx, disp);
+}
+
+void X64Emitter::Vinserti128(Xmm dst, Xmm src1, Xmm src2, uint8_t imm8) {
+    KeepCopies keep{*this};
+    EmitVex3(3, false, true, 1, dst, src1, 0, src2);
+    Emit8(0x38);
+    EmitModRM(3, dst, src2);
+    Emit8(imm8 & 1u);
+}
+
+void X64Emitter::Vextracti128(Xmm dst, Xmm src, uint8_t imm8) {
+    KeepCopies keep{*this};
+    EmitVex3(3, false, true, 1, src, 0, 0, dst);
+    Emit8(0x39);
+    EmitModRM(3, src, dst);
+    Emit8(imm8 & 1u);
+}
+
+void X64Emitter::VbroadcastssReg256(Xmm dst, Xmm src) {
+    KeepCopies keep{*this};
+    EmitVex3(2, false, true, 1, dst, 0, 0, src);
+    Emit8(0x18);
+    EmitModRM(3, dst, src);
+}
+
+void X64Emitter::Vaddps256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 0, dst, src1, 0, src2); Emit8(0x58); EmitModRM(3, dst, src2); }
+void X64Emitter::Vsubps256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 0, dst, src1, 0, src2); Emit8(0x5C); EmitModRM(3, dst, src2); }
+void X64Emitter::Vmulps256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 0, dst, src1, 0, src2); Emit8(0x59); EmitModRM(3, dst, src2); }
+void X64Emitter::Vdivps256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 0, dst, src1, 0, src2); Emit8(0x5E); EmitModRM(3, dst, src2); }
+void X64Emitter::Vfmadd231ps256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(2, false, true, 1, dst, src1, 0, src2); Emit8(0xB8); EmitModRM(3, dst, src2); }
+void X64Emitter::Vfnmadd231ps256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(2, false, true, 1, dst, src1, 0, src2); Emit8(0xBC); EmitModRM(3, dst, src2); }
+
+void X64Emitter::Vaddpd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0x58); EmitModRM(3, dst, src2); }
+void X64Emitter::Vsubpd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0x5C); EmitModRM(3, dst, src2); }
+void X64Emitter::Vmulpd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0x59); EmitModRM(3, dst, src2); }
+void X64Emitter::Vdivpd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0x5E); EmitModRM(3, dst, src2); }
+void X64Emitter::Vfmadd231pd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(2, true, true, 1, dst, src1, 0, src2); Emit8(0xB8); EmitModRM(3, dst, src2); }
+void X64Emitter::Vfnmadd231pd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(2, true, true, 1, dst, src1, 0, src2); Emit8(0xBC); EmitModRM(3, dst, src2); }
+
+void X64Emitter::Vpaddb256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xFC); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpaddw256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xFD); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpaddd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xFE); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpaddq256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xD4); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpsubb256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xF8); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpsubw256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xF9); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpsubd256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xFA); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpsubq256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xFB); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpand256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xDB); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpandn256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xDF); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpor256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xEB); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpxor256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xEF); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpmullw256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(1, false, true, 1, dst, src1, 0, src2); Emit8(0xD5); EmitModRM(3, dst, src2); }
+void X64Emitter::Vpmulld256(Xmm dst, Xmm src1, Xmm src2) { KeepCopies keep{*this}; EmitVex3(2, false, true, 1, dst, src1, 0, src2); Emit8(0x40); EmitModRM(3, dst, src2); }
 
 } // namespace mariachii::cpu

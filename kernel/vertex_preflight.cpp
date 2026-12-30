@@ -15,11 +15,15 @@ VertexPreflight::PassFmtCache VertexPreflight::DescribePass(
     pc.is_depth_only = (!fp.HasAnyColorRt() && fp.zeta_va != 0);
     pc.is_swap = (fp.rt_va == swap);
     pc.rt_cnt = pc.is_depth_only ? 0u : static_cast<uint8_t>(fp.rt_count >= 1u && fp.rt_count <= 8u ? fp.rt_count : 1u);
+    pc.msaa_samples = (fp.msaa_samples == 2u || fp.msaa_samples == 4u || fp.msaa_samples == 8u) ? fp.msaa_samples : 1u;
     pc.dfmt = recorder.ResolvePassDepthFormat(fp);
     uint64_t sig = ((static_cast<uint64_t>(pc.rt_cnt) << 56) |
                     (pc.is_swap ? (1ull << 62) : 0ull) |
                     (pc.is_depth_only ? (1ull << 61) : 0ull)) ^
                    (static_cast<uint64_t>(pc.dfmt) * 0x9e3779b97f4a7c15ull);
+    if (pc.msaa_samples > 1u) {
+        sig ^= static_cast<uint64_t>(pc.msaa_samples) * 0x4D5341419E3779B9ull;
+    }
     for (uint32_t r = 0; r < pc.rt_cnt && r < 8u; ++r) {
         const uint64_t rva = (r == 0 && fp.rt_vas[0] == 0) ? fp.rt_va : fp.rt_vas[r];
         pc.att[r] = (rva == 0ull) ? VK_FORMAT_UNDEFINED : recorder.ResolvePassRtFormat(fp, r, rva == swap);
@@ -45,6 +49,16 @@ void IpcHle::ValidateIndices(uint32_t, uint32_t, uint32_t wid, void* u) {
         if (first >= queue.count) return;
         const auto end = std::min(first + chunk, queue.count);
         for (auto i = first; i < end; ++i) {
+            if (i + 2u < end) {
+                const auto& b2 = queue.slots[queue.work[i + 2u]].bounds;
+                __builtin_prefetch(&b2, 1, 1);
+                if (b2.count > 0u && ctx.fastmem != nullptr) {
+                    const uint8_t* p2 = ctx.fastmem + b2.address;
+                    __builtin_prefetch(p2, 0, 1);
+                    __builtin_prefetch(p2 + static_cast<size_t>(b2.count / 2u) * b2.width, 0, 1);
+                    __builtin_prefetch(p2 + static_cast<size_t>(b2.count - 1u) * b2.width, 0, 1);
+                }
+            }
             const auto id = queue.work[i];
             const auto& b = queue.slots[id].bounds;
             const bool hit = queue.Validate(id, ctx.fastmem + b.address, ctx.sequence, ctx.mapping, clean);
@@ -72,7 +86,7 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
     const bool eds3_cmask = (eds3_mask & gpu::VkContext::kEds3ColorWriteMask) != 0u;
     const bool eds3_dclamp = (eds3_mask & gpu::VkContext::kEds3DepthClamp) != 0u;
     const bool eds3_a2c = (eds3_mask & gpu::VkContext::kEds3AlphaToCoverage) != 0u;
-    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u);
+    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u) | 0x08000000u;
     auto topo_class_key = [](uint32_t t) -> uint32_t {
         if (t == 0u) return 0xFu;
         if (t == 1u || t == 3u || t == 10u || t == 11u) return 0xEu;
@@ -265,8 +279,8 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             const uint32_t ib_esz = (dr.ib_format == 2u) ? 4u : ((dr.ib_format == 0u) ? 1u : 2u);
             const uint64_t ib_end_bytes = (static_cast<uint64_t>(dr.ib_first) + d.vertex_count) * ib_esz;
             ib_in_span = (m != 0 && ib_end_bytes <= dummy_c);
-            if (d.vertex_count > 0 &&
-                (d.vertex_count <= 65536u || (ib_in_span && d.vertex_count <= 2097152u)) &&
+            if (d.vertex_count > 0 && ib_in_span &&
+                d.vertex_count <= 2097152u &&
                 ib_cpu >= 0x100000ull && ib_end_bytes <= 0x4000000000ull &&
                 ib_cpu <= 0x4000000000ull - ib_end_bytes) {
                 const auto cpu = ib_cpu + static_cast<uint64_t>(dr.ib_first) * ib_esz;
@@ -300,6 +314,47 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                 }
                 const uint64_t bv = dr.base_vertex > 0 ? static_cast<uint64_t>(dr.base_vertex) : 0ull;
                 mv = bv + static_cast<uint64_t>(mx) + 1ull;
+            } else if (!Early && !ib_in_span && d.vertex_count > 0 && d.vertex_count <= 65536u &&
+                       ib_cpu >= 0x100000ull && ib_end_bytes <= 0x4000000000ull &&
+                       ctx->fastmem != nullptr) {
+                uint8_t sbuf[4096];
+                const uint64_t ib_base_gva = dr.ib_gpu_va + static_cast<uint64_t>(dr.ib_first) * ib_esz;
+                const uint64_t total_b = static_cast<uint64_t>(d.vertex_count) * ib_esz;
+                uint64_t off_b = 0;
+                uint32_t mn = UINT32_MAX;
+                uint32_t mx = 0;
+                while (off_b < total_b) {
+                    const uint64_t want = std::min<uint64_t>(sizeof(sbuf), total_b - off_b);
+                    const uint64_t aligned = (want / ib_esz) * ib_esz;
+                    if (aligned == 0) break;
+                    uint64_t cg = 0;
+                    const uint64_t ccpu = ctx->ipc->TranslateGpuVaSpanTS(ib_base_gva + off_b, &cg, tlb_lane);
+                    if (ccpu < 0x100000ull || ccpu >= 0x4000000000ull || cg < ib_esz) {
+                        const uint64_t page_rem = 0x1000ull - ((ib_base_gva + off_b) & 0xFFFull);
+                        const uint64_t skip = std::min<uint64_t>(total_b - off_b, ((page_rem + ib_esz - 1ull) / ib_esz) * ib_esz);
+                        off_b += skip;
+                        continue;
+                    }
+                    const uint64_t take = std::min<uint64_t>(
+                        aligned, (std::min<uint64_t>(cg, 0x4000000000ull - ccpu) / ib_esz) * ib_esz);
+                    std::memcpy(sbuf, ctx->fastmem + ccpu, static_cast<size_t>(take));
+                    const uint32_t nidx = static_cast<uint32_t>(take / ib_esz);
+                    for (uint32_t k = 0; k < nidx; ++k) {
+                        uint32_t idx = 0;
+                        if (ib_esz == 4u) std::memcpy(&idx, sbuf + k * 4u, 4);
+                        else if (ib_esz == 2u) { uint16_t v = 0; std::memcpy(&v, sbuf + k * 2u, 2); idx = v; }
+                        else idx = sbuf[k];
+                        if (idx < mn) mn = idx;
+                        if (idx > mx) mx = idx;
+                    }
+                    off_b += take;
+                }
+                if (mn <= mx) {
+                    ib_mn = mn;
+                    ib_has_minmax = true;
+                    const uint64_t bv = dr.base_vertex > 0 ? static_cast<uint64_t>(dr.base_vertex) : 0ull;
+                    mv = bv + static_cast<uint64_t>(mx) + 1ull;
+                }
             }
             if (dr.ib_format != 0u && ib_cpu >= 0x100000ull && ib_cpu < 0x4000000000ull) {
                 const uint32_t isz = (dr.ib_format == 2u) ? 4u : 2u;
@@ -309,9 +364,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                     // Skipping vtx_ring_ upload here avoids 90+ MiB/frame of redundant overlapping slices.
                     ib_cpu_off = 0;
                     ib_bytes = 0;
-                } else if (d.vertex_count > 0u) {
+                } else if (d.vertex_count > 0u && ib_in_span) {
                     uint64_t ib = static_cast<uint64_t>(d.vertex_count) * isz;
-                    const uint64_t ib_cap = ib_in_span ? (8ull * 1024ull * 1024ull) : 262144ull;
+                    const uint64_t ib_cap = 8ull * 1024ull * 1024ull;
                     if (ib > ib_cap) {
                         static std::atomic<uint32_t> s_ib_clamp_log{0};
                         if (!Early && s_ib_clamp_log.fetch_add(1, std::memory_order_relaxed) < 8u) {
@@ -421,49 +476,20 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                 }
             }
             if (cpu_va >= 0x100000ull && cpu_va < 0x4000000000ull) {
-                uint64_t elem_cnt = mv - bias_elems;
                 const uint32_t vblim = dr.has_vb_limits ? dr.vb_limit_bytes[s] : 0u;
-                const uint64_t bias_bytes = bias_elems * st.vb_stride[s];
-                const uint64_t vblim_eff = (vblim > bias_bytes) ? (static_cast<uint64_t>(vblim) - bias_bytes) : 0ull;
-                if (is_inst) {
-                    uint64_t inst_cnt = static_cast<uint64_t>(d.first_instance) + d.instance_count;
-                    if (dr.indirect_gpu_va != 0 && vblim == 0u) {
-                        const uint64_t min_ind_inst = static_cast<uint64_t>(d.first_instance) + 2048ull;
-                        if (min_ind_inst > inst_cnt) inst_cnt = min_ind_inst;
-                    }
-                    if (inst_cnt > elem_cnt) elem_cnt = inst_cnt;
-                }
-                uint64_t vbytes = 0ull;
-                if (st.vb_stride[s] == 0u) {
-                    vbytes = gpu::tegra::ZeroStrideStreamBytes(st.vtx_attrib_regs, s, gpu::kMaxVtxAttribs);
-                    if (vblim_eff > 0u && vbytes > vblim_eff) vbytes = vblim_eff;
-                } else {
-                    vbytes = static_cast<uint64_t>(st.vb_stride[s]) * elem_cnt;
-                    if (dr.indirect_gpu_va != 0) {
-                        if (vblim > 0u) {
-                            // Maxwell3D VB limit is the exact hardware bound for GPU-indirect draws;
-                            // never let stale CPU-side indirect params inflate vbytes past vblim_eff!
-                            vbytes = vblim_eff;
-                        } else {
-                            if (d.vertex_count == 0) vbytes = 0ull;
-                            if (!is_inst && vbytes < 65536ull) vbytes = 65536ull;
-                            if (is_inst && vbytes > 262144ull) vbytes = 262144ull;
-                        }
-                    } else {
-                        if (vblim > 0u && vbytes > vblim_eff) {
-                            vbytes = vblim_eff;
-                        }
-                        if (vbytes == 0) {
-                            vbytes = st.vb_stride[s] * 64ull;
-                        }
-                    }
-                }
+                const uint64_t zero_bytes = (st.vb_stride[s] == 0u)
+                                                ? gpu::tegra::ZeroStrideStreamBytes(st.vtx_attrib_regs, s, gpu::kMaxVtxAttribs)
+                                                : 0ull;
+                uint64_t vbytes = gpu::ComputeStreamUploadBytes(
+                    st.vb_stride[s], is_inst, st.vb_divisor[s],
+                    d.first_instance, d.instance_count, mv, bias_elems,
+                    d.vertex_count, dr.indirect_gpu_va != 0, vblim, zero_bytes);
                 if (vbytes > 33554432ull) {
                     static std::atomic<uint32_t> s_vb_clamp_log{0};
                     if (s_vb_clamp_log.fetch_add(1, std::memory_order_relaxed) < 8u) {
-                        platform::Log("vtx_ring: VB clamped %llu -> 33554432 (s=%u stride=%u elem=%llu)",
+                        platform::Log("vtx_ring: VB clamped %llu -> 33554432 (s=%u stride=%u vcount=%u icount=%u)",
                                       static_cast<unsigned long long>(vbytes), s, st.vb_stride[s],
-                                      static_cast<unsigned long long>(elem_cnt));
+                                      d.vertex_count, d.instance_count);
                     }
                     vbytes = 33554432ull;
                 }
@@ -509,6 +535,12 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                         vbytes = blk_sz;
                         sub_off16 = static_cast<uint16_t>(sub_off);
                     }
+                }
+                if (!is_split && ctx->allow_gw_vb_skip && vbytes > 0ull && vbytes <= 0xFFFFFFFFull &&
+                    (dr.vb_snap == nullptr || (dr.vb_snap->vb_mask & (1u << s)) == 0u) &&
+                    ctx->ipc->recorder_->IsActiveGpuWrittenVbRange(vgva, static_cast<uint32_t>(vbytes))) {
+                    ctx->ipc->recorder_->NoteSkippedGwVbThisFrame();
+                    continue;
                 }
                 ctx->out[di].vb_cpu[s] = cpu_va;
                 ctx->out[di].vb_bytes[s] = static_cast<uint32_t>(vbytes);

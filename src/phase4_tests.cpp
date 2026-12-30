@@ -592,8 +592,8 @@ void OnLxTraceMmePresent(uint32_t /*idx*/, const gpu::Stage1FrontEnd& front, voi
 
 bool RunRealLxTraceMmeTest(gpu::VkContext& ctx) {
     const char* candidates[] = {
-        "/data/lichii-new/trace/trace-1795284997.lxtrace",
-        "/data/lichii-new/trace/trace-1795288062.lxtrace",
+        "/data/mariachii/trace/trace-1795284997.lxtrace",
+        "/data/mariachii/trace/trace-1795288062.lxtrace",
     };
 
     gpu::Stage1FrontEnd front;
@@ -749,7 +749,7 @@ bool RunRealLxTraceMmeTest(gpu::VkContext& ctx) {
         return ok;
     }
 
-    platform::Log("phase4c_lxtrace_mme64: SKIP | no /data/lichii-new/trace/*.lxtrace present");
+    platform::Log("phase4c_lxtrace_mme64: SKIP | no /data/mariachii/trace/*.lxtrace present");
     return true;
 }
 

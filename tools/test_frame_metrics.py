@@ -236,6 +236,12 @@ int main() {
         log = "\n".join(lines)
         first, last, info = fm.motion_range(rows, log)
         self.assertEqual(info["seconds"], 8)
+        player = log.replace("pad btn=", "pad p1 btn=")
+        self.assertEqual(fm.motion_range(rows, player), (first, last, info))
+        with self.assertRaises(ValueError):
+            fm.motion_range(rows, player.replace("p1", "p2", 1))
+        with self.assertRaises(ValueError):
+            fm.motion_range(rows, player + "\n" + lines[0].replace("pad ", "pad p2 "))
         self.assertGreaterEqual(rows[first - 2]["Request"], info["start_ns"])
         self.assertLessEqual(rows[last - 1]["FlipShownNs"], info["neutral_ns"])
         self.assertGreater(rows[last]["FlipShownNs"], info["neutral_ns"])

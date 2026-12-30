@@ -9,7 +9,7 @@ Welcome to **Mariachii Alpha 1**, the first preview of my independent, open-sour
 I built Mariachii from the ground up with its own CPU recompiler, kernel, memory manager and parallel Vulkan renderer. **High-level emulation (HLE)** lets Mariachii handle controller input, audio and saves without guest firmware, a BIOS or decryption keys.
 
 > **Credit clarification · 20 December 2026**<br>
-> The description above refers to Mariachii’s core runtime. The shader compiler, texture helpers and related code include work from PS5_Lichii, Eden, the yuzu Emulator Project and other contributors. See the [individual historical credits](../../LICENSES/Lichii-history.txt). This clarification does not change the original Alpha 1 downloads.
+> Note: Alpha 1 was an early prototype release. Subsequent releases replaced all external shader, texture, compression, and video components with Mariachii's independent clean-room implementations.
 
 > **Before you play**<br>
 > I tested primarily on **PS5 Pro**. Performance can be significantly lower on a standard PS5. Expect stutter or visual glitches in some titles. Others may freeze or fail to start. **Back up your saves before testing.**

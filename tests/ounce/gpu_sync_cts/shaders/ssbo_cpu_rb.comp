@@ -8,6 +8,7 @@ layout(std430, set = 0, binding = 0) buffer CpuReadbackBuf {
     uvec4 g1;
     uvec4 g2;
     uvec4 g3;
+    uint dense[];
 } rb;
 
 layout(push_constant) uniform RbPush {
@@ -16,6 +17,13 @@ layout(push_constant) uniform RbPush {
 } pc;
 
 void main() {
+    if (pc.frame_idx == 0xffffffffu) {
+        for (uint j = 0; j < 16; ++j) {
+            uint i = gl_GlobalInvocationID.x*16u + j;
+            rb.dense[i] = (i*73u + pc.salt) | 1u;
+        }
+        return;
+    }
     uint f1 = pc.frame_idx + 1u;
     uint hi = f1 * 65536u;
     rb.g0 = uvec4(0x53594E43u, f1, f1 * 17u + pc.salt, floatBitsToUint(0.125f * float(f1)));

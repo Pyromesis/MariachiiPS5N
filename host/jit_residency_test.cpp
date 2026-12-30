@@ -66,6 +66,46 @@ int main() {
         CHECK(jit->ReclaimColdCacheNow() == used);
         CHECK(jit->GetStats().code_bytes == prefix);
     }
+    // Exceed the bounded patch list for two distant destinations. Late
+    // branches must still hit the dispatch table and preserve their PCs.
+    constexpr size_t target = bytes / 8, sources = 256;
+    for (unsigned epoch = 0; epoch < 2; ++epoch) {
+        for (size_t i = 0; i < 2; ++i) {
+            code[target + i * stride] = (i ^ epoch) ? 0x91000800u : 0x91000400u;
+            code[target + i * stride + 1] = svc;
+        }
+        for (size_t i = 0; i < sources; ++i) {
+            const size_t delta = target + (i % 2) * stride - i * stride;
+            code[i * stride] = 0x14000000u | static_cast<uint32_t>(delta);
+            CHECK(jit->GetOrCompile(base + i * stride * 4));
+        }
+        for (size_t n = 0; n < sources; ++n) {
+            const size_t i = sources - n - 1;
+            CpuState st{};
+            jit->InitState(st, 0, base + i * stride * 4, base + bytes);
+            st.x[0] = i;
+            CHECK(jit->RunUntilHalt(st) == HaltReason::Svc);
+            CHECK(st.x[0] == i + 1 + ((i % 2) ^ epoch));
+            CHECK(st.pc == base + (target + (i % 2) * stride + 2) * 4);
+        }
+        volatile uint32_t preempt = 1;
+        jit->SetCorePreempt(0, true);
+        for (size_t i = sources; i < sources + 32; ++i) {
+            auto* p = code + i * stride;
+            p[0] = 0x91000400u; // add x0, x0, #1
+            p[1] = 0xf1000421u; // subs x1, x1, #1
+            p[2] = 0x54ffffc1u; // b.ne -8
+            p[3] = svc;
+            CpuState st{};
+            const auto pc = base + i * stride * 4;
+            jit->InitState(st, 0, pc, base + bytes);
+            st.preempt_ptr = &preempt;
+            st.x[1] = 5;
+            CHECK(jit->RunUntilHalt(st) == HaltReason::SliceDone && st.pc == pc);
+        }
+        jit->SetCorePreempt(0, false);
+        CHECK(jit->ReclaimColdCacheNow() && jit->GetStats().code_bytes == prefix);
+    }
     jit->Shutdown();
     CHECK(munmap(code, bytes) == 0);
     return 0;

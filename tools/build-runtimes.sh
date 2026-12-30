@@ -22,8 +22,24 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 src="$root/sources"
 work="$root/build/runtimes"
-export PS5_PAYLOAD_SDK="$src/PS5_Lichii/.deps/native/ps5-payload-sdk"
+export PS5_PAYLOAD_SDK="${PS5_PAYLOAD_SDK:-$root/build/deps/native/ps5-payload-sdk}"
 jobs=${JOBS:-4}
+if [[ ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+    echo "build-runtimes.sh: JOBS must be a positive integer (got '$jobs')" >&2
+    exit 2
+fi
+for tool in clang llvm-ar ninja; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "build-runtimes.sh: missing required host tool '$tool'" >&2
+        exit 2
+    fi
+done
+for req_dir in "$src/llvm-project-18.1.8.src/runtimes" "$src/llvm-project-23.1.5.src/compiler-rt/lib/builtins"; do
+    if [[ ! -d "$req_dir" ]]; then
+        echo "build-runtimes.sh: missing LLVM source directory $req_dir" >&2
+        exit 2
+    fi
+done
 if [[ ! -x $PS5_PAYLOAD_SDK/bin/prospero-cmake ]]; then
     echo "Run tools/prepare-source.sh in the extracted source archive first." >&2
     exit 2

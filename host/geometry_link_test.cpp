@@ -8,11 +8,10 @@
 #include <string>
 
 using namespace mariachii::shader::geometry;
-using Shader::IR::Attribute;
 
 int main() {
-    Shader::VaryingState vs{}, gs{};
-    Shader::Info geometry{}, fragment{};
+    VaryingState vs{}, gs{};
+    StageInfo geometry{}, fragment{};
     for (uint32_t i = 0; i < 32; ++i) {
         vs.Set(Attribute::Generic0X + 4 * i);
         gs.Set(Attribute::Generic0X + 4 * i);
@@ -81,5 +80,11 @@ int main() {
     if (!tools.Validate(code) || code != reference) return 3;
     Prune(gs, nullptr);
     if (GenericMask(&gs) || !gs[Attribute::PositionX]) return 4;
+    VaryingState legacy_vs{};
+    legacy_vs.Set(Attribute::Generic0X + 4 * 7);
+    StageInfo legacy_consumer{};
+    legacy_consumer.loads.Set(Attribute::LegacyFlag);
+    Prune(legacy_vs, &legacy_consumer);
+    if (GenericMask(&legacy_vs) != (1u << 7)) return 5;
     return 0;
 }

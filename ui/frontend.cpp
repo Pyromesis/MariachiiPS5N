@@ -13,12 +13,17 @@
 #include "ui/menu_audio.h"
 #include "platform/ps5/log.h"
 #include "platform/ps5/pad_state.h"
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+#include "src/tester_startup.h"
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <pthread.h>
 #include <unistd.h>
 
 
@@ -31,6 +36,52 @@ constexpr const char* kModeFile = "/data/mariachii/frontend_test.flag";
 constexpr const char* kPreviewPath = nullptr;
 #else
 constexpr const char* kPreviewPath = "/data/mariachii/ui_preview.ppm";
+#endif
+
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+std::atomic<bool> g_tester_gate_passed{false};
+
+struct TesterGateWorkerCtx {
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    TesterGateModel model{};
+    std::atomic<bool> done{false};
+};
+
+void* TesterGateWorkerEntry(void* arg) {
+    auto* ctx = static_cast<TesterGateWorkerCtx*>(arg);
+    platform::tester::TesterConfig tcfg;
+    if (!platform::tester::LoadTesterConfig(platform::tester::kDefaultConfigPath, &tcfg) || !tcfg.valid) {
+        pthread_mutex_lock(&ctx->mtx);
+        ctx->model.ApplyMissingConfig(platform::tester::kDefaultConfigPath);
+        pthread_mutex_unlock(&ctx->mtx);
+        ctx->done.store(true, std::memory_order_release);
+        return nullptr;
+    }
+
+    const platform::tester::TesterStartup startup;
+    const auto hres = startup.Check(tcfg);
+    const auto st = hres.status;
+    pthread_mutex_lock(&ctx->mtx);
+    ctx->model.ApplyHandshake(hres, /*auto_advance_ok=*/true);
+    const bool need_crash_upload = (st == platform::tester::HandshakeStatus::Ok && hres.pending_crashes_found > 0u);
+    pthread_mutex_unlock(&ctx->mtx);
+
+    if (need_crash_upload) {
+        auto on_prog = [](void* user, uint32_t done, uint32_t total) {
+            auto* c = static_cast<TesterGateWorkerCtx*>(user);
+            pthread_mutex_lock(&c->mtx);
+            c->model.UpdateCrashProgress(done, total);
+            pthread_mutex_unlock(&c->mtx);
+        };
+        const auto stats = startup.Recover(tcfg, hres, on_prog, ctx);
+        pthread_mutex_lock(&ctx->mtx);
+        ctx->model.FinishCrashUpload(stats);
+        pthread_mutex_unlock(&ctx->mtx);
+    }
+
+    ctx->done.store(true, std::memory_order_release);
+    return nullptr;
+}
 #endif
 
 LaunchSelection Choose(const TitleEntry& entry, const MariachiiConfig& cfg) {
@@ -627,7 +678,20 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
                                        const char* error, FrontendMode mode, const char* initial_toast,
                                        const LaunchProblem& problem) {
     if (!vk || !ren || !ren->IsReady()) return {};
+    if (!MariachiiConfig::OfflineModeAllowed()) cfg.offline = false;
     ren->ClearDynamicTextures();
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    std::string gate_toast;
+    if (RequiresTesterStartupGate(mode, g_tester_gate_passed.load(std::memory_order_acquire))) {
+        const bool toast = TesterReceipt::UseHomeToast(mode, cfg.NeedsDownloadNotice(), error, initial_toast);
+        if (!RunTesterStartupGate(ren, cfg, toast ? &gate_toast : nullptr)) return {};
+    }
+    const char* effective_toast = (initial_toast && *initial_toast)
+                                      ? initial_toast
+                                      : (gate_toast.empty() ? nullptr : gate_toast.c_str());
+#else
+    const char* effective_toast = initial_toast;
+#endif
     const bool once = mode == FrontendMode::HomeOnce;
     const auto start_page = cfg.start_page;
     GameLibrary library;
@@ -680,7 +744,7 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
     menu.Explain(problem);
     menu.LoadImages(*ren);
     menu.LoadDiary();
-    const bool welcome = !error && !initial_toast && !library.Entries().empty();
+    const bool welcome = !error && !effective_toast && !library.Entries().empty();
     bool intro_pending = welcome && cfg.NeedsDownloadNotice();
     if (welcome && !intro_pending) {
         menu.StartIntro();
@@ -688,7 +752,7 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
     }
     InitPad();
     if (error && *error) menu.Notify(error);
-    else if (initial_toast && *initial_toast) menu.Notify(initial_toast);
+    else if (effective_toast && *effective_toast) menu.Notify(effective_toast);
     else if (!audio_ok && cfg.music) menu.Notify("Music is unavailable");
     const auto start = platform::NowNs();
     uint64_t save_at = 0;
@@ -774,6 +838,161 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
     return result;
 }
 
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+bool MariachiiFrontend::RunTesterStartupGate(UiRenderer* ren, const MariachiiConfig& cfg, std::string* out_toast) {
+    if (out_toast) out_toast->clear();
+    if (g_tester_gate_passed.load(std::memory_order_acquire)) return true;
+    if (!ren || !ren->IsReady()) return false;
+
+    MariachiiFrontend gate_pad;
+    gate_pad.InitPad();
+
+    TesterGateWorkerCtx ctx;
+    pthread_mutexattr_t mattr;
+    pthread_mutexattr_init(&mattr);
+    pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
+    pthread_mutex_init(&ctx.mtx, &mattr);
+    pthread_mutexattr_destroy(&mattr);
+
+    const auto start = platform::NowNs();
+    const auto& colors = kPalettes[cfg.Theme()];
+    unsigned failures = 0;
+    bool passed = false;
+    TesterNotice notice;
+    TesterReceipt receipt;
+    bool announced = false, worker_active = false;
+    pthread_t worker{};
+
+    for (;;) {
+        const uint64_t now = platform::NowNs();
+        const float elapsed = static_cast<float>(now - start) * 1e-9f;
+        const auto input = gate_pad.PollPad(now);
+        if (!announced) {
+            const auto choice = notice.Poll(now, input.held, input.pressed);
+            if (choice == TesterNotice::Choice::Exit) break;
+            if (choice == TesterNotice::Choice::Connect) {
+                announced = true;
+                ctx.model.BeginCheck();
+                worker_active = pthread_create(&worker, nullptr, &TesterGateWorkerEntry, &ctx) == 0;
+                if (!worker_active) ctx.model.ApplyHandshake({});
+            }
+        }
+
+        if (worker_active && ctx.done.load(std::memory_order_acquire)) {
+            pthread_join(worker, nullptr);
+            worker_active = false;
+        }
+
+        TesterGateModel snap;
+        pthread_mutex_lock(&ctx.mtx);
+        snap = ctx.model;
+        pthread_mutex_unlock(&ctx.mtx);
+
+        if (receipt.CanContinue(snap, out_toast != nullptr, now, input.held, input.pressed)) {
+            if (out_toast) *out_toast = snap.initial_toast;
+            g_tester_gate_passed.store(true, std::memory_order_release);
+            platform::tester::TesterConfig pcfg;
+            if (platform::tester::LoadTesterConfig(platform::tester::kDefaultConfigPath, &pcfg) && pcfg.valid) {
+                platform::tester::GlobalTesterClient().StartPresence(pcfg);
+                platform::tester::GlobalTesterClient().UpdatePresence("menu");
+            }
+            passed = true;
+            break;
+        }
+
+        if (snap.IsBlocked() && !worker_active && (input.pressed & PadMap::masks[0])) {
+            pthread_mutex_lock(&ctx.mtx);
+            ctx.model.Retry();
+            snap = ctx.model;
+            pthread_mutex_unlock(&ctx.mtx);
+            ctx.done.store(false, std::memory_order_release);
+            worker_active = (pthread_create(&worker, nullptr, &TesterGateWorkerEntry, &ctx) == 0);
+            if (!worker_active) {
+                pthread_mutex_lock(&ctx.mtx);
+                ctx.model.ApplyHandshake({});
+                pthread_mutex_unlock(&ctx.mtx);
+                ctx.done.store(true, std::memory_order_release);
+            }
+        }
+
+        TesterNotice::DrawCard(*ren, colors);
+        if (!announced) {
+            notice.DrawContents(*ren, colors, now);
+            if (ren->PresentStandaloneFrame()) {
+                notice.Presented(platform::NowNs());
+                failures = 0;
+            } else if (++failures > 12) break;
+            ::usleep(16000);
+            continue;
+        }
+        ren->DrawText(960, 286, "Mariachii  ·  Private testing", 34, Color::Hex(colors.ink), true, TextAlign::Center, 960);
+        {
+            char rev_line[128];
+            std::snprintf(rev_line, sizeof(rev_line), "Build %s  ·  Attempt #%u",
+                          MARIACHII_GIT_REV, snap.attempt);
+            ren->DrawText(960, 336, rev_line, 20, Color::Hex(colors.muted), false, TextAlign::Center, 960);
+        }
+
+        const bool busy = (snap.state == TesterGateState::Checking || snap.state == TesterGateState::CrashUpload);
+        const Color status_color = snap.IsBlocked() ? Color::Hex(0xd93848) : Color::Hex(colors.primary);
+        if (busy) {
+            ren->DrawIcon(UiIcon::Spinner, 960, 446, 76, status_color, Color::Hex(colors.soft), elapsed * 5.0f);
+        } else if (snap.IsBlocked()) {
+            ren->DrawIcon(UiIcon::Cross, 960, 446, 68, Color::Hex(0xfff5f5), status_color);
+        } else if (snap.receipt_warning) {
+            ren->DrawRect(926, 412, 68, 68, 34, Color::Hex(0xffbd52));
+            ren->DrawText(960, 414, "!", 44, Color::Hex(0x462302), true, TextAlign::Center);
+        } else {
+            ren->DrawIcon(UiIcon::Check, 960, 446, 68, Color::Hex(0xf4fff9), Color::Hex(0x16a34a));
+        }
+
+        ren->DrawText(960, 524, snap.status_title.c_str(), 30, Color::Hex(colors.ink), true, TextAlign::Center, 960);
+        ren->DrawText(960, 574, snap.status_detail.c_str(), 22, Color::Hex(colors.muted), false, TextAlign::Center, 940);
+
+        if (!snap.required_rev.empty() && !snap.CanProceed()) {
+            std::string req_msg = "Required revision: " + snap.required_rev;
+            ren->DrawText(960, 622, req_msg.c_str(), 20, status_color, true, TextAlign::Center, 920);
+        }
+
+        if (snap.state == TesterGateState::CrashUpload) {
+            const float prog = snap.CrashProgress01();
+            ren->DrawRect(580, 668, 760, 14, 7, Color::Hex(colors.ink, 0.14f));
+            ren->DrawGradientRect(580, 668, std::max(14.f, prog * 760.f), 14, 7,
+                                  Color::Hex(colors.primary), Color::Hex(colors.secondary), 1);
+            char pbuf[64];
+            std::snprintf(pbuf, sizeof(pbuf), "%u / %u", snap.crashes_done, snap.crashes_total);
+            ren->DrawText(960, 706, pbuf, 19, Color::Hex(colors.muted), true, TextAlign::Center);
+        } else if (snap.IsBlocked() || snap.CanProceed()) {
+            const char* label = snap.IsBlocked() ? "Retry Connection" : Words(cfg.interface_language).proceed;
+            ren->DrawShadow(790, 704, 340, 64, 32, Color::Hex(0x000000, 0.22f), 12);
+            ren->DrawRect(790, 704, 340, 64, 32, Color::Hex(colors.button));
+            ren->DrawIcon(UiIcon::Cross, 842, 736, 28, Color::Hex(0x2268de), Color::Hex(0xffffff));
+            ren->DrawText(878, 720, label, 22, Color::Hex(colors.paper), true, TextAlign::Left, 230);
+        }
+
+        ren->DrawText(960, 843, "This build shares a hashed console ID for key binding, online status, current game, crashes and interruptions.",
+                      19, Color::Hex(colors.muted), false, TextAlign::Center, 1260);
+        ren->DrawText(960, 879, "Send screenshots and replay data from Report Bug. Review attachments before sending.",
+                      19, Color::Hex(colors.muted), false, TextAlign::Center, 1260);
+        if (!ren->PresentStandaloneFrame()) {
+            if (++failures > 12) break;
+            ::usleep(16000);
+            continue;
+        }
+        if (snap.CanProceed()) receipt.Presented(platform::NowNs());
+        failures = 0;
+        ::usleep(16000);
+    }
+
+    if (worker_active) {
+        pthread_join(worker, nullptr);
+    }
+    pthread_mutex_destroy(&ctx.mtx);
+    gate_pad.ShutdownPad();
+    return passed;
+}
+#endif
+
 bool MariachiiFrontend::BackUpAfterPlay(UiRenderer* renderer, const MariachiiConfig& cfg, uint64_t program) {
     const auto profile = cfg.ProfileRoot();
     using Result = SaveStore::Result;
@@ -833,7 +1052,7 @@ void MariachiiFrontend::PresentLoadingFrame(UiRenderer* r, const LaunchSelection
     }
     if (sel.quit_hotkey < 5) {
         const auto hint =
-            std::string(Words(sel.interface_language).return_hint) + " " +
+            std::string(Words(sel.interface_language).quick_hint) + " " +
             MariachiiConfig::QuitShortcut(sel.quit_hotkey, sel.interface_language);
         r->DrawText(960, 885, hint.c_str(), 22, muted, false, TextAlign::Center);
     }

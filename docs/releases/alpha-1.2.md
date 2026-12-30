@@ -59,7 +59,7 @@ Sauvegardez les données de chaque profil avant l’installation. Copiez le doss
 
 Download **Mariachii-Source.tar.gz** beside **PPSA99021.zip** for the matching code and relinking instructions. Mariachii uses [FFmpeg](https://ffmpeg.org/), © 2000–2026 the FFmpeg developers, under the [GNU LGPL v2.1 or later](../../LICENSES/LGPL-2.1.txt). Its source and relinking instructions are included in [Mariachii-Source.tar.gz](https://github.com/mihawk-99/PS5_Mariachii/releases/download/01.000.003/Mariachii-Source.tar.gz).
 
-Mariachii is an independent Switch 2 emulator for PS5 and PS5 Pro. Its high-level emulation provides system services without guest firmware, a BIOS or game decryption keys. The CPU translator, kernel, memory manager, parallel renderer and built-in **PS5_MihawkGen** neural frame generator were built for this project. The shader compiler, texture helpers and related code include work by PS5_Lichii, Eden, the yuzu Emulator Project and other contributors.
+Mariachii is an independent Switch 2 emulator for PS5 and PS5 Pro. Its high-level emulation provides system services without guest firmware, a BIOS or game decryption keys. The CPU translator, kernel, memory manager, parallel renderer and built-in **PS5_MihawkGen** neural frame generator were built for this project. See `NOTICE.md` for full third-party component credits and licensing terms.
 
 The gamepad adapts [PS5 Controller](https://sketchfab.com/3d-models/ps5-controller-b7bb9c5102a04cb0b1966c6d02bad7d6) by [Taohid Animation](https://sketchfab.com/taohidanimation) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), with changes to geometry, materials, markings, articulation and lighting. Mariachii Sans extends Noto Sans Medium under the SIL Open Font License 1.1.
 

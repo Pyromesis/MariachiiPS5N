@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 
 namespace mariachii::gpu {
 
@@ -77,6 +78,7 @@ struct VersionEntry {
     uint32_t cpu_reader_refcnt = 0u;
     uint64_t dirty_subrange_mask = 0ull; // Up to 64 conservative sub-blocks
     GpuMapMeta map_meta{};
+    VisibilityClass own_vis_class = VisibilityClass::CpuReadCandidate;
     VisibilityClass vis_class = VisibilityClass::CpuReadCandidate;
     OwnershipPhase phase = OwnershipPhase::InputConsumed;
     uint8_t flags = kVerNone;
@@ -96,8 +98,8 @@ struct CowSliceRecord {
 // Never duplicates the guest address space or allocates unbounded shadow pools.
 class MemoryVersionTable {
 public:
-    static constexpr uint32_t kMaxEntries = 2048u;
-    static constexpr uint32_t kRangeBuckets = 4096u;
+    static constexpr uint32_t kMaxEntries = 8192u;
+    static constexpr uint32_t kRangeBuckets = 16384u;
     static constexpr uint32_t kMaxCowSlabs = 128u;
     static constexpr uint64_t kDefaultMaxCowBytes = 64ull * 1024ull * 1024ull;
     static constexpr uint64_t kPageShift = 14u; // 16 KiB guest page granule
@@ -115,6 +117,7 @@ public:
         alias_promotions_ = 0u;
         remap_invalidations_ = 0u;
         plan_epoch_ = 1ull;
+        victim_dirty_ = false;
         std::memset(heads_, 0, sizeof(heads_));
         std::memset(physical_, 0, sizeof(physical_));
         std::fill_n(winner_, 2 * kMaxEntries, kNoVictim);
@@ -153,9 +156,12 @@ public:
                               uint32_t ssbo_entry_idx = UINT32_MAX) {
         if (!gva || !size_bytes || gva > UINT64_MAX - size_bytes) return UINT32_MAX;
         const uint64_t gva_end = gva + size_bytes;
+        const uint64_t phys_span = (key.noncontiguous && key.size_bytes > 0u && key.size_bytes < size_bytes)
+                                       ? static_cast<uint64_t>(key.size_bytes)
+                                       : static_cast<uint64_t>(size_bytes);
         const uint64_t phys_lo = key.noncontiguous ? (key.cpu_phys_base & ~kPageMask) : key.cpu_phys_base;
         const uint64_t phys_hi = key.noncontiguous
-                                     ? ((key.cpu_phys_base + size_bytes + kPageMask) & ~kPageMask)
+                                     ? ((key.cpu_phys_base + phys_span + kPageMask) & ~kPageMask)
                                      : (key.cpu_phys_base + size_bytes);
 
         uint32_t idx = FindByGva(gva, size_bytes);
@@ -163,19 +169,23 @@ public:
         if (idx == UINT32_MAX) {
             // Allocate a free slot; evict oldest idle (zero readers) slot if full.
             if (active_count_ == kMaxEntries) {
+                if (victim_dirty_) RebuildVictims();
                 idx = winner_[1];
                 if (idx == kNoVictim) return UINT32_MAX;
                 const auto& old = entries_[idx];
-                IndexPhysical(idx, old.phys_lo, old.phys_hi, false);
-                auto* link = &heads_[Bucket(old.gva_lo, static_cast<uint32_t>(old.gva_hi - old.gva_lo))];
-                while (*link && *link != idx + 1u) link = &next_[*link - 1u];
-                if (*link) *link = next_[idx];
-                ++plan_epoch_;
+                if (old.active) {
+                    IndexPhysical(idx, old.phys_lo, old.phys_hi, false);
+                    auto* link = &heads_[Bucket(old.gva_lo, static_cast<uint32_t>(old.gva_hi - old.gva_lo))];
+                    while (*link && *link != idx + 1u) link = &next_[*link - 1u];
+                    if (*link) *link = next_[idx];
+                    ++plan_epoch_;
+                }
             } else {
                 idx = active_count_++;
             }
             entries_[idx] = {};
             entries_[idx].active = true;
+            entries_[idx].own_vis_class = vis_class;
             entries_[idx].vis_class = vis_class;
             entries_[idx].content_version = 1ull;
             UpdateVictim(idx);
@@ -210,6 +220,7 @@ public:
         e.host_slice_bytes = host_slice_bytes;
         e.ssbo_entry_idx = ssbo_entry_idx;
         e.map_meta = meta;
+        e.own_vis_class = vis_class;
         e.vis_class = vis_class;
         if (key.noncontiguous) {
             e.flags |= kVerAmbiguousFallback;
@@ -220,19 +231,26 @@ public:
             ForPhysicalCandidates(phys_lo, phys_hi, [&](uint32_t i) {
                 if (i == idx) return;
                 auto& other = entries_[i];
+                if (!other.active) return;
                 if (phys_lo < other.phys_hi && other.phys_lo < phys_hi) {
                     e.flags |= kVerAliased;
                     other.flags |= kVerAliased;
-                    // Conservative promotion: if either alias actually requires CPU visibility,
-                    // both must observe strict ordering so no readback/upload races across aliases.
-                    if (e.vis_class == VisibilityClass::CpuVisibleStrict ||
-                        other.vis_class == VisibilityClass::CpuVisibleStrict) {
-                        if (e.vis_class != VisibilityClass::CpuVisibleStrict ||
-                            other.vis_class != VisibilityClass::CpuVisibleStrict) {
+                    // Conservative promotion: if either alias's own class requires CPU visibility,
+                    // both observe strict ordering, while mutual warmup promotions relax cleanly
+                    // once both overlapping entries settle to GpuOnly.
+                    if (e.own_vis_class == VisibilityClass::CpuVisibleStrict) {
+                        if (other.vis_class != VisibilityClass::CpuVisibleStrict) {
+                            ++alias_promotions_;
+                        }
+                        other.vis_class = VisibilityClass::CpuVisibleStrict;
+                        e.flags |= kVerAmbiguousFallback;
+                        other.flags |= kVerAmbiguousFallback;
+                    }
+                    if (other.own_vis_class == VisibilityClass::CpuVisibleStrict) {
+                        if (e.vis_class != VisibilityClass::CpuVisibleStrict) {
                             ++alias_promotions_;
                         }
                         e.vis_class = VisibilityClass::CpuVisibleStrict;
-                        other.vis_class = VisibilityClass::CpuVisibleStrict;
                         e.flags |= kVerAmbiguousFallback;
                         other.flags |= kVerAmbiguousFallback;
                     }
@@ -240,6 +258,32 @@ public:
             });
         }
         return idx;
+    }
+
+    // Unlinks a retired, grown, or absorbed SSBO entry so stale warmup strict entries cannot
+    // falsely alias-promote newer live buffers at the same backing address.
+    bool RemoveEntry(uint32_t idx) {
+        if (idx >= kMaxEntries || !entries_[idx].active) return false;
+        auto& old = entries_[idx];
+        IndexPhysical(idx, old.phys_lo, old.phys_hi, false);
+        if (old.gva_hi > old.gva_lo) {
+            auto* link = &heads_[Bucket(old.gva_lo, static_cast<uint32_t>(old.gva_hi - old.gva_lo))];
+            while (*link && *link != idx + 1u) link = &next_[*link - 1u];
+            if (*link) *link = next_[idx];
+        }
+        next_[idx] = 0u;
+        if (old.retained_slices > 0u || (old.flags & kVerCowActive) != 0u) {
+            old.own_vis_class = VisibilityClass::GpuOnly;
+            old.vis_class = VisibilityClass::GpuOnly;
+            old.phys_lo = old.phys_hi = 0ull;
+            old.gva_lo = old.gva_hi = 0ull;
+            old.flags &= static_cast<uint8_t>(~kVerAliased);
+        } else {
+            old = {};
+            UpdateVictim(idx);
+        }
+        ++plan_epoch_;
+        return true;
     }
 
     // Invalidates all tracked entries whose map_epoch < new_map_epoch (called on unmap/remap).
@@ -291,15 +335,18 @@ public:
     void SetVisibilityFast(uint32_t idx, VisibilityClass vis) {
         if (idx >= kMaxEntries || !entries_[idx].active) return;
         auto& e = entries_[idx];
+        e.own_vis_class = vis;
         if (vis == VisibilityClass::CpuVisibleStrict ||
-            (e.vis_class != VisibilityClass::CpuVisibleStrict && e.vis_class != vis)) {
+            (e.vis_class != vis && (e.vis_class != VisibilityClass::CpuVisibleStrict ||
+                                    (vis == VisibilityClass::GpuOnly && (e.flags & kVerAliased) == 0u)))) {
             e.vis_class = vis;
         }
     }
 
-    void TouchGpuWriterReaderFast(uint32_t idx, uint64_t writer_seq, uint32_t channel_sp,
-                                  uint32_t slot, uint64_t slot_gen) {
-        if (idx >= kMaxEntries || !entries_[idx].active) return;
+    bool TouchGpuWriterReaderFast(uint32_t idx, uint64_t writer_seq, uint32_t channel_sp,
+                                  uint32_t slot, uint64_t slot_gen,
+                                  VisibilityClass* out_vis = nullptr) {
+        if (idx >= kMaxEntries || !entries_[idx].active) return false;
         const uint32_t s = slot & 1u;
         const uint32_t sbit = 1u << s;
         auto& e = entries_[idx];
@@ -318,6 +365,8 @@ public:
         e.phase = OwnershipPhase::InputConsumed;
         if (slot_gen > e.retire_token) e.retire_token = slot_gen;
         UpdateVictim(idx);
+        if (out_vis != nullptr) *out_vis = e.vis_class;
+        return true;
     }
 
     void MarkGpuReader(uint32_t idx, uint32_t slot, uint64_t slot_gen) {
@@ -502,10 +551,21 @@ private:
     // a linear scan in slot order even when a whole frame retires together.
     static_assert((kMaxEntries & (kMaxEntries - 1u)) == 0 && kMaxEntries % 64 == 0);
     static constexpr uint16_t kNoVictim = kMaxEntries;
+    // Defer tournament-tree updates until the table actually fills and needs
+    // eviction, avoiding thousands of 14-level tree walks per frame in steady state.
     void UpdateVictim(uint32_t idx) {
+        if (active_count_ < kMaxEntries || victim_dirty_) {
+            victim_dirty_ = true;
+            return;
+        }
+        UpdateVictimNow(idx);
+    }
+    void UpdateVictimNow(uint32_t idx) {
         const auto& e = entries_[idx];
-        const uint64_t seq = (e.gpu_reader_slot_mask || e.cpu_reader_refcnt || (e.flags & kVerCowActive))
-                                 ? UINT64_MAX : e.last_writer_seq;
+        const uint64_t seq = !e.active
+                                 ? 0ull
+                                 : ((e.gpu_reader_slot_mask || e.cpu_reader_refcnt || (e.flags & kVerCowActive))
+                                        ? UINT64_MAX : e.last_writer_seq);
         if (idle_seq_[idx] == seq) return;
         idle_seq_[idx] = seq;
         uint32_t node = kMaxEntries + idx;
@@ -517,6 +577,27 @@ private:
             winner_[node] = best;
         }
     }
+    void RebuildVictims() {
+        for (uint32_t i = 0u; i < active_count_; ++i) {
+            const auto& e = entries_[i];
+            const uint64_t seq = !e.active
+                                     ? 0ull
+                                     : ((e.gpu_reader_slot_mask || e.cpu_reader_refcnt || (e.flags & kVerCowActive))
+                                            ? UINT64_MAX : e.last_writer_seq);
+            idle_seq_[i] = seq;
+            winner_[kMaxEntries + i] = seq == UINT64_MAX ? kNoVictim : static_cast<uint16_t>(i);
+        }
+        for (uint32_t i = active_count_; i < kMaxEntries; ++i) {
+            idle_seq_[i] = UINT64_MAX;
+            winner_[kMaxEntries + i] = kNoVictim;
+        }
+        for (uint32_t node = kMaxEntries - 1u; node >= 1u; --node) {
+            const uint16_t left = winner_[node * 2u], right = winner_[node * 2u + 1u];
+            winner_[node] = idle_seq_[left] <= idle_seq_[right] ? left : right;
+        }
+        victim_dirty_ = false;
+    }
+    bool victim_dirty_ = false;
     uint64_t idle_seq_[kMaxEntries + 1u]{};
     uint16_t winner_[2 * kMaxEntries]{};
 
@@ -564,7 +645,7 @@ private:
     uint16_t slot_readers_[2][kMaxEntries]{};
     uint32_t slot_reader_cnt_[2]{};
     uint64_t completed_gen_[2]{};
-    VersionEntry entries_[kMaxEntries]{};
+    std::unique_ptr<VersionEntry[]> entries_{new VersionEntry[kMaxEntries]{}};
     CowSliceRecord cow_records_[kMaxCowSlabs]{};
     uint64_t max_cow_bytes_ = kDefaultMaxCowBytes;
     uint32_t max_cow_slabs_ = kMaxCowSlabs;

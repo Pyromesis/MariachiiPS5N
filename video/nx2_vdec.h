@@ -14,6 +14,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef MARIACHII_HOST_BUILD
+namespace mariachii::kernel { class DisplayHandoffTest; }
+#endif
+
 namespace mariachii::video {
 
 struct VdecImageTarget {
@@ -40,6 +44,74 @@ struct VdecOutputInfo {
     bool end = false;
 };
 
+// One clock per guest. Pausing the guest must not age the decoder's PTS,
+// time out EOS, or let another session consume all the history budget.
+class VideoTimeline {
+public:
+    VideoTimeline();
+    ~VideoTimeline();
+    void Pause();
+    void Resume();
+    void NotifyShutdown();
+    int64_t Now();
+    bool Paused() const { return paused_.load(std::memory_order_acquire); }
+    void Wait(const std::atomic<bool>& quit);
+    bool Reserve(size_t bytes);
+    void Release(size_t bytes);
+private:
+    pthread_mutex_t mutex_{};
+    pthread_cond_t changed_ = PTHREAD_COND_INITIALIZER;
+    std::atomic<bool> paused_{false};
+    std::atomic<size_t> bytes_{0};
+    int64_t stopped_at_ = 0, elapsed_ = 0;
+};
+
+struct VideoPacket {
+    std::vector<uint8_t> data;
+    uint64_t pts_us = 0;
+    bool eos = false;
+    uint32_t pictures = 0;
+};
+
+struct VideoPictureRef {
+    uint32_t width = 0, height = 0;
+    uint64_t pts_us = 0, interval_us = 0;
+};
+
+// The completion handed to the client and the fence required before
+// overwriting its image are independent. Stop completes only the former.
+struct VdecAvailableImage {
+    uint32_t id = 0;
+    bool fence_done = false, release = false;
+    uint32_t syncpt = 0, value = 0;
+};
+
+// Unread output pixels already reside in guest memory. Rebuild reference
+// pictures from a complete prefix rather than storing host decoder objects.
+struct VdecCheckpoint {
+    static constexpr size_t kMaxImages = 1024;
+    static constexpr uint32_t kMaxSyncpoints = 288u;
+    static constexpr size_t kMaxConfig = 128u << 10;
+    static constexpr size_t kMaxHistoryBytes = 16u << 20;
+    static constexpr size_t kMaxPackets = 2048;
+    bool configured = false;
+    std::string mime;
+    std::vector<uint8_t> config;
+    uint32_t width = 1280, height = 720, completed = 0, handed = 0;
+    uint64_t submitted = 0, decoded = 0, last_pts = 0;
+    std::vector<uint32_t> registered;
+    std::vector<VdecAvailableImage> available;
+    std::vector<VdecOutputInfo> outputs;
+    bool active = false, clock = false, acquired = false, has_decoded_pts = false;
+    uint32_t acquired_image = 0;
+    uint64_t clock_age = 0, clock_pts = 0, acquired_age = 0, acquired_pts = 0;
+    uint64_t acquired_presents = 0, acquired_interval = 0, last_decoded_pts = 0;
+    std::vector<VideoPacket> prefix, pending;
+    bool held = false;
+    std::vector<VideoPictureRef> ready;
+    bool ValidHistory(size_t& remaining) const;
+};
+
 // Real Switch 2 nx2:vdec software video decoder (FFmpeg libavcodec + libdav1d + libswscale).
 // Supports AV1 (dav1d), VP9, VP8, and H.264/AVC on a dedicated low-priority worker thread
 // (CPUs 4,6,8,10, prio 690) with bounded input backpressure (ResultDecoderBusy), PTS pacing,
@@ -52,16 +124,19 @@ public:
     using ResolveImageFn = bool (*)(uint32_t image_id, VdecImageTarget* out, void* user);
     using WriteGuestFn = void (*)(uint64_t guest_addr, bool is_gpu_va, const uint8_t* src, size_t len, void* user);
     using OnProgressFn = void (*)(uint32_t completed_count, bool signal_input_ready, void* user);
-    using WaitFenceFn = void (*)(uint32_t syncpt, uint32_t val, void* user);
+    // False leaves both queues intact and lets the worker check for pause or teardown.
+    using WaitFenceFn = bool (*)(uint32_t syncpt, uint32_t val, void* user);
     using PitchFrameFn = void (*)(uint32_t image_id, bool wrote_pitch, void* user);
 
-    Nx2VideoEngine() = default;
-    ~Nx2VideoEngine() { Shutdown(); }
+    Nx2VideoEngine();
+    ~Nx2VideoEngine();
 
     Nx2VideoEngine(const Nx2VideoEngine&) = delete;
     Nx2VideoEngine& operator=(const Nx2VideoEngine&) = delete;
 
     void Init(ResolveImageFn resolve_fn, WriteGuestFn write_fn, OnProgressFn progress_fn, void* user);
+    void SetTimeline(VideoTimeline* timeline) { timeline_ = timeline; }
+    bool TryQuiescent() const;
     void SetWaitFenceFn(WaitFenceFn fn) { wait_fence_fn_ = fn; }
     void SetPitchFrameFn(PitchFrameFn fn) { pitch_frame_fn_ = fn; }
     void Shutdown();
@@ -94,13 +169,21 @@ public:
 
     // Drains GPU VA ranges written by the decoder thread for main-GPU-thread TextureCache invalidation.
     void DrainTextureInvalidations(std::vector<std::pair<uint64_t, uint64_t>>& out);
+    // Drains GPU VA ranges written in Switch 2 native block-linear GOB order by the decoder thread.
+    void DrainNativeOrderWrites(std::vector<std::pair<uint64_t, uint64_t>>& out);
 
+    bool CaptureQuiescent(VdecCheckpoint* out = nullptr, size_t* history_budget = nullptr) const;
+    // Polled between packets by the private restore worker. Must not block.
+    using CancelFn = bool (*)(const void*);
+    bool RestoreQuiescent(const VdecCheckpoint& in, CancelFn canceled = nullptr, const void* user = nullptr);
     bool HasInputRoom() const;
+    std::optional<bool> TryHasInputRoom() const;
     uint32_t CompletedSyncpt() const { return syncpt_cur_.load(std::memory_order_acquire); }
     uint32_t HandedSyncpt() const { return handed_.load(std::memory_order_acquire); }
     uint64_t DecodedFrames() const { return frames_decoded_.load(std::memory_order_relaxed); }
     std::string FormatDebugState() const;
 #ifdef MARIACHII_HOST_BUILD
+    friend class mariachii::kernel::DisplayHandoffTest;
     void TestStepPostEosDrainForUnitTest(bool force_elapsed);
     size_t TestOutputCount() const;
     bool TestSyncptWaiterPending() const;
@@ -108,11 +191,11 @@ public:
 #endif
 
 private:
-    struct InputPacket {
-        std::vector<uint8_t> data;
-        uint64_t pts_us = 0;
-        bool eos = false;
-    };
+    bool HasInputRoomLocked() const;
+    using InputPacket = VideoPacket;
+    int64_t NowUs() const;
+    void ResetHistory(bool safe);
+    void KeepPacket(InputPacket&& pkt, size_t pictures);
 
     struct DecodedPic {
         void* av_frame = nullptr; // AVFrame* on PS5 build, nullptr for synthetic EOS / host stub
@@ -141,13 +224,23 @@ private:
 
     pthread_t worker_{};
     bool worker_started_ = false;
-    mutable pthread_mutex_t mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable pthread_mutex_t mtx_{};
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
 
-    bool quit_ = false;
+    std::atomic<bool> quit_{false};
+    VideoTimeline* timeline_ = nullptr;
+    std::vector<InputPacket> history_;
+    size_t history_bytes_ = 0;
+    bool history_valid_ = true;
+    bool rebuilding_ = false;
+    size_t rebuild_tail_ = 0;
+    CancelFn cancel_rebuild_ = nullptr;
+    const void* cancel_user_ = nullptr;
     bool running_ = false;
     bool flush_req_ = false;
     bool worker_busy_ = false;
+    bool publishing_ = false;
+    bool flushing_ = false;
     uint64_t flush_gen_ = 0;
     bool stream_ended_ = false;
     bool end_queued_ = false;
@@ -187,9 +280,14 @@ private:
     std::deque<DecodedPic> decoded_;
     std::vector<uint32_t> registered_imgs_;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> release_fences_;
-    std::deque<uint32_t> free_imgs_;
+    struct FreeImg {
+        uint32_t id = 0;
+        bool fence_done = false;
+    };
+    std::deque<FreeImg> free_imgs_;
     std::deque<VdecOutputInfo> outputs_;
     std::vector<std::pair<uint64_t, uint64_t>> pending_tex_invals_;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_native_order_writes_;
 };
 
 } // namespace mariachii::video

@@ -12,7 +12,7 @@
 namespace mariachii::gpu::tegra {
 
 // Exact Maxwell3D / Blackwell3D register method indices (byte_offset / 4),
-// matching Lichii's video_core/engines/maxwell_3d.h register map.
+// matching the NVIDIA Maxwell3D / Ampere hardware register map.
 constexpr uint32_t kM3dTessParams = 0x0C8;                // 0x0320: Domain[1:0], Spacing[5:4], OutputPrim[9:8]
 constexpr uint32_t kM3dClearStencil = 0x368;              // 0x0DA0
 constexpr uint32_t kM3dPolygonOffsetPointEnable = 0x370;  // 0x0DC0
@@ -32,13 +32,14 @@ constexpr uint32_t kM3dZetaEnable = 0x54E;                // 0x1538
 constexpr uint32_t kM3dAlphaToCoverage = 0x54F;           // 0x153C
 constexpr uint32_t kM3dStencilTwoSideEnable = 0x565;      // 0x1594
 constexpr uint32_t kM3dStencilBackOp = 0x566;             // 0x1598..0x15A4 (fail, zfail, zpass, func)
+constexpr uint32_t kM3dProvokingVertex = 0x5A1;           // 0x1684: 0=First, 1=Last
 constexpr uint32_t kM3dDepthBiasClamp = 0x61F;            // 0x187C
 constexpr uint32_t kM3dViewportClipControl = 0x64F;       // 0x193C
 constexpr uint32_t kM3dShaderControl = 0x1690 / 4;       // bit 2, FP32 F2I NaN behavior
 constexpr uint32_t kM3dBindlessTexCbSlot = 0x982;         // 0x2608
 
 // Exact Tegra RenderTargetFormat (0xC0..0xFA) -> Vulkan VkFormat conversion
-// matching Lichii's video_core/surface.cpp + renderer_vulkan/maxwell_to_vk.cpp.
+// matching NVIDIA Tegra Maxwell/Ampere surface formats to Vulkan.
 inline bool IsSrgbRtFormat(uint8_t rt_fmt) {
     return rt_fmt == 0xD0u || rt_fmt == 0xD6u || rt_fmt == 0xE7u || rt_fmt == 0xFAu;
 }
@@ -113,11 +114,16 @@ inline VkFormat SrgbToUnormAlias(VkFormat fmt) {
     return VK_FORMAT_UNDEFINED;
 }
 
+inline VkFormat UnormToSrgbAlias(VkFormat fmt) {
+    if (fmt == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
+    if (fmt == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
+    return VK_FORMAT_UNDEFINED;
+}
+
 inline bool RtVkFormatSupportsStorage(VkFormat fmt) {
     switch (fmt) {
     case VK_FORMAT_R8G8B8A8_SRGB:
     case VK_FORMAT_B8G8R8A8_SRGB:
-    case VK_FORMAT_B8G8R8A8_UNORM:
     case VK_FORMAT_R5G6B5_UNORM_PACK16:
     case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
     case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
@@ -145,10 +151,11 @@ inline bool IsIntegerVkFormat(VkFormat fmt) {
     }
 }
 
-// Maxwell/Tegra TIC depth/stencil texture format enums (0x29 Z24S8 .. 0x3E Z32_X16V8S8__COV8R24V,
-// including Z32=0x2F, Z32_X24S8=0x30, Z16=0x3A).
+// Maxwell/Tegra TIC depth/stencil texture format enums:
+// 0x0D G8R24 (Z24_S8), 0x0E G24R8 (S8_Z24), and 0x29 Z24S8 .. 0x3E Z32_X16V8S8__COV8R24V
+// (including Z32=0x2F, Z32_X24S8=0x30, Z16=0x3A).
 inline bool IsDepthStencilTicFormat(uint32_t tic_fmt) {
-    return tic_fmt >= 0x29u && tic_fmt <= 0x3Eu;
+    return tic_fmt == 0x0Du || tic_fmt == 0x0Eu || (tic_fmt >= 0x29u && tic_fmt <= 0x3Eu);
 }
 
 // Tegra TIC word 0 bits 19..30: four 3-bit SwizzleSource fields (x, y, z, w).
@@ -187,7 +194,7 @@ inline uint32_t NormalizeTicSwizzleForFormat(uint32_t swizzle_bits, VkFormat vie
             else if (c == 4u) c = 2u;
         }
     }
-    if (is_depth && (s[0] == 3u || tic_fmt == 0x0Eu || tic_fmt == 0x28u || tic_fmt == 0x2Au || tic_fmt == 0x2Bu || is_stencil_aspect)) {
+    if (is_depth && (s[0] == 3u || tic_fmt == 0x0Du || tic_fmt == 0x0Eu || tic_fmt == 0x28u || tic_fmt == 0x2Au || tic_fmt == 0x2Bu || is_stencil_aspect)) {
         // Depth/stencil views in Vulkan always expose the selected aspect in channel R,
         // while Tegra places the second component (Z24 in G24R8/X8Z24/S8Z24, or S8 in
         // Z24S8/Z32_X24S8) in channel G.
@@ -327,7 +334,7 @@ inline uint32_t PackRtBlend(bool enable, uint32_t sep_alpha,
     const uint32_t dc = PackBlendFactor(color_dst, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) & 0x1Fu;
     // Maxwell3D / NVN initializes separate_alpha=1 at context creation and frequently updates
     // IBLEND(r) starting at color_op (+4) without touching separate_alpha (+0), or leaves
-    // separate_alpha=0 while writing explicit alpha_op/src/dst. Match Lichii's
+    // separate_alpha=0 while writing explicit alpha_op/src/dst. Match Maxwell3D's
     // fixed_pipeline_state.cpp / vk_rasterizer.cpp by honoring explicit alpha factors directly.
     const bool use_alpha = (sep_alpha != 0u) || (alpha_op != 0u) || (alpha_src != 0u) || (alpha_dst != 0u);
     const uint32_t aop = use_alpha ? (PackBlendOp(alpha_op) & 7u) : cop;
@@ -355,15 +362,28 @@ inline void UnpackRtBlend(uint32_t packed, VkPipelineColorBlendAttachmentState& 
     }
 }
 
+// Maxwell3D DepthFormat (kM3dZetaFormat, reg 0x3FA):
+// 0x0A = Z32_FLOAT, 0x13 = Z16_UNORM, 0x15 = X8Z24_UNORM,
+// 0x18 = V8Z24_UNORM, 0x1E = Z32_FLOAT_X16V8X8_UINT have no stencil plane.
+// On Maxwell/Ampere hardware, stencil test and stencil writes are disabled
+// whenever the active depth format has no stencil component.
+// Unknown/legacy 0x00 conservatively retains stencil support.
+inline constexpr bool ZetaFormatHasStencil(uint8_t zeta_fmt) {
+    return zeta_fmt != 0x0Au && zeta_fmt != 0x13u && zeta_fmt != 0x15u &&
+           zeta_fmt != 0x18u && zeta_fmt != 0x1Eu;
+}
+
 // Compact 32-bit packed stencil + extra rasterizer pipeline state:
 // bit 0: stencil_enable
 // bits 1..12:  front {fail:3, zfail:3, zpass:3, func:3}
 // bits 13..24: back  {fail:3, zfail:3, zpass:3, func:3}
 // bit 25: depth_clamp_enable
 // bit 26: alpha_to_coverage_enable
+// bit 27: provoking_vertex_last
 inline uint32_t PackStencilAndExtraState(bool stencil_enable, bool two_sided,
                                          const uint32_t front_op[4], const uint32_t back_op[4],
-                                         bool depth_clamp_enable, bool alpha_to_coverage) {
+                                         bool depth_clamp_enable, bool alpha_to_coverage,
+                                         bool provoking_vertex_last = false) {
     uint32_t v = 0u;
     if (stencil_enable) {
         const uint32_t ff = PackStencilOp(front_op[0]) & 7u;
@@ -383,6 +403,7 @@ inline uint32_t PackStencilAndExtraState(bool stencil_enable, bool two_sided,
     }
     if (depth_clamp_enable) v |= (1u << 25);
     if (alpha_to_coverage) v |= (1u << 26);
+    if (provoking_vertex_last) v |= (1u << 27);
     return v;
 }
 
@@ -417,7 +438,7 @@ inline uint32_t PolygonOffsetClassForTopology(uint32_t topology) {
     }
 }
 
-// Exact Lichii TSCEntry helpers (8 x u32 = 32 bytes)
+// Tegra TSC sampler descriptor helpers (8 x u32 = 32 bytes)
 inline float TscMinLod(const uint32_t tsc[8]) {
     return static_cast<float>(tsc[2] & 0xFFFu) / 256.0f;
 }
@@ -431,6 +452,14 @@ inline float TscLodBias(const uint32_t tsc[8]) {
     constexpr uint32_t kSignBit = 1u << 12;
     const int32_t s = static_cast<int32_t>((raw ^ kSignBit) - kSignBit);
     return static_cast<float>(s) / 256.0f;
+}
+
+inline float TscMaxAnisotropy(const uint32_t tsc[8]) {
+    // NV9097_TEXSAMP0_MAX_ANISOTROPY (bits 22:20): 1,2,4,6,8,10,12,16.
+    static constexpr float kTable[8] = {
+        1.0f, 2.0f, 4.0f, 6.0f, 8.0f, 10.0f, 12.0f, 16.0f
+    };
+    return kTable[(tsc[0] >> 20) & 7u];
 }
 
 inline VkSamplerAddressMode TscWrapMode(uint32_t wrap_raw, bool linear_filter) {

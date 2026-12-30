@@ -285,29 +285,35 @@ bool CheckPages(GameLibrary& lib, UiRenderer& renderer, const PreviewFolder& pla
     press({5, 14, 14});
     shot(Page::Studio, "pro");
     verify(cfg.finishes[0] == 6 && cfg.finishes[1] == 7 && cfg.finishes[2] == 6, "finishes");
-    press({5, 1, 1, 12, 0, 12, 12, 0});
-    verify(cfg.offline, "offline enabled");
-    shot(Page::Display, "offline");
-    press({1, 1, 9, 12, 12, 12, 0, 0, 13, 0, 13, 0});
+    if (MariachiiConfig::OfflineModeAllowed()) {
+        press({5, 1, 1, 12, 0, 12, 12, 0});
+        verify(cfg.offline, "offline enabled");
+        shot(Page::Display, "offline");
+        press({1, 1, 9, 12, 12, 12, 0, 0, 13, 0, 13, 0});
+    } else {
+        press({5, 1, 1, 1, 9, 12, 12, 12, 0, 0, 13, 0, 13, 0});
+    }
     verify(cfg.large_text && cfg.high_contrast && cfg.clear_hints, "accessibility");
     shot(Page::Access, "access");
     press({1, 1});
     shot(Page::Browse, "contrast");
 
     press({9, 12, 12, 0, 13, 0, 15, 0, 5});
-    verify(cfg.profile == 1 && cfg.offline && cfg.favorites.empty() && cfg.collections.empty() &&
+    verify(cfg.profile == 1 && (cfg.offline == MariachiiConfig::OfflineModeAllowed()) &&
+           cfg.favorites.empty() && cfg.collections.empty() &&
            !menu.Diary().Playtime() && ::access(SaveStore(cfg.ProfileRoot(), program).LivePath().c_str(), F_OK),
            "independent player");
     press({9, 12, 12, 0});
     shot(Page::Players, "players");
     press({12, 0});
-    verify(cfg.profile == 0 && cfg.player == "Sol" && cfg.offline && cfg.Theme() == 2 &&
-           cfg.collectible == 6 && cfg.finishes[0] == 6 && cfg.collections.size() == 1 &&
+    verify(cfg.profile == 0 && cfg.player == "Sol" && (cfg.offline == MariachiiConfig::OfflineModeAllowed()) &&
+           cfg.Theme() == 2 && cfg.collectible == 6 && cfg.finishes[0] == 6 && cfg.collections.size() == 1 &&
            cfg.IsFavorite(key) && menu.Diary().Playtime() == 70 * 3600 && read() == 1, "switch back");
     MariachiiConfig again;
     again.data_root = player.path;
     verify(Players::Open(again) && !again.profile && again.player == "Sol" &&
-           again.offline && again.collections.size() == 1 && again.IsFavorite(key), "restart");
+           (again.offline == MariachiiConfig::OfflineModeAllowed()) &&
+           again.collections.size() == 1 && again.IsFavorite(key), "restart");
     if (ok) menu.MarkMissing();
     shot(Page::Options, "diagnostics");
     renderer.WaitIdle();

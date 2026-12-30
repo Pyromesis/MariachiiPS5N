@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace mariachii::memory {
@@ -24,6 +25,7 @@ struct ColdReserve {
     bool active = false;
     uint64_t last_faults = 0, last_change_ns = 0;
     uint64_t sample_ns = 0, sample_faults = 0, pause_until_ns = 0;
+    uint64_t returning_until_ns = 0;
 
     constexpr bool Update(bool gameplay, uint64_t free, uint64_t now, uint64_t faults,
                           uint64_t reserve_faults = 0) {
@@ -36,6 +38,7 @@ struct ColdReserve {
         // A burst of demand restores from this tier is stronger evidence
         // than unrelated I/O. Back off without changing emergency reclaim.
         if (reserve_faults - sample_faults >= 16) {
+            returning_until_ns = now + kQuietNs;
             pause_until_ns = now + 30'000'000'000ull;
             sample_faults = reserve_faults;
             sample_ns = now;
@@ -47,17 +50,41 @@ struct ColdReserve {
                now >= last_change_ns && now - last_change_ns >= kQuietNs;
     }
 
+    constexpr bool Returning(uint64_t now) const { return now < returning_until_ns; }
+
     static constexpr bool StorageCapped(uint64_t free, uint64_t writes) {
         return free >= kStorageFloor && writes >= kFastWrites;
     }
-    // Grow only as physical headroom improves. Every compressed payload
-    // must fit in at most half of a 64 KiB guest unit, including rounding.
+    // Charge the entire new 2 MiB slab before assuming any parked
+    // memory will be returned. Never cross the storage cutoff to grow.
     static constexpr uint64_t SlabBudget(uint64_t free) {
         if (free < kStorageFloor || free == UINT64_MAX) return 0;
-        return free >= kSlabLimit * 2 ? kSlabLimit : (free / 2) & ~((2ull << 20) - 1u);
+        const uint64_t spare = free - kStorageFloor;
+        return spare >= kSlabLimit ? kSlabLimit : spare & ~((2ull << 20) - 1u);
     }
     static constexpr bool Eligible(uint32_t now, uint32_t parked, uint32_t protect_until) {
         return parked && parked <= now && now - parked >= kMinAge && now >= protect_until;
+    }
+};
+
+// A cold renderer needs space for attachments, shader scratch and texture
+// uploads together. There is no old render cache to purge on the first load.
+struct InitialLoadReserve {
+    bool finished = false;
+
+    // The first dense frame can commit image, staging and compiler memory
+    // together. Build the reserve on light frames before those requests arrive.
+    static constexpr uint64_t kStart = 4096ull << 20;
+    static constexpr bool LightFrame(uint32_t video, std::size_t passes, std::size_t draws, std::size_t dispatches) {
+        return !video && passes <= 32 && draws <= 128 && dispatches <= 16;
+    }
+    constexpr bool Observe(bool dense, uint32_t loading_frames, uint64_t free_bytes,
+                           uint32_t light_frames = 0) {
+        if (dense) finished = true;
+        if (finished || (loading_frames < 12u && light_frames < 120u) || free_bytes >= kStart)
+            return false;
+        finished = true;
+        return true;
     }
 };
 

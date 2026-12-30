@@ -2,36 +2,71 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "loader/nso_loader.h"
+#include "loader/zbic_decompress.h"
 #include "platform/ps5/log.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <span>
 #include <vector>
 
-#ifndef MARIACHII_HOST_BUILD
-namespace Common::Compression {
-int DecompressDataZBIC(std::span<uint8_t> dst, std::span<const uint8_t> src);
-}
-#endif
-
 namespace mariachii::loader {
+
+bool NsoLoader::ValidateHeader(const NsoHeader& hdr, uint64_t* out_total_size) {
+    if (out_total_size) *out_total_size = 0;
+    if (std::memcmp(hdr.magic, "NSO0", 4) != 0) return false;
+    if (static_cast<uint64_t>(hdr.bss_size) > kMaxBssSize) return false;
+
+    struct SegSpan {
+        uint64_t begin = 0;
+        uint64_t end = 0;
+    };
+    SegSpan spans[3]{};
+    size_t n_spans = 0;
+
+    auto add_span = [&](uint64_t mem_off, uint64_t seg_sz, uint64_t tail_bss) -> bool {
+        if (seg_sz > UINT64_MAX - mem_off) return false;
+        const uint64_t end1 = mem_off + seg_sz;
+        if (tail_bss > UINT64_MAX - end1) return false;
+        const uint64_t end2 = end1 + tail_bss;
+        if (end2 > mem_off) {
+            spans[n_spans++] = {mem_off, end2};
+        }
+        return true;
+    };
+
+    if (!add_span(hdr.text.memory_offset, hdr.text.decompressed_size, 0u) ||
+        !add_span(hdr.ro.memory_offset, hdr.ro.decompressed_size, 0u) ||
+        !add_span(hdr.data.memory_offset, hdr.data.decompressed_size, hdr.bss_size)) {
+        return false;
+    }
+    if (n_spans == 0u) return false;
+
+    for (size_t i = 0; i < n_spans; ++i) {
+        for (size_t j = i + 1u; j < n_spans; ++j) {
+            if (spans[i].begin < spans[j].end && spans[j].begin < spans[i].end) {
+                return false;
+            }
+        }
+    }
+
+    uint64_t total = 0;
+    for (size_t i = 0; i < n_spans; ++i) {
+        total = std::max(total, spans[i].end);
+    }
+    if (total == 0u) return false;
+    if (out_total_size) *out_total_size = total;
+    return true;
+}
 
 bool NsoLoader::DecompressZbicBlock(const uint8_t* src, size_t src_size,
                                     uint8_t* dst, size_t dst_size) {
     if (!src || !dst || src_size == 0 || dst_size == 0) return false;
-#ifndef MARIACHII_HOST_BUILD
-    const int r = Common::Compression::DecompressDataZBIC(
-        std::span<uint8_t>{dst, dst_size},
-        std::span<const uint8_t>{src, src_size});
-    if (r <= 0) {
-        platform::Log("nso_loader: ZBIC decompress failed (src=%zu dst=%zu r=%d)", src_size, dst_size, r);
+    if (!mariachii::loader::DecompressZbicBlock(src, src_size, dst, dst_size)) {
+        platform::Log("nso_loader: ZBIC decompress failed (src=%zu dst=%zu)", src_size, dst_size);
         return false;
     }
-    return static_cast<size_t>(r) == dst_size;
-#else
-    return false;
-#endif
+    return true;
 }
 
 bool NsoLoader::DecompressLz4Block(const uint8_t* src, size_t src_size,
@@ -94,24 +129,24 @@ LoadedNso NsoLoader::LoadFromMemory(memory::GuestMemory& mem, const uint8_t* dat
 
     NsoHeader hdr{};
     std::memcpy(&hdr, data, sizeof(hdr));
-    if (std::memcmp(hdr.magic, "NSO0", 4) != 0) {
-        platform::Log("nso_loader: bad magic (expected NSO0)");
+    uint64_t total_mem_u64 = 0;
+    if (!ValidateHeader(hdr, &total_mem_u64)) {
+        platform::Log("nso_loader: invalid NSO0 header (magic/segments/bss)");
         return out;
     }
-
-    auto end_of = [](const NsoSegmentHeader& s) -> size_t {
-        return static_cast<size_t>(s.memory_offset) + static_cast<size_t>(s.decompressed_size);
-    };
-    size_t total_mem = end_of(hdr.text);
-    if (end_of(hdr.ro) > total_mem) total_mem = end_of(hdr.ro);
-    if (end_of(hdr.data) + hdr.bss_size > total_mem) total_mem = end_of(hdr.data) + hdr.bss_size;
-    if (total_mem == 0 || total_mem > 256ull * 1024 * 1024) {
-        platform::Log("nso_loader: invalid image size %zu", total_mem);
+    if (total_mem_u64 > 256ull * 1024 * 1024) {
+        platform::Log("nso_loader: invalid image size %llu", static_cast<unsigned long long>(total_mem_u64));
         return out;
     }
+    const size_t total_mem = static_cast<size_t>(total_mem_u64);
 
     const size_t img_units = (total_mem + memory::kUnitSize - 1) / memory::kUnitSize;
     const size_t stack_units = (kDefaultStackSize + memory::kUnitSize - 1) / memory::kUnitSize;
+    if (img_units + stack_units + 1u > memory::kTotalUnits ||
+        first_backing_unit > memory::kTotalUnits - (img_units + stack_units + 1u)) {
+        platform::Log("nso_loader: backing unit overflow");
+        return out;
+    }
     size_t unit = first_backing_unit;
     for (size_t i = 0; i < img_units; ++i) {
         if (!mem.MapFastmemUnit(kDefaultBaseVa + i * memory::kUnitSize, unit++)) return out;
@@ -127,11 +162,11 @@ LoadedNso NsoLoader::LoadFromMemory(memory::GuestMemory& mem, const uint8_t* dat
     auto load_seg = [&](const NsoSegmentHeader& seg, uint32_t comp_size, bool lz4) -> bool {
         if (seg.decompressed_size == 0) return true;
         if (lz4) {
-            if (static_cast<size_t>(seg.file_offset) + comp_size > size) return false;
+            if (static_cast<uint64_t>(seg.file_offset) + comp_size > size) return false;
             return DecompressLz4Block(data + seg.file_offset, comp_size,
                                       base + seg.memory_offset, seg.decompressed_size);
         }
-        if (static_cast<size_t>(seg.file_offset) + seg.decompressed_size > size) return false;
+        if (static_cast<uint64_t>(seg.file_offset) + seg.decompressed_size > size) return false;
         std::memcpy(base + seg.memory_offset, data + seg.file_offset, seg.decompressed_size);
         return true;
     };

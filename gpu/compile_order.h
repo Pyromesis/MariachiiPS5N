@@ -12,6 +12,23 @@
 
 namespace mariachii::gpu {
 
+// A late image upload can consume the last contiguous extents between
+// telemetry samples. Use the live allocation ledger at dispatch, retaining
+// one foreground compiler for forward progress under pressure.
+constexpr uint32_t ForegroundCompilerLimit(uint32_t workers, uint64_t free_bytes, uint64_t largest) {
+    if (free_bytes < (256ull << 20) || largest < (16ull << 20)) return 1u;
+    if (free_bytes < (384ull << 20) || largest < (32ull << 20)) return std::min(workers, 2u);
+    return workers;
+}
+
+// Shader compiler scratch and a cold upload can each fit while the two
+// together exhaust direct memory. Only move a required join for a burst
+// or when even a small upload could remove the last usable extents.
+constexpr bool SeparateCompilerPeak(size_t required, uint64_t free_bytes, uint64_t largest) {
+    return required && (free_bytes < (512ull << 20) || largest < (16ull << 20) ||
+                        (required >= 16u && free_bytes < (4096ull << 20)));
+}
+
 // Jobs and reflection results each own many arrays. Order compact indices,
 // breaking ties by discovery order, then move each record at most twice.
 template<class T, class Before>

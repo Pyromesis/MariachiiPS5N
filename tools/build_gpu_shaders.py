@@ -19,10 +19,12 @@ TEST = "gpu/test_shaders.h"
 STUDIO = "ui/generated/studio_shaders.h"
 UI = "ui/generated/ui_shaders_spv.h"
 SHADERS = (
-    ("gpu/shaders/astc_decoder.comp", TEXTURES, "kAstcDecoderSpv", GLSL, "1.2", []),
+    ("gpu/shaders/astc_decoder.comp", TEXTURES, "kAstcDecoderSpv", GLSL, "1.2", ["-Os"]),
     ("gpu/shaders/bc_encoder.comp", TEXTURES, "kBcEncoderSpv", GLSL, "1.2", ["-Os"]),
     ("gpu/shaders/mesh_ind_prep.comp", "gpu/parallel_recorder_init.cpp", "kMeshIndPrepSpv", GLSL, "1.2", []),
     ("gpu/shaders/mesh_dist_atomic.comp", "gpu/mesh_dist_atomic_spv.h", "kMeshDistAtomicSpv", GLSL, "1.3", ["-Os"]),
+    ("gpu/shaders/mesh_ind_prep_batch.comp", "gpu/mesh_batch_spv.h", "kMeshIndPrepBatchSpv", GLSL, "1.2", ["-Os", "-g0"]),
+    ("gpu/shaders/mesh_dist_batch.comp", "gpu/mesh_batch_spv.h", "kMeshDistBatchSpv", GLSL, "1.2", ["-Os", "-g0"]),
     ("gpu/shaders/test.vert", TEST, "kTestVertSpv", "glslc", "1.0", []),
     ("gpu/shaders/test.frag", TEST, "kTestFragSpv", "glslc", "1.0", []),
     ("gpu/indirect_governor.comp", "gpu/indirect_governor_spv.h", "kIndClampSpv", GLSL, "1.2", ["-Os", "-g0"]),

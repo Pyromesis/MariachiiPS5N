@@ -7,7 +7,9 @@
 #include "platform/ps5/clock.h"
 #include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
+#ifndef MARIACHII_HOST_BUILD
 #include "ui/perf_overlay.h"
+#endif
 
 #include <algorithm>
 #if !defined(MARIACHII_PUBLIC_BUILD) && defined(MARIACHII_HOST_BUILD)
@@ -222,8 +224,8 @@ bool FrameGenManager::Init(const InitParams& params, std::string* out_error) {
     height_ = params.height ? params.height : 1080u;
 
     // Zero-overhead passthrough when Frame Generation is disabled.
-    if (params.mode == ui::FrameGenMode::Off || !ctx_ || !ctx_->device) {
-        active_mode_ = ui::FrameGenMode::Off;
+    if (params.mode == FrameGenMode::Off || !ctx_ || !ctx_->device) {
+        active_mode_ = FrameGenMode::Off;
         status_msg_ = "Off";
         AdaptiveFrameGenScheduler::Config scfg{};
         scfg.enabled = false;
@@ -249,7 +251,7 @@ bool FrameGenManager::Init(const InitParams& params, std::string* out_error) {
 
     // Initialize requested backend.
     std::string backend_err;
-    if (params.mode == ui::FrameGenMode::Lsfg4) {
+    if (params.mode == FrameGenMode::Lsfg4) {
         lsfg4_ = std::make_unique<Lsfg4Engine>();
         bool ok = false;
         if (!params.lsfg4_dll_override.empty()) {
@@ -265,30 +267,30 @@ bool FrameGenManager::Init(const InitParams& params, std::string* out_error) {
             }
         }
         if (ok) {
-            active_mode_ = ui::FrameGenMode::Lsfg4;
+            active_mode_ = FrameGenMode::Lsfg4;
             status_msg_ = "LSFG 4";
         } else {
             lsfg4_.reset();
             platform::Log("framegen: LSFG 4 unavailable (%s); staying passthrough (copy Lossless.dll to %s)",
                           backend_err.c_str(), DefaultLsfg4DllPath(params.data_root).c_str());
-            active_mode_ = ui::FrameGenMode::Off;
+            active_mode_ = FrameGenMode::Off;
             status_msg_ = backend_err;
             if (out_error) *out_error = backend_err;
             initialized_ = false;
             return false;
         }
-    } else if (params.mode == ui::FrameGenMode::MihawkGen) {
+    } else if (params.mode == FrameGenMode::MihawkGen) {
         mihawkgen_ = std::make_unique<MihawkGenEngine>();
         const char* ov = params.mihawkgen_weights_override.empty()
                              ? nullptr
                              : params.mihawkgen_weights_override.c_str();
         if (mihawkgen_->InitWithDefaultWeights(ctx_, width_, height_, kSynthSlots, ov, &backend_err)) {
-            active_mode_ = ui::FrameGenMode::MihawkGen;
+            active_mode_ = FrameGenMode::MihawkGen;
             status_msg_ = "MihawkGen";
         } else {
             mihawkgen_.reset();
             platform::Log("framegen: MihawkGen init failed (%s)", backend_err.c_str());
-            active_mode_ = ui::FrameGenMode::Off;
+            active_mode_ = FrameGenMode::Off;
             status_msg_ = backend_err;
             if (out_error) *out_error = backend_err;
             initialized_ = false;
@@ -456,8 +458,8 @@ void FrameGenManager::Shutdown() {
     if (lsfg4_) lsfg4_->Shutdown();
     mihawkgen_.reset();
     lsfg4_.reset();
-    active_mode_ = ui::FrameGenMode::Off;
-    requested_mode_ = ui::FrameGenMode::Off;
+    active_mode_ = FrameGenMode::Off;
+    requested_mode_ = FrameGenMode::Off;
     has_presented_prev_ = false;
     capture_cursor_ = 0u;
     presented_prev_idx_ = 0u;
@@ -536,7 +538,7 @@ void FrameGenManager::HarvestSlot0Query(uint32_t qslot) {
     const bool had_synth = slot0_query_had_synth_[qslot];
     pthread_mutex_lock(&sched_mtx_);
     ema_slot0_gpu_ms_ = (ema_slot0_gpu_ms_ > 0.0) ? (ema_slot0_gpu_ms_ * 0.8 + ms * 0.2) : ms;
-    if (had_synth && active_mode_ == ui::FrameGenMode::MihawkGen) {
+    if (had_synth && active_mode_ == FrameGenMode::MihawkGen) {
         ema_synth_gpu_ms_ = (ema_synth_gpu_ms_ > 0.0) ? (ema_synth_gpu_ms_ * 0.8 + ms * 0.2) : ms;
     }
     const double report_ms = ema_slot0_gpu_ms_;
@@ -591,10 +593,10 @@ uint32_t FrameGenManager::ComputeEffectiveMaxGenerated(double source_dt_ms) cons
         cap = std::min(cap, 1u);
     }
 
-    const double default_synth = (active_mode_ == ui::FrameGenMode::Lsfg4) ? 1.0 : 2.5;
+    const double default_synth = (active_mode_ == FrameGenMode::Lsfg4) ? 1.0 : 2.5;
     const double synth_ms = (ema_synth_gpu_ms_ > 0.05) ? ema_synth_gpu_ms_ : default_synth;
     double analyze_ms = 0.0;
-    if (active_mode_ == ui::FrameGenMode::Lsfg4) {
+    if (active_mode_ == FrameGenMode::Lsfg4) {
         const double est =
             (ema_slot0_gpu_ms_ > 0.1) ? std::max(0.5, ema_slot0_gpu_ms_ - synth_ms) : 2.2;
         analyze_ms = std::clamp(est, 0.5, 10.0);
@@ -865,22 +867,13 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     const uint32_t eff_max_gen =
         followup_busy ? 0u : ComputeEffectiveMaxGenerated(scheduler_.SmoothedSourceDtMs());
     const auto plan = scheduler_.OnRealFrame(now_ns, eff_max_gen);
-    const auto tel = scheduler_.GetTelemetry();
     pthread_mutex_unlock(&sched_mtx_);
-
-#ifndef MARIACHII_HOST_BUILD
-    if (overlay) {
-        overlay->SetFrameGenStatus(active_mode_, tel.source_fps, tel.output_fps, TargetFps());
-    }
-#else
-    (void)tel;
-#endif
 
     // 3. LSFG 4 optical flow analysis (skipped when busy or GPU headroom caps max_gen == 0).
     const bool run_lsfg4_analyze =
-        (active_mode_ == ui::FrameGenMode::Lsfg4) && lsfg4_ && lsfg4_->IsReady() &&
+        (active_mode_ == FrameGenMode::Lsfg4) && lsfg4_ && lsfg4_->IsReady() &&
         !followup_busy && (eff_max_gen > 0u);
-    if (active_mode_ == ui::FrameGenMode::Lsfg4) {
+    if (active_mode_ == FrameGenMode::Lsfg4) {
         if (run_lsfg4_analyze) {
             ++lsfg4_analyzed_streak_;
         } else {
@@ -889,7 +882,7 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
     }
     const bool can_interp =
         has_presented_prev_ && (prev_idx != curr_idx) && !followup_busy &&
-        (active_mode_ != ui::FrameGenMode::Lsfg4 || lsfg4_analyzed_streak_ >= 2u);
+        (active_mode_ != FrameGenMode::Lsfg4 || lsfg4_analyzed_streak_ >= 2u);
     const bool emit_gen0 = can_interp && plan.slot_count > 0u &&
                            plan.slots[0].kind == AdaptiveFrameGenScheduler::SlotKind::Generated;
     const bool emit_prev0 = can_interp && plan.slot_count > 0u &&
@@ -913,10 +906,10 @@ bool FrameGenManager::TryRecordFusedSlot0(VkCommandBuffer primary_cb, VkImage sr
                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         out_im.layout = VK_IMAGE_LAYOUT_GENERAL;
-        if (active_mode_ == ui::FrameGenMode::MihawkGen && mihawkgen_) {
+        if (active_mode_ == FrameGenMode::MihawkGen && mihawkgen_) {
             mihawkgen_->RecordGenerate(primary_cb, 0u, prev_h.view, cur_h.view,
                                        plan.slots[0].t, out_im.view);
-        } else if (active_mode_ == ui::FrameGenMode::Lsfg4 && lsfg4_) {
+        } else if (active_mode_ == FrameGenMode::Lsfg4 && lsfg4_) {
             lsfg4_->RecordSynthesize(primary_cb, plan.slots[0].t, out_im.view);
         }
         BarrierImage(ctx_, primary_cb, out_im.image, VK_IMAGE_LAYOUT_GENERAL,
@@ -1195,16 +1188,7 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
     const uint32_t eff_max_gen =
         followup_busy ? 0u : ComputeEffectiveMaxGenerated(scheduler_.SmoothedSourceDtMs());
     const auto plan = scheduler_.OnRealFrame(now_ns, eff_max_gen);
-    const auto tel = scheduler_.GetTelemetry();
     pthread_mutex_unlock(&sched_mtx_);
-
-#ifndef MARIACHII_HOST_BUILD
-    if (overlay) {
-        overlay->SetFrameGenStatus(active_mode_, tel.source_fps, tel.output_fps, TargetFps());
-    }
-#else
-    (void)tel;
-#endif
 
     VkImage wsi_img = ctx_->swapchain_images[swap_idx];
     VkImageView wsi_view = ctx_->swapchain_views[swap_idx];
@@ -1234,9 +1218,9 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
                              0u, 1u, &qmb, 0u, nullptr, 0u, nullptr);
 
     const bool run_lsfg4_analyze =
-        (active_mode_ == ui::FrameGenMode::Lsfg4) && lsfg4_ && lsfg4_->IsReady() &&
+        (active_mode_ == FrameGenMode::Lsfg4) && lsfg4_ && lsfg4_->IsReady() &&
         !followup_busy && (eff_max_gen > 0u);
-    if (active_mode_ == ui::FrameGenMode::Lsfg4) {
+    if (active_mode_ == FrameGenMode::Lsfg4) {
         if (run_lsfg4_analyze) {
             ++lsfg4_analyzed_streak_;
         } else {
@@ -1245,7 +1229,7 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
     }
     const bool can_interp =
         has_presented_prev_ && (prev_idx != curr_idx) && !followup_busy &&
-        (active_mode_ != ui::FrameGenMode::Lsfg4 || lsfg4_analyzed_streak_ >= 2u);
+        (active_mode_ != FrameGenMode::Lsfg4 || lsfg4_analyzed_streak_ >= 2u);
     const bool emit_gen0 = can_interp && plan.slot_count > 0u &&
                            plan.slots[0].kind == AdaptiveFrameGenScheduler::SlotKind::Generated;
     const bool emit_prev0 = can_interp && plan.slot_count > 0u &&
@@ -1268,10 +1252,10 @@ bool FrameGenManager::PresentCapturedFrame(uint32_t hist_slot, VkSemaphore ready
                      VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         out_im.layout = VK_IMAGE_LAYOUT_GENERAL;
-        if (active_mode_ == ui::FrameGenMode::MihawkGen && mihawkgen_) {
+        if (active_mode_ == FrameGenMode::MihawkGen && mihawkgen_) {
             mihawkgen_->RecordGenerate(slot0_cb_, 0u, prev_h.view, cur_h.view,
                                        plan.slots[0].t, out_im.view);
-        } else if (active_mode_ == ui::FrameGenMode::Lsfg4 && lsfg4_) {
+        } else if (active_mode_ == FrameGenMode::Lsfg4 && lsfg4_) {
             lsfg4_->RecordSynthesize(slot0_cb_, plan.slots[0].t, out_im.view);
         }
         BarrierImage(ctx_, slot0_cb_, out_im.image, VK_IMAGE_LAYOUT_GENERAL,
@@ -1544,10 +1528,10 @@ void FrameGenManager::ExecuteFollowupBatch() {
                          VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             out_im.layout = VK_IMAGE_LAYOUT_GENERAL;
-            if (active_mode_ == ui::FrameGenMode::MihawkGen && mihawkgen_) {
+            if (active_mode_ == FrameGenMode::MihawkGen && mihawkgen_) {
                 mihawkgen_->RecordGenerate(followup_cb_, batch.fg_slot, prev_h.view, cur_h.view,
                                            slot.t, out_im.view);
-            } else if (active_mode_ == ui::FrameGenMode::Lsfg4 && lsfg4_) {
+            } else if (active_mode_ == FrameGenMode::Lsfg4 && lsfg4_) {
                 lsfg4_->RecordSynthesize(followup_cb_, slot.t, out_im.view);
             }
             BarrierImage(ctx_, followup_cb_, out_im.image, VK_IMAGE_LAYOUT_GENERAL,
@@ -1655,11 +1639,11 @@ bool FrameGenManager::RecordOffscreenSynthesize(VkCommandBuffer cmd, uint32_t sl
                                                 VkImageView prev_srv, VkImageView curr_srv,
                                                 float t, VkImageView out_uav, bool analyze_lsfg4) {
     if (!IsEnabled() || !cmd || !prev_srv || !curr_srv || !out_uav) return false;
-    if (active_mode_ == ui::FrameGenMode::MihawkGen && mihawkgen_ && mihawkgen_->IsReady()) {
+    if (active_mode_ == FrameGenMode::MihawkGen && mihawkgen_ && mihawkgen_->IsReady()) {
         mihawkgen_->RecordGenerate(cmd, slot_idx % kSynthSlots, prev_srv, curr_srv, t, out_uav);
         return true;
     }
-    if (active_mode_ == ui::FrameGenMode::Lsfg4 && lsfg4_ && lsfg4_->IsReady()) {
+    if (active_mode_ == FrameGenMode::Lsfg4 && lsfg4_ && lsfg4_->IsReady()) {
         if (analyze_lsfg4) {
             lsfg4_->RecordAnalyzeFrame(cmd, prev_srv);
             lsfg4_->RecordAnalyzeFrame(cmd, curr_srv);

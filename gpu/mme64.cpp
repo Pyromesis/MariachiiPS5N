@@ -195,7 +195,8 @@ bool Mme64Interpreter::Execute(uint32_t macro_slot, const uint32_t* params, size
     // Fast path 1: Native Zen 2 x86-64 JIT with direct inlined regs_[] stores!
     // Skip JIT when CbFastFnsEnabled() is set because custom callers (e.g. indirect macro probes)
     // supply their own emit_fn instead of Stage1FrontEnd's specialized cbuf callbacks.
-    if (jit_ && !jit_->CbFastFnsEnabled()) {
+    if (jit_ && !jit_->CbFastFnsEnabled() &&
+        (!jit_->TrustFastTables() || (fast_regs != nullptr && fast_action != nullptr))) {
         if (Mme64JitFn jit_fn = jit_->GetSlot(macro_slot)) {
             Mme64JitCtx ctx;
             ctx.params = params;
@@ -226,7 +227,7 @@ bool Mme64Interpreter::Execute(uint32_t macro_slot, const uint32_t* params, size
                 ctx.dma_fifo_pos = 0;
                 ctx.dma_fifo_len = 0;
             }
-            jit_fn(&ctx);
+            jit_fn(&ctx, params, param_count);
             ++stats_.jit_calls;
             stats_.methods_emitted += ctx.methods_emitted;
             return true;

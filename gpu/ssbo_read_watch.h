@@ -200,6 +200,7 @@ public:
         uint64_t full_h = geo_h ^ (static_cast<uint64_t>(active_frame) * 0x9e3779b97f4a7c15ull);
         uint64_t min_v = UINT64_MAX;
         uint64_t max_v = 0ull;
+        uint64_t max_len = 65536ull;
         for (size_t i = 0; i < use_n; ++i) {
             geo_h ^= dst[i].cpu_lo;
             geo_h *= 1099511628211ull;
@@ -211,6 +212,10 @@ public:
             full_h *= 1099511628211ull;
             if (dst[i].cpu_lo < min_v) min_v = dst[i].cpu_lo;
             if (dst[i].cpu_hi > max_v) max_v = dst[i].cpu_hi;
+            if (dst[i].cpu_hi > dst[i].cpu_lo) {
+                const uint64_t rlen = dst[i].cpu_hi - dst[i].cpu_lo;
+                if (rlen > max_len) max_len = rlen;
+            }
         }
         if (geo_h == 0ull) geo_h = 1ull;
         if (full_h == 0ull) full_h = 1ull;
@@ -230,6 +235,7 @@ public:
         buf_frame_[nxt] = active_frame;
         min_cpu_[nxt] = min_v;
         max_cpu_[nxt] = max_v;
+        max_range_len_[nxt] = max_len;
 
         // Publish new sorted range buffer + active_frame atomically BEFORE updating bloom table so any
         // newly enabled bloom bit immediately sees its corresponding range and exact write_frame.
@@ -277,8 +283,8 @@ public:
                 if (arr[mid].cpu_lo < probe_hi) lo = mid + 1u;
                 else hi = mid;
             }
-            // All watched SSBOs are <= 64 KiB, so any overlapping entry has cpu_lo >= cpu_va - 65536.
-            const uint64_t stop_lo = (cpu_va > 65536ull) ? (cpu_va - 65536ull) : 0ull;
+            const uint64_t max_r = max_range_len_[use_bi];
+            const uint64_t stop_lo = (cpu_va > max_r) ? (cpu_va - max_r) : 0ull;
             for (uint32_t i = lo; i > 0u; ) {
                 --i;
                 const auto& r = arr[i];
@@ -365,6 +371,7 @@ private:
     uint32_t buf_frame_[2]{};
     uint64_t min_cpu_[2]{UINT64_MAX, UINT64_MAX};
     uint64_t max_cpu_[2]{0ull, 0ull};
+    uint64_t max_range_len_[2]{65536ull, 65536ull};
     std::atomic<uint32_t> active_buf_{0u};
     std::atomic<uint32_t> reader_cnt_[2]{{0u}, {0u}};
     ObservedSlot observed_[kObservedSlots]{};

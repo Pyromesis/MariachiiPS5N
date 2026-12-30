@@ -16,6 +16,7 @@ enum class HaltReason : uint32_t {
     UncompiledBranch = 4,
     InvalidInsn = 5,
     SliceDone = 6,
+    Park = 7, // Safe dispatcher boundary. Release the guest core before parking.
 };
 
 // R14 points inside CpuState so every unpinned GPR uses a signed disp8.
@@ -60,6 +61,16 @@ struct alignas(64) CpuState {
     const uint8_t* read_watch_table = nullptr;        // 0x4498: 512 KiB read-only bloom byte table indexed by (cpu_va >> 10) & 0x7FFFF
     void (*read_watch_fn)(uint64_t, void*) = nullptr; // 0x44A0: cold-stub callback on bloom hit
     void* read_watch_ctx = nullptr;                   // 0x44A8: SsboReadWatcher* context
+    uint32_t fpcr = 0;                                // 0x44B0: ARMv8 FPCR (FZ16[19], RMode[23:22], FZ[24], DN[25], AHP[26])
+    uint32_t fpsr = 0;                                // 0x44B4: ARMv8 FPSR (QC[27], IDC[7], IXC[4], UFC[3], OFC[2], DZC[1], IOC[0])
+    uint32_t guest_mxcsr = 0x1F80u;                   // 0x44B8: Precomputed x86 MXCSR matching fpcr (all masked, sticky=0)
+    uint32_t host_mxcsr = 0x1F80u;                    // 0x44BC: Saved host MXCSR during JIT execution
+#ifndef MARIACHII_PUBLIC_BUILD
+    static constexpr uint32_t kMcrashPcRingEntries = 64u;
+    uint32_t mcrash_pc_idx = 0u;
+    uint32_t mcrash_pc_pad = 0u;
+    uint64_t mcrash_pc_ring[kMcrashPcRingEntries]{};
+#endif
 };
 
 static_assert(offsetof(CpuState, x) == 0x000);

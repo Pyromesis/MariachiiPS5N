@@ -3,6 +3,7 @@
 
 #include "ui/menu.h"
 #include "ui/creator.h"
+#include "ui/controller_finishes.h"
 #include "ui/perf_overlay.h"
 #include "ui/theme.h"
 
@@ -54,28 +55,6 @@ enum Glyph {
     GitHub,
     Hat
 };
-struct Finish {
-    const char* title;
-    uint32_t primary, accent = 0;
-};
-constexpr Finish colors[3][8]{{{"Glacier White", 0xeff0f7},
-                               {"Midnight Black", 0x26262b},
-                               {"Cosmic Red", 0xb51c43},
-                               {"Starlight Blue", 0x36b5e1},
-                               {"Galactic Purple", 0x7253a6},
-                               {"Nova Pink", 0xe83f8a}, {"Oro", 0xffbe43}, {"Aurora", 0x51e4d0, 0x7752e1}},
-                              {{"Light Blue & Light Red", 0x84cefb, 0xff866c},
-                               {"Light Purple & Light Green", 0xb8a3e3, 0xb3edbc},
-                               {"Poppy & Azure", 0xf45243, 0x4caaeb},
-                               {"Mint & Rose", 0x74e5cb, 0xf3a7c2},
-                               {"Pearl White", 0xe9ecf4},
-                               {"Graphite", 0x393b41}, {"Oro", 0xffbe43}, {"Aurora", 0x51e4d0, 0x7752e1}},
-                              {{"Graphite", 0x323337},
-                               {"Pearl White", 0xe5e5e9},
-                               {"Slate Blue", 0x335176},
-                               {"Berry", 0x822739},
-                               {"Forest", 0x245247},
-                               {"Lavender", 0x8d80a8}, {"Oro", 0xffbe43}, {"Aurora", 0x51e4d0, 0x7752e1}}};
 std::string TimeText(bool clock24, const std::tm& local) {
     char buf[32] = "";
     if (clock24) std::snprintf(buf, sizeof(buf), "%02d:%02d", local.tm_hour, local.tm_min);
@@ -297,7 +276,6 @@ private:
     void KeyboardPanel();
     void AboutPanel();
     void LicensesPanel();
-    void FrameGenSetupPanel();
     void Studio();
     void MappingPanel();
     void ArtworkPanel();
@@ -886,7 +864,6 @@ void MenuPainter::SettingsPanel() {
     const auto& hud = Words(0); // Performance overlay controls stay in English.
     const char* title = words.settings;
     const char* note = "";
-    std::string file_note;
     switch (m.page_) {
         case Page::Access: title = words.access; break;
         case Page::Sort: title = words.sort_library; break;
@@ -908,25 +885,19 @@ void MenuPainter::SettingsPanel() {
             break;
         case Page::Display: {
             title = words.display;
-            const char* fg_hint = words.gen_off;
-            if (c.frame_gen_mode == FrameGenMode::MihawkGen) {
-                fg_hint = words.gen_builtin;
-            } else if (c.frame_gen_mode == FrameGenMode::Lsfg4 && m.row_ == 1) {
-                file_note = m.lsfg4_info_.IsReady()
-                    ? std::string(words.dll_verified) + " " + m.lsfg4_info_.resolved_path
-                    : std::string(words.dll_install) + " " + gpu::DefaultLsfg4Directory(c.data_root);
-                fg_hint = file_note.c_str();
-            }
             const char* hints[]{
                 c.vsync_locked_60 ? words.vsync_on : words.vsync_off,
-                fg_hint,
-                words.gen_fps_hint, words.gen_guide,
                 words.bg_hint,
                 words.logo_hint,
                 words.time_hint,
                 c.offline ? words.privacy : words.events_hint,
                 c.offline ? words.privacy : words.download_hint,
-                words.privacy, words.clear_details};
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+                words.clear_details
+#else
+                words.privacy, words.clear_details
+#endif
+            };
             if (m.row_ >= 0 && m.row_ < static_cast<int>(std::size(hints))) {
                 note = hints[m.row_];
             }
@@ -998,33 +969,25 @@ void MenuPainter::SettingsPanel() {
         row(4, hud.theme, Sparkle);
         slider(5, "Size", Sliders, c.overlay_size_pct, MariachiiConfig::kMinOverlaySize, MariachiiConfig::kMaxOverlaySize);
     } else if (m.page_ == Page::Display) {
-        const std::string fg_val = (c.frame_gen_mode == FrameGenMode::Off)
-                                       ? std::string(words.off)
-                                       : std::string(MariachiiConfig::FrameGenModeName(c.frame_gen_mode));
-        const std::string target_val =
-            std::to_string(MariachiiConfig::SanitizeFrameGenTargetFps(c.frame_gen_target_fps)) + " FPS";
-        std::string lsfg_badge = m.Lsfg4Label(false);
-        if (m.lsfg4_info_.IsReady() && !m.lsfg4_info_.file_version.empty()) {
-            lsfg_badge += " (v" + m.lsfg4_info_.file_version + ")";
-        }
         row(0, "VSync", Display, "", c.vsync_locked_60);
-        row(1, words.gen_mode, Sparkle, fg_val);
-        row(2, words.gen_target, Sliders, target_val);
-        row(3, words.gen_setup, List, lsfg_badge);
-        row(4, words.backgrounds, Grid, "", c.background_art);
-        row(5, words.logos, Star, "", c.show_logos);
-        row(6, words.clock, Clock, "", c.clock24);
-        row(7, words.download_events, Star, "", c.download_events && !c.offline);
-        row(8, words.download, Sparkle, "", c.download_artwork && !c.offline);
-        row(9, words.offline, Muted, "", c.offline);
-        row(10, words.clear_art, Grid);
+        row(1, words.backgrounds, Grid, "", c.background_art);
+        row(2, words.logos, Star, "", c.show_logos);
+        row(3, words.clock, Clock, "", c.clock24);
+        row(4, words.download_events, Star, "", c.download_events && !c.offline);
+        row(5, words.download, Sparkle, "", c.download_artwork && !c.offline);
+        if (MariachiiConfig::OfflineModeAllowed()) {
+            row(6, words.offline, Muted, "", c.offline);
+            row(7, words.clear_art, Grid);
+        } else {
+            row(6, words.clear_art, Grid);
+        }
         Scroller(x + w - 24, y + 123, visible * 79 - 11, first, visible, m.RowCount());
     } else if (m.page_ == Page::Controls) {
         row(0, words.explore, Pad, ModelName(m.view_.model));
         row(1, words.mapping, Sliders);
         row(2, words.a_button, Pad, Physical(c.buttons.Source(1)));
         row(3, words.drift, Sliders, Percent(c.stick_deadzone_pct));
-        row(4, words.return_menu, Back, MariachiiConfig::QuitShortcut(c.quit_hotkey, c.interface_language));
+        row(4, words.quick_menu, Sliders, MariachiiConfig::QuitShortcut(c.quit_hotkey, c.interface_language));
         const char* preset[]{words.standard, words.cross_a, words.triggers, words.swap_sides, words.custom};
         row(5, words.presets, Sliders, preset[c.Preset()]);
     }
@@ -1170,68 +1133,11 @@ void MenuPainter::AboutPanel() {
     Hint(1367, 901, UiIcon::Square, words.licenses);
 }
 
-void MenuPainter::FrameGenSetupPanel() {
-    const float w = 1044.f, h = 842.f;
-    const float x = (1920.f - w) * .5f, y = (1080.f - h) * .5f;
-    Panel(x, y, w, h, words.gen_setup);
-
-    const auto& info = m.lsfg4_info_;
-    const bool ready = info.IsReady();
-    const bool old_v3 = (info.status == gpu::Lsfg4Status::OlderVersionLsfg3Only);
-    const Color status_col = ready ? H(0x1EE08A) : (old_v3 ? H(0xF59F00) : coral);
-
-    // Live DLL Detection Status Card
-    const float cx = x + 44.f, cw = w - 88.f;
-    r.DrawRect(cx, y + 114.f, cw, 112.f, 20.f, soft, status_col.WithAlpha(dark ? .65f : .55f), 2.f);
-    Circle(cx + 42.f, y + 170.f, 44.f, status_col.WithAlpha(.20f));
-    Icon(ready ? Check : Display, cx + 42.f, y + 170.f, 24.f, status_col);
-    Text(cx + 82.f, y + 150.f, m.Lsfg4Label(true), 25.f, ink, true, Left, cw - 104.f);
-    std::string sub = info.resolved_path;
-    if ((!c.interface_language || c.interface_language == InterfaceIndex("en-gb")) && !info.detail.empty()) {
-        sub = info.detail;
-    } else if (info.status == gpu::Lsfg4Status::Missing) {
-        sub = std::string(words.dll_install) + " " + gpu::DefaultLsfg4Directory(c.data_root);
-    } else if (ready || info.status == gpu::Lsfg4Status::IncompleteShaders) {
-        sub = "LSFG 4  ·  " + std::to_string(info.lsfg4_shader_count) + "/" +
-              std::to_string(gpu::Lsfg4Inspection::kExpectedShaderCount);
-        if (!info.file_version.empty()) sub += "  ·  v" + info.file_version;
-    }
-    Text(cx + 82.f, y + 188.f, sub.c_str(), 18.5f, muted, false, Left, cw - 104.f);
-
-    // Step-by-step Visual Instructions (3 numbered cards)
-    auto step_card = [&](float sy, const char* num, const char* heading,
-                         const char* line1, const char* code_path, bool accent_pill) {
-        r.DrawRect(cx, sy, cw, 134.f, 18.f, soft);
-        Circle(cx + 38.f, sy + 40.f, 34.f, accent);
-        Text(cx + 38.f, sy + 40.f, num, 19.f, white, true, Center);
-        Text(cx + 72.f, sy + 40.f, heading, 22.f, ink, true, Left, cw - 92.f);
-        Text(cx + 72.f, sy + 76.f, line1, 18.f, muted, false, Left, cw - 92.f);
-        if (code_path && *code_path) {
-            r.DrawRect(cx + 70.f, sy + 94.f, cw - 92.f, 30.f, 9.f,
-                       accent_pill ? accent.WithAlpha(dark ? .22f : .12f) : base.WithAlpha(.72f));
-            Text(cx + 84.f, sy + 109.f, code_path, 17.f, accent_pill ? accent : ink, true, Left, cw - 118.f);
-        }
-    };
-
-    step_card(y + 246.f, "1", words.dll_find, words.dll_browse,
-              "Steam\\steamapps\\common\\Lossless Scaling\\Lossless.dll", false);
-
-    const std::string target_path = gpu::DefaultLsfg4DllPath(c.data_root);
-    step_card(y + 396.f, "2", words.dll_copy, words.dll_transfer, target_path.c_str(), true);
-
-    step_card(y + 546.f, "3", words.dll_enable, words.dll_rescan_hint, words.dll_runtime, false);
-
-    r.DrawRect(cx, y + h - 102.f, cw, 1.f, 0.f, stroke);
-    Hint(cx + 52.f + std::min(298.f, r.MeasureText(words.dll_rescan, 25, true)),
-         y + h - 54.f, UiIcon::Cross, words.dll_rescan);
-    Hint(cx + cw - 12.f, y + h - 54.f, UiIcon::Circle, words.back);
-}
-
 void MenuPainter::LicensesPanel() {
     Panel(502, 196, 916, 688, words.licenses);
-    Text(960, 354, "Mariachii  ·  © 2026 Mihawk", 31, ink, true, Center, 814);
+    Text(960, 354, "PS5_Mariachii  ·  © 2026 Mihawk", 31, ink, true, Center, 814);
     Text(960, 408, words.license_summary, 22, ink, false, Center, 814);
-    Text(960, 452, "GNU GPL v3  ·  ui/LICENSE-Mariachii.txt", 20, muted, false, Center, 814);
+    Text(960, 452, "GPL-3.0-only (+ Sec. 7(b)/(c))  ·  github.com/mihawk-99  ·  ui/LICENSE-Mariachii.txt", 19, muted, false, Center, 814);
     r.DrawRect(553, 501, 814, 1, 0, stroke);
     Text(960, 541, "FFmpeg  ·  GNU LGPL v2.1+", 24, ink, true, Center, 814);
     Text(960, 578, kFFmpegCredit, 21, ink, false, Center, 814);
@@ -1398,7 +1304,7 @@ void MenuPainter::Studio() {
     } else {
         const unsigned finish_count = 6 + unsigned(m.Earned() >= 3) + unsigned(m.Earned() >= 6);
         for (unsigned i = 0; i < finish_count; ++i) {
-            const auto& sw = colors[model][i];
+            const auto& sw = kFinishes[model][i];
             const float x = 960 + (float(i) - float(finish_count - 1) * .5f) * 66, y = 929;
             if (i == v.finish) r.DrawRect(x - 30, y - 30, 60, 60, 30, clear, H(0x367af8), 4);
             r.DrawShadow(x - 21, y - 19, 42, 42, 21, H(0x18233a, .27f), 8);
@@ -1408,7 +1314,7 @@ void MenuPainter::Studio() {
         }
         Icon(ChevronLeft, 960 - 33 * (finish_count + 1), 929, 24, ink);
         Icon(ChevronRight, 960 + 33 * (finish_count + 1), 929, 24, ink);
-        Text(960, 995, colors[model][v.finish].title, 22, ink, true, Center);
+        Text(960, 995, kFinishes[model][v.finish].title, 22, ink, true, Center);
     }
     Hint(1847, 910, UiIcon::Cross, inspect ? words.hold : words.inspect);
     Hint(1847, 962, UiIcon::Square, words.mapping);
@@ -1575,7 +1481,6 @@ void MenuPainter::Draw() {
             else if (m.page_ == Page::Profile) ProfilePanel();
             else if (m.page_ == Page::Search || m.page_ == Page::Rename || m.page_ == Page::NewName) KeyboardPanel();
             else if (m.page_ >= Page::Shelves) MorePanels();
-            else if (m.page_ == Page::FrameGenSetup) FrameGenSetupPanel();
             else if (m.page_ == Page::About) AboutPanel();
             else if (m.page_ == Page::Licenses) LicensesPanel();
             else SettingsPanel();

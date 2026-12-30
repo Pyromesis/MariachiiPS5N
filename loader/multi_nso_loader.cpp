@@ -5,6 +5,7 @@
 #include "loader/nup_archive.h"
 #include "platform/ps5/log.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -41,33 +42,42 @@ uint32_t ApplyMod0Relocations(uint8_t* fastmem_base, uint64_t mod_base_va, uint6
     if (mod_size < 16) return 0;
     uint32_t mod0_rel = 0;
     std::memcpy(&mod0_rel, fastmem_base + mod_base_va + 4, 4);
-    if (mod0_rel == 0 || mod0_rel + sizeof(Mod0Header) > mod_size) return 0;
+    if (mod0_rel == 0 || mod0_rel > mod_size || mod_size - mod0_rel < sizeof(Mod0Header)) return 0;
 
     Mod0Header mh{};
     std::memcpy(&mh, fastmem_base + mod_base_va + mod0_rel, sizeof(mh));
     if (std::memcmp(mh.magic, "MOD0", 4) != 0) return 0;
 
-    const uint64_t dyn_va = mod_base_va + mod0_rel + static_cast<int64_t>(mh.dynamic_offset);
-    if (dyn_va < mod_base_va || dyn_va + sizeof(Elf64Dyn) > mod_base_va + mod_size) return 0;
+    const int64_t dyn_rel = static_cast<int64_t>(mod0_rel) + static_cast<int64_t>(mh.dynamic_offset);
+    if (dyn_rel < 0 || static_cast<uint64_t>(dyn_rel) > mod_size ||
+        mod_size - static_cast<uint64_t>(dyn_rel) < sizeof(Elf64Dyn)) {
+        return 0;
+    }
+    const uint64_t dyn_off = static_cast<uint64_t>(dyn_rel);
+    const uint64_t dyn_va = mod_base_va + dyn_off;
 
     uint64_t rela_off = 0, rela_sz = 0;
     for (size_t i = 0; i < 256; ++i) {
+        if (static_cast<uint64_t>(i) * sizeof(Elf64Dyn) > mod_size - dyn_off - sizeof(Elf64Dyn)) break;
         Elf64Dyn d{};
         std::memcpy(&d, fastmem_base + dyn_va + i * sizeof(Elf64Dyn), sizeof(d));
-        if (d.d_tag == 0) break;       // DT_NULL
+        if (d.d_tag == 0) break;             // DT_NULL
         if (d.d_tag == 7) rela_off = d.d_val; // DT_RELA
         if (d.d_tag == 8) rela_sz = d.d_val;  // DT_RELASZ
     }
-    if (rela_off == 0 || rela_sz == 0) return 0;
+    if (rela_off == 0 || rela_sz == 0 ||
+        rela_off >= mod_size || mod_size - rela_off < sizeof(Elf64Rela)) {
+        return 0;
+    }
 
     uint32_t applied = 0;
-    const size_t n = static_cast<size_t>(rela_sz / sizeof(Elf64Rela));
+    const uint64_t avail_entries = (mod_size - rela_off) / sizeof(Elf64Rela);
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(rela_sz / sizeof(Elf64Rela), avail_entries));
     for (size_t i = 0; i < n && i < 4'000'000u; ++i) {
-        if (rela_off + (i + 1) * sizeof(Elf64Rela) > mod_size) break;
         Elf64Rela r{};
         std::memcpy(&r, fastmem_base + mod_base_va + rela_off + i * sizeof(Elf64Rela), sizeof(r));
         const uint32_t rtype = static_cast<uint32_t>(r.r_info & 0xFFFFFFFFu);
-        if (rtype == 1027u && r.r_offset + 8 <= mod_size) { // R_AARCH64_RELATIVE
+        if (rtype == 1027u && mod_size >= 8ull && r.r_offset <= mod_size - 8ull) { // R_AARCH64_RELATIVE
             const uint64_t patched = mod_base_va + static_cast<uint64_t>(r.r_addend);
             std::memcpy(fastmem_base + mod_base_va + r.r_offset, &patched, 8);
             ++applied;
@@ -91,14 +101,16 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
         if (!mod.data || mod.size < sizeof(NsoHeader)) return out;
         NsoHeader hdr{};
         std::memcpy(&hdr, mod.data, sizeof(hdr));
-        if (std::memcmp(hdr.magic, "NSO0", 4) != 0) return out;
-
-        const uint64_t seg_end_text = static_cast<uint64_t>(hdr.text.memory_offset) + hdr.text.decompressed_size;
-        const uint64_t seg_end_ro = static_cast<uint64_t>(hdr.ro.memory_offset) + hdr.ro.decompressed_size;
-        const uint64_t seg_end_data = static_cast<uint64_t>(hdr.data.memory_offset) + hdr.data.decompressed_size + hdr.bss_size;
-        uint64_t total_sz = seg_end_text;
-        if (seg_end_ro > total_sz) total_sz = seg_end_ro;
-        if (seg_end_data > total_sz) total_sz = seg_end_data;
+        uint64_t total_sz = 0;
+        if (!NsoLoader::ValidateHeader(hdr, &total_sz) ||
+            total_sz > UINT64_MAX - (memory::kUnitSize - 1ull)) {
+            platform::Log("exefs: %s malformed NSO0 header (text=0x%x+0x%x ro=0x%x+0x%x data=0x%x+0x%x bss=0x%x total=0x%llx)",
+                          mod.name.c_str(), hdr.text.memory_offset, hdr.text.decompressed_size,
+                          hdr.ro.memory_offset, hdr.ro.decompressed_size,
+                          hdr.data.memory_offset, hdr.data.decompressed_size, hdr.bss_size,
+                          static_cast<unsigned long long>(total_sz));
+            return out;
+        }
         const uint64_t mapped_sz = AlignUp(total_sz, memory::kUnitSize);
         const size_t n_units = static_cast<size_t>(mapped_sz / memory::kUnitSize);
         if (cur_va + mapped_sz < cur_va || cur_va + mapped_sz > kCodeRegionEndVa) {
@@ -114,14 +126,47 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
             return out;
         }
 
-        for (size_t u = 0; u < n_units; ++u) {
+        uint64_t init_end = 0ull;
+        const auto extend_init = [&](const NsoSegmentHeader& s) {
+            const uint64_t end = static_cast<uint64_t>(s.memory_offset) + static_cast<uint64_t>(s.decompressed_size);
+            if (end > init_end) init_end = end;
+        };
+        extend_init(hdr.text);
+        extend_init(hdr.ro);
+        extend_init(hdr.data);
+        const uint64_t aligned_init = AlignUp(init_end, memory::kUnitSize);
+        const uint64_t bss_tail_sz = (mapped_sz > aligned_init) ? (mapped_sz - aligned_init) : 0ull;
+        // Large zero-initialized .bss tails (>= 4 MiB, up to multi-GiB static arenas) fault in lazily
+        // on demand via GuestMemory's SIGSEGV handler instead of burning Direct Memory at load time.
+        const bool lazy_bss = (bss_tail_sz >= (4ull << 20));
+        const uint64_t eager_sz = lazy_bss ? aligned_init : mapped_sz;
+        const size_t eager_units = static_cast<size_t>(eager_sz / memory::kUnitSize);
+
+        for (size_t u = 0; u < eager_units; ++u) {
             if (!mem.EnsureWarm(cur_unit + u) ||
                 !mem.MapFastmemUnit(cur_va + u * memory::kUnitSize, cur_unit + u)) {
                 return out;
             }
         }
         uint8_t* dst = mem.FastmemBase() + cur_va;
-        std::memset(dst, 0, mapped_sz);
+        if (eager_sz > 0ull) {
+            std::memset(dst, 0, eager_sz);
+        }
+        if (lazy_bss) {
+            if (!mem.AddLazyFastmemRange(cur_va + eager_sz, bss_tail_sz, cur_unit + eager_units)) {
+                for (size_t u = eager_units; u < n_units; ++u) {
+                    if (!mem.EnsureWarm(cur_unit + u) ||
+                        !mem.MapFastmemUnit(cur_va + u * memory::kUnitSize, cur_unit + u)) {
+                        return out;
+                    }
+                }
+                std::memset(dst + eager_sz, 0, bss_tail_sz);
+            } else {
+                platform::Log("exefs: %s lazy .bss registered va=0x%llx sz=%llu MiB",
+                              mod.name.c_str(), static_cast<unsigned long long>(cur_va + eager_sz),
+                              static_cast<unsigned long long>(bss_tail_sz >> 20));
+            }
+        }
 
         const bool is_zbic = (hdr.flags & 0x80u) != 0;
         auto load_seg = [&](const char* seg_name, const NsoSegmentHeader& s, uint32_t comp_sz, bool comp) -> bool {
@@ -179,6 +224,11 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
 
         LoadedNso ln{};
         ln.ok = true;
+        {
+            const size_t nlen = mod.name.size() < sizeof(ln.name) - 1u ? mod.name.size() : sizeof(ln.name) - 1u;
+            std::memcpy(ln.name, mod.name.data(), nlen);
+            ln.name[nlen] = '\0';
+        }
         ln.base_va = cur_va;
         ln.entry_pc = cur_va + hdr.text.memory_offset;
         ln.text_offset = hdr.text.memory_offset;
@@ -188,6 +238,7 @@ LoadedMultiNso MultiNsoLoader::LoadChain(memory::GuestMemory& mem,
         ln.ro_size = hdr.ro.decompressed_size;
         ln.data_size = hdr.data.decompressed_size;
         ln.bss_size = hdr.bss_size;
+        ln.mapped_size = mapped_sz;
         ln.was_lz4 = (hdr.flags & 7u) != 0;
         out.modules.push_back(ln);
 

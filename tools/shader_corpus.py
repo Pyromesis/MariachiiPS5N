@@ -11,6 +11,13 @@ import shutil
 import subprocess
 import sys
 
+if __package__:
+    from . import ps5_lock
+    from . import qa_provenance
+else:
+    import ps5_lock
+    import qa_provenance
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_QA_DIR = os.environ.get("MARIACHII_QA_DIR", os.path.expanduser("~/.local/share/mariachii-qa"))
 DEFAULT_CORPUS_DIR = os.path.join(DEFAULT_QA_DIR, "shader_corpus")
@@ -18,6 +25,10 @@ DEFAULT_BANK_DIR = os.path.join(DEFAULT_QA_DIR, "mframe_bank")
 DEFAULT_BIN = os.environ.get(
     "MARIACHII_SHADER_SWEEP_BIN",
     os.path.join(REPO_ROOT, "build-host", "mariachii-shader-sweep"),
+)
+DEFAULT_ACO_BIN = os.environ.get(
+    "MARIACHII_ACO_CHECK_BIN",
+    os.path.join(REPO_ROOT, "build-host", "mariachii-aco-check"),
 )
 
 DEFAULT_VK_ENV = {
@@ -91,7 +102,7 @@ def discover_mframes(bank_dir):
     found = []
     for root, _dirs, files in os.walk(bank_dir):
         for name in files:
-            if name.endswith(".mframe"):
+            if name.endswith((".mframe", ".mseq")):
                 found.append(os.path.join(root, name))
     found.sort()
     return found
@@ -124,6 +135,7 @@ def cmd_harvest(args):
     return 0 if failures == 0 else 1
 
 
+@ps5_lock.session("harvest PS5 shader cache")
 def pull_ps5_cache_files(host, port, dest_dir, timeout=30):
     os.makedirs(dest_dir, exist_ok=True)
     ftp = ftplib.FTP()
@@ -155,6 +167,19 @@ def cmd_harvest_ps5_cache(args):
     if not check_binary(args.bin):
         return 2
     ensure_corpus_layout(args.corpus)
+    aco_base_path = os.path.join(args.corpus, "aco_baseline.json")
+    if os.path.isfile(aco_base_path):
+        with open(aco_base_path, "r", encoding="utf-8") as fp:
+            abase = json.load(fp)
+        print(
+            f"  aco_baseline: total={abase.get('total', 0)} "
+            f"aco_fail={abase.get('aco_fail', 0)} "
+            f"hazard_fail={abase.get('hazard_fail', 0)} "
+            f"max_vgprs={abase.get('max_vgprs', 0)} "
+            f"max_scratch={abase.get('max_scratch_bytes', 0)}"
+        )
+    else:
+        print("  aco_baseline: none")
     cache_dir = os.path.join(args.corpus, "ps5_cache")
     if not args.host:
         if __package__:
@@ -171,15 +196,138 @@ def cmd_harvest_ps5_cache(args):
     return run_sweep_bin(cmd)
 
 
+def _attach_corpus_provenance(report_path, prov, runner_bin, selection_scope, is_full,
+                              reports_dir, kind, convenience_name, full_name, explicit_out):
+    if not report_path or not os.path.isfile(report_path):
+        return
+    try:
+        with open(report_path, "r", encoding="utf-8") as fp:
+            report = json.load(fp)
+    except (OSError, json.JSONDecodeError):
+        return
+    qa_provenance.finalize_provenance(prov, runner_bin)
+    report["provenance"] = prov
+    report["selection_scope"] = selection_scope
+
+    # Synthesize item rows from ok_hashes / failed_hashes when results list is absent.
+    def _synth_view(rep):
+        if rep is None:
+            return None
+        if isinstance(rep.get("results"), list):
+            return rep
+        items = []
+        for h in rep.get("ok_hashes", []) or []:
+            items.append({"id": str(h), "status": "PASS"})
+        for h in rep.get("failed_hashes", []) or []:
+            items.append({"id": str(h), "status": "FAIL"})
+        if not items:
+            return None
+        view = dict(rep)
+        view["results"] = items
+        return view
+
+    prev_ref_path = os.path.join(reports_dir, full_name if is_full else convenience_name)
+    if not os.path.isfile(prev_ref_path):
+        prev_ref_path = os.path.join(reports_dir, full_name)
+    prev_report = None
+    if os.path.isfile(prev_ref_path) and os.path.abspath(prev_ref_path) != os.path.abspath(report_path):
+        try:
+            with open(prev_ref_path, "r", encoding="utf-8") as fp:
+                prev_report = json.load(fp)
+        except (OSError, json.JSONDecodeError):
+            prev_report = None
+    cmp_res = qa_provenance.compare_runs(_synth_view(prev_report), _synth_view(report) or report)
+    report["comparison"] = cmp_res
+    imm_path, conv_path = qa_provenance.write_scoped_report(
+        reports_dir,
+        kind,
+        report,
+        scope=selection_scope,
+        is_full=is_full,
+        convenience_name=convenience_name,
+        full_name=full_name,
+        explicit_out=explicit_out,
+    )
+    print(f"Provenance report: immutable={imm_path} pointer={conv_path}")
+    print(qa_provenance.format_comparison_summary(cmp_res))
+
+
 def cmd_sweep(args):
+    reports_dir = os.path.join(args.corpus, "reports")
+    if getattr(args, "aco_gfx1030", False):
+        aco_bin = args.aco_bin
+        if not check_binary(aco_bin):
+            return 2
+        ensure_corpus_layout(args.corpus)
+        report_path = args.json_out or os.path.join(reports_dir, "aco_latest.json")
+        default_baseline = os.path.join(args.corpus, "aco_baseline.json")
+        baseline_path = args.baseline
+        if not baseline_path and not args.no_baseline and os.path.isfile(default_baseline):
+            baseline_path = default_baseline
+        scope_parts = ["aco_gfx1030", f"stage:{args.stage}"]
+        if getattr(args, "origin_filter", ""):
+            scope_parts.append(f"origin:{args.origin_filter}")
+        if getattr(args, "validate_aco_ir", False):
+            scope_parts.append("validate_aco_ir")
+        selection_scope = ";".join(scope_parts)
+        is_full = (args.stage == "all") and (not getattr(args, "origin_filter", ""))
+        prov = qa_provenance.collect_provenance(
+            REPO_ROOT,
+            aco_bin,
+            selection_scope=selection_scope,
+            cache_mode="no-cache" if getattr(args, "no_cache", False) else "default",
+            extra={"corpus": str(args.corpus)},
+        )
+        cmd = [
+            aco_bin,
+            "--corpus", args.corpus,
+            "--stage", args.stage,
+            "--json-out", report_path,
+        ]
+        if args.jobs:
+            cmd.extend(["--jobs", str(args.jobs)])
+        if getattr(args, "origin_filter", ""):
+            cmd.extend(["--origin-filter", args.origin_filter])
+        if getattr(args, "validate_aco_ir", False):
+            cmd.append("--validate-aco-ir")
+        if getattr(args, "no_cache", False):
+            cmd.append("--no-cache")
+        if baseline_path:
+            cmd.extend(["--baseline", baseline_path])
+        if args.strict:
+            cmd.append("--strict")
+        rc = run_sweep_bin(cmd, use_vk_env=False)
+        _attach_corpus_provenance(
+            report_path, prov, aco_bin, selection_scope, is_full,
+            reports_dir, "shader_aco", "aco_latest.json", "aco_last_full_report.json",
+            args.json_out or None,
+        )
+        if args.update_baseline:
+            if rc == 0 and os.path.isfile(report_path):
+                shutil.copyfile(report_path, default_baseline)
+                print(f"Updated ACO baseline: {default_baseline}")
+            else:
+                print(f"warning: refusing to update ACO baseline after non-zero exit ({rc})", file=sys.stderr)
+        return rc
+
     if not check_binary(args.bin):
         return 2
     ensure_corpus_layout(args.corpus)
-    report_path = args.json_out or os.path.join(args.corpus, "reports", "latest.json")
+    report_path = args.json_out or os.path.join(reports_dir, "latest.json")
     default_baseline = os.path.join(args.corpus, "baseline.json")
     baseline_path = args.baseline
     if not baseline_path and not args.no_baseline and os.path.isfile(default_baseline):
         baseline_path = default_baseline
+    scope_parts = ["vk_compile" if args.vk_compile else "spirv", f"stage:{args.stage}"]
+    selection_scope = ";".join(scope_parts)
+    is_full = (args.stage == "all")
+    prov = qa_provenance.collect_provenance(
+        REPO_ROOT,
+        args.bin,
+        selection_scope=selection_scope,
+        cache_mode="none",
+        extra={"corpus": str(args.corpus)},
+    )
 
     cmd = [
         args.bin,
@@ -197,6 +345,11 @@ def cmd_sweep(args):
         cmd.append("--strict")
 
     rc = run_sweep_bin(cmd, use_vk_env=args.vk_compile)
+    _attach_corpus_provenance(
+        report_path, prov, args.bin, selection_scope, is_full,
+        reports_dir, "shader_sweep", "latest.json", "last_full_report.json",
+        args.json_out or None,
+    )
     if args.update_baseline:
         if rc == 0 and os.path.isfile(report_path):
             shutil.copyfile(report_path, default_baseline)
@@ -234,6 +387,19 @@ def cmd_status(args):
         )
     else:
         print("  baseline: none")
+    aco_base_path = os.path.join(args.corpus, "aco_baseline.json")
+    if os.path.isfile(aco_base_path):
+        with open(aco_base_path, "r", encoding="utf-8") as fp:
+            abase = json.load(fp)
+        print(
+            f"  aco_baseline: total={abase.get('total', 0)} "
+            f"aco_fail={abase.get('aco_fail', 0)} "
+            f"hazard_fail={abase.get('hazard_fail', 0)} "
+            f"max_vgprs={abase.get('max_vgprs', 0)} "
+            f"max_scratch={abase.get('max_scratch_bytes', 0)}"
+        )
+    else:
+        print("  aco_baseline: none")
     cache_dir = os.path.join(args.corpus, "ps5_cache")
     if os.path.isdir(cache_dir):
         sizes = []
@@ -246,10 +412,76 @@ def cmd_status(args):
     return 0
 
 
+def cmd_profile_hot(args):
+    import csv
+    cache_path = os.path.join(args.corpus, "aco_result_cache.tsv")
+    if not os.path.isfile(cache_path):
+        print(f"error: ACO result cache not found: {cache_path}", file=sys.stderr)
+        return 2
+    rows = []
+    with open(cache_path, "r", encoding="utf-8") as fp:
+        for r in csv.reader(fp, delimiter="\t"):
+            if not r or r[0].startswith("#") or len(r) < 7:
+                continue
+            rows.append({
+                "key": r[0],
+                "vgprs": int(r[1]),
+                "sgprs": int(r[2]),
+                "scratch_bytes": int(r[3]),
+                "lds_bytes": int(r[4]),
+                "code_bytes": int(r[5]),
+                "max_waves": int(r[6]),
+            })
+    total = len(rows)
+    if total == 0:
+        print("Oberon I-cache profile: 0 entries")
+        return 0
+    over_32k = [r for r in rows if r["code_bytes"] > 32768]
+    scratch = [r for r in rows if r["scratch_bytes"] > 0]
+    vgpr_hi = [r for r in rows if r["vgprs"] > 48]
+    total_mb = sum(r["code_bytes"] for r in rows) / (1024.0 * 1024.0)
+    top_n = max(1, args.top)
+    top_code = sorted(over_32k, key=lambda r: r["code_bytes"], reverse=True)[:top_n]
+    top_scratch = sorted(scratch, key=lambda r: r["scratch_bytes"], reverse=True)[:top_n]
+    summary = {
+        "total": total,
+        "code_gt_32kb": len(over_32k),
+        "code_gt_32kb_pct": round(100.0 * len(over_32k) / total, 2),
+        "scratch_gt_0": len(scratch),
+        "scratch_gt_0_pct": round(100.0 * len(scratch) / total, 2),
+        "vgprs_gt_48": len(vgpr_hi),
+        "vgprs_gt_48_pct": round(100.0 * len(vgpr_hi) / total, 2),
+        "total_code_mb": round(total_mb, 2),
+        "max_code_bytes": max(r["code_bytes"] for r in rows),
+        "max_scratch_bytes": max(r["scratch_bytes"] for r in rows),
+        "max_vgprs": max(r["vgprs"] for r in rows),
+        "top_code": top_code,
+        "top_scratch": top_scratch,
+    }
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(
+            f"Oberon I-cache profile (n={total}): "
+            f"code>32KB={summary['code_gt_32kb']} ({summary['code_gt_32kb_pct']}%) "
+            f"scratch>0={summary['scratch_gt_0']} ({summary['scratch_gt_0_pct']}%) "
+            f"vgprs>48={summary['vgprs_gt_48']} ({summary['vgprs_gt_48_pct']}%) "
+            f"total_code={summary['total_code_mb']} MiB"
+        )
+        print(f"Top {len(top_code)} code>32KB:")
+        for r in top_code:
+            print(f"  {r['key'][:12]} code={r['code_bytes']}B vgpr={r['vgprs']} sgpr={r['sgprs']} scratch={r['scratch_bytes']}B waves={r['max_waves']}")
+        print(f"Top {len(top_scratch)} scratch>0:")
+        for r in top_scratch:
+            print(f"  {r['key'][:12]} scratch={r['scratch_bytes']}B code={r['code_bytes']}B vgpr={r['vgprs']} lds={r['lds_bytes']}B waves={r['max_waves']}")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="Private SM86/SM53 shader corpus sweep tool")
     parser.add_argument("--corpus", default=DEFAULT_CORPUS_DIR, help="Path to shader corpus directory")
     parser.add_argument("--bin", default=DEFAULT_BIN, help="Path to mariachii-shader-sweep binary")
+    parser.add_argument("--aco-bin", default=DEFAULT_ACO_BIN, help="Path to mariachii-aco-check binary")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Create corpus directory layout")
@@ -275,6 +507,13 @@ def build_parser():
 
     p_sw = sub.add_parser("sweep", help="Compile and validate all shaders in the corpus")
     p_sw.add_argument("--vk-compile", action="store_true", help="Run headless Vulkan module/pipeline checks")
+    p_sw.add_argument("--aco-gfx1030", action="store_true",
+                      help="Layer 6C: compile corpus via PS5_Mesa RADV/ACO gfx1030 + static hang/hazard checks")
+    p_sw.add_argument("--origin-filter", default="", help="Only sweep corpus entries matching origin substring")
+    p_sw.add_argument("--validate-aco-ir", action="store_true",
+                      help="Enable ACO_DEBUG=validateir,validatera during corpus sweep (slower deep audit)")
+    p_sw.add_argument("--no-cache", action="store_true",
+                      help="Bypass content-addressed ACO verification cache and recompile every shader")
     p_sw.add_argument("--jobs", type=int, default=0, help="Worker thread count")
     p_sw.add_argument("--stage", default="all", choices=("all", "vs", "gs", "fs", "cs", "task", "mesh"))
     p_sw.add_argument("--baseline", default="", help="Override baseline JSON path")
@@ -286,6 +525,11 @@ def build_parser():
 
     p_st = sub.add_parser("status", help="Show shader corpus summary")
     p_st.set_defaults(func=cmd_status)
+
+    p_ph = sub.add_parser("profile-hot", help="Summarize Oberon 32 KB WGP I-cache / VGPR / scratch stats")
+    p_ph.add_argument("--top", type=int, default=10)
+    p_ph.add_argument("--json", action="store_true")
+    p_ph.set_defaults(func=cmd_profile_hot)
     return parser
 
 

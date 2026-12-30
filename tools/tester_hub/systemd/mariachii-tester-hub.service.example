@@ -1,0 +1,32 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+
+[Unit]
+Description=Mariachii Closed Dev-Tester Hub (Split Ingest + Admin Server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mariachii-hub
+Group=mariachii-hub
+WorkingDirectory=/opt/PS5_Mariachii
+EnvironmentFile=/etc/mariachii-tester-hub/tester-hub.env
+ExecStart=/usr/bin/python3 -B /opt/PS5_Mariachii/tools/tester_hub/server.py
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/mariachii-tester-hub /var/lib/mariachii-qa
+MemoryMax=12G
+
+[Install]
+WantedBy=multi-user.target

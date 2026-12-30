@@ -24,6 +24,12 @@ namespace mariachii::gpu {
 // - VK_EXT_external_memory_host (zero-copy direct-memory import)
 struct VkContext {
     VkInstance instance = VK_NULL_HANDLE;
+#ifdef MARIACHII_HOST_BUILD
+    // A desktop window supplies its platform extensions and owns surface setup.
+    const char* const* host_surface_extensions = nullptr;
+    uint32_t host_surface_extension_count = 0;
+    VkResult (*host_acquire)(VkContext&, VkSemaphore, uint32_t*) = nullptr;
+#endif
 #if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
     VkDebugReportCallbackEXT debug_report_callback = VK_NULL_HANDLE;
     PFN_vkDestroyDebugReportCallbackEXT DestroyDebugReportCallbackEXT = nullptr;
@@ -173,6 +179,8 @@ struct VkContext {
     PFN_vkCmdSetPrimitiveRestartEnable CmdSetPrimitiveRestartEnable = nullptr;
     PFN_vkCmdSetRasterizerDiscardEnable CmdSetRasterizerDiscardEnable = nullptr;
     bool has_vk13_dyn_state = false;
+    bool has_pipeline_creation_cache_control = false;
+    bool has_image_atomic_int64 = false;
     // VK_EXT_extended_dynamic_state3 (eliminates blend/write-mask/depth-clamp/A2C PSO permutations)
     PFN_vkCmdSetColorBlendEnableEXT CmdSetColorBlendEnableEXT = nullptr;
     PFN_vkCmdSetColorBlendEquationEXT CmdSetColorBlendEquationEXT = nullptr;
@@ -216,6 +224,8 @@ struct VkContext {
     PFN_vkCmdBeginTransformFeedbackEXT CmdBeginTransformFeedbackEXT = nullptr;
     PFN_vkCmdEndTransformFeedbackEXT CmdEndTransformFeedbackEXT = nullptr;
     bool has_transform_feedback = false;
+    bool has_provoking_vertex_last = false;
+    bool has_fragment_shader_barycentric = false;
     PFN_vkCmdPushConstants CmdPushConstants = nullptr;
     PFN_vkCmdDraw CmdDraw = nullptr;
     PFN_vkCmdDrawIndirect CmdDrawIndirect = nullptr;
@@ -234,6 +244,7 @@ struct VkContext {
     PFN_vkCmdCopyImageToBuffer CmdCopyImageToBuffer = nullptr;
     PFN_vkCmdCopyImage CmdCopyImage = nullptr;
     PFN_vkCmdBlitImage CmdBlitImage = nullptr;
+    PFN_vkCmdResolveImage CmdResolveImage = nullptr;
     PFN_vkCmdClearColorImage CmdClearColorImage = nullptr;
     PFN_vkCmdClearDepthStencilImage CmdClearDepthStencilImage = nullptr;
     PFN_vkCmdClearAttachments CmdClearAttachments = nullptr;
@@ -268,13 +279,15 @@ struct VkContext {
     bool Init(bool enable_wsi_swapchain = false);
     void Shutdown();
 
-    // Switches PS5 WSI videoout flip rate between 119.88 Hz (rate=0, when adaptive FrameGen
-    // targets >60 FPS on a 120 Hz display) and 59.94 Hz (rate=1, native 60 FPS / Frontend).
+    // Changes the output cadence on displays capable of 119.88 Hz.
     bool SetHighRefreshOutput(bool enable);
 
     // Mandatory waits only return when it is safe to reclaim the resource.
-    static void WaitSubmitted(PFN_vkWaitForFences wait, VkDevice dev, VkFence fence);
-    void WaitFence(VkFence fence) const { WaitSubmitted(WaitForFences, device, fence); }
+    static void WaitSubmitted(PFN_vkWaitForFences wait, VkDevice dev, VkFence fence,
+                              const char* tag = "fence");
+    void WaitFence(VkFence fence, const char* tag = "fence") const {
+        WaitSubmitted(WaitForFences, device, fence, tag);
+    }
     void ResetFence(VkFence fence) const;
     void WaitDevice() const;
     // The caller owns an idle pool for this slot. Never reset a pending pool.

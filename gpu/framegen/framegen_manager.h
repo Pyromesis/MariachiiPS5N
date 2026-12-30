@@ -7,7 +7,6 @@
 #include "gpu/framegen/lsfg4_engine.h"
 #include "gpu/framegen/mihawkgen_engine.h"
 #include "gpu/vk_context.h"
-#include "ui/config.h"
 
 #include <atomic>
 #include <cstdint>
@@ -20,6 +19,9 @@ class PerfOverlay;
 }
 
 namespace mariachii::gpu {
+
+// Only the standalone host tests select an interpolation engine.
+enum class FrameGenMode : uint32_t { Off = 0, MihawkGen = 1, Lsfg4 = 2 };
 
 // Coordinates Adaptive Frame Generation (MihawkGen built-in neural network OR user-provided
 // LSFG 4 runtime DLL) on top of ParallelRecorder's WSI presentation path.
@@ -45,7 +47,7 @@ public:
 
     struct InitParams {
         VkContext* ctx = nullptr;
-        ui::FrameGenMode mode = ui::FrameGenMode::MihawkGen;
+        FrameGenMode mode = FrameGenMode::Off;
         uint32_t target_fps = 120u;
         bool vsync_enabled = true;
         uint32_t width = 1920u;
@@ -77,9 +79,9 @@ public:
     bool Init(const InitParams& params, std::string* out_error = nullptr);
     void Shutdown();
 
-    bool IsEnabled() const { return active_mode_ != ui::FrameGenMode::Off && initialized_; }
-    ui::FrameGenMode ActiveMode() const { return active_mode_; }
-    ui::FrameGenMode RequestedMode() const { return requested_mode_; }
+    bool IsEnabled() const { return active_mode_ != FrameGenMode::Off && initialized_; }
+    FrameGenMode ActiveMode() const { return active_mode_; }
+    FrameGenMode RequestedMode() const { return requested_mode_; }
     const std::string& StatusMessage() const { return status_msg_; }
     uint32_t TargetFps() const { return scheduler_.GetConfig().target_fps; }
     uint32_t EffectiveTargetMilliHz() const { return scheduler_.EffectiveTargetMilliHz(); }
@@ -201,8 +203,8 @@ private:
     void ExecuteFollowupBatch();
 
     VkContext* ctx_ = nullptr;
-    ui::FrameGenMode requested_mode_ = ui::FrameGenMode::Off;
-    ui::FrameGenMode active_mode_ = ui::FrameGenMode::Off;
+    FrameGenMode requested_mode_ = FrameGenMode::Off;
+    FrameGenMode active_mode_ = FrameGenMode::Off;
     std::string status_msg_;
 
     uint32_t width_ = 0;

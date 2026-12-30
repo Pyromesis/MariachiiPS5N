@@ -4,7 +4,10 @@
 #include "kernel/frame_timeline.h"
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"
+#include "gpu/attachment_plan.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "platform/sigaltstack_guard.h"
+#include "shader/descriptor_plan.h"
 #include "gpu/constant_plan.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
@@ -27,20 +30,161 @@ extern "C" int sceKernelUsleep(uint32_t microseconds);
 
 namespace mariachii::gpu {
 
+struct PrivDescCacheEntry {
+    uint64_t hash = 0ull;
+    uint32_t pipe_id = 0u;
+    uint32_t src_draw_idx = UINT32_MAX;
+    uint32_t desc_off = 0u;
+    uint32_t gen = 0u;
+};
+
+struct alignas(64) PrivateWorkerDescCache {
+    static constexpr uint32_t kSets = 256u;
+    static constexpr uint32_t kWays = 2u;
+    static constexpr uint32_t kBufSets = 256u;
+    static constexpr uint32_t kCisSets = 512u;
+    const ParallelRecorder* owner = nullptr;
+    uint64_t desc_base = 0ull;
+    uint32_t epoch = 0u;
+    uint32_t local_gen = 0u;
+    uint32_t reuse_probe_rem = 16u;
+    uint32_t reuse_probe_hits = 0u;
+    uint32_t reuse_skip_rem = 0u;
+    uint8_t lru[kSets]{};
+    uint8_t buf_lru[kBufSets]{};
+    uint8_t cis_lru[kCisSets]{};
+    PrivDescCacheEntry ways[kSets][kWays]{};
+};
+
+static PrivateWorkerDescCache g_worker_desc_caches[ParallelRecorder::kMaxWorkers]{};
+
+struct InlineBufDescProbe {
+    std::atomic<uintptr_t> ready_dev{0u};
+    pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+    bool ubo_ok = false;
+    bool ssbo_ok = false;
+    uint32_t ubo_word3 = 0u;
+    uint32_t ssbo_word3 = 0u;
+};
+
+static InlineBufDescProbe g_inline_buf_probe{};
+
+static inline bool ProbeInlineBufDescType(VkContext* ctx, VkDescriptorType dtype, uint64_t va1, uint64_t va2,
+                                          uint64_t va3, uint32_t* out_word3) noexcept {
+    if (ctx == nullptr || ctx->device == VK_NULL_HANDLE || ctx->GetDescriptorEXT == nullptr) return false;
+    if (va1 == 0ull || va2 == 0ull || va3 == 0ull) return false;
+    auto fetch = [&](uint64_t va, uint32_t sz, uint32_t out[4]) {
+        VkDescriptorAddressInfoEXT ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+        ai.address = va;
+        ai.range = sz;
+        ai.format = VK_FORMAT_UNDEFINED;
+        VkDescriptorGetInfoEXT gi{};
+        gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+        gi.type = dtype;
+        if (dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) gi.data.pUniformBuffer = &ai;
+        else gi.data.pStorageBuffer = &ai;
+        std::memset(out, 0, 16u);
+        ctx->GetDescriptorEXT(ctx->device, &gi, 16u, out);
+    };
+    uint32_t d1[4], d2[4], d3[4];
+    fetch(va1, 0x104u, d1);
+    fetch(va2, 0x201u, d2);
+    fetch(va3, 0x400u, d3);
+    if (d1[0] != static_cast<uint32_t>(va1) || d2[0] != static_cast<uint32_t>(va2) ||
+        d3[0] != static_cast<uint32_t>(va3)) {
+        return false;
+    }
+    if ((d1[1] & ~0xFFFFu) != 0u || (d2[1] & ~0xFFFFu) != 0u || (d3[1] & ~0xFFFFu) != 0u) {
+        return false;
+    }
+    if (d1[1] != static_cast<uint32_t>(va1 >> 32) || d2[1] != static_cast<uint32_t>(va2 >> 32) ||
+        d3[1] != static_cast<uint32_t>(va3 >> 32)) {
+        return false;
+    }
+    if (d1[2] != 0x104u || d2[2] != 0x204u || d3[2] != 0x400u) {
+        return false;
+    }
+    if (d1[3] == 0u || d1[3] != d2[3] || d1[3] != d3[3]) {
+        return false;
+    }
+    *out_word3 = d1[3];
+    return true;
+}
+
+InlineBufDescProbeInfo EnsureInlineBufDescProbe(VkContext* ctx, uint64_t def_ubo_va,
+                                                const DeviceBumpBuffer& ubo_ring,
+                                                const DeviceBumpBuffer& ssbo_pool,
+                                                const DeviceBumpBuffer& vtx_ring) {
+    if (ctx == nullptr || ctx->device == VK_NULL_HANDLE) return {};
+    const uintptr_t dev_u = reinterpret_cast<uintptr_t>(ctx->device);
+    if (__builtin_expect(g_inline_buf_probe.ready_dev.load(std::memory_order_acquire) != dev_u, 0)) {
+        pthread_mutex_lock(&g_inline_buf_probe.mtx);
+        if (g_inline_buf_probe.ready_dev.load(std::memory_order_relaxed) != dev_u) {
+            const size_t ubo_dsz = ctx->desc_buf_props.uniformBufferDescriptorSize;
+            const size_t ssbo_dsz = ctx->desc_buf_props.storageBufferDescriptorSize;
+            const size_t cis_dsz = ctx->desc_buf_props.combinedImageSamplerDescriptorSize;
+            (void)cis_dsz;
+            bool u_ok = false, s_ok = false;
+            uint32_t u_w3 = 0u, s_w3 = 0u;
+            if (ubo_dsz == 16u && ssbo_dsz == 16u && def_ubo_va != 0ull &&
+                ubo_ring.Handle() != VK_NULL_HANDLE && ubo_ring.Capacity() >= 4096u) {
+                const uint64_t va1 = def_ubo_va;
+                const uint64_t va2 = ubo_ring.GpuBase() + 0x240ull;
+                const uint64_t va3 = (ssbo_pool.Handle() != VK_NULL_HANDLE && ssbo_pool.GpuBase() != 0ull &&
+                                      ssbo_pool.Capacity() >= 4096u)
+                                         ? (ssbo_pool.GpuBase() + 0x480ull)
+                                         : ((vtx_ring.Handle() != VK_NULL_HANDLE && vtx_ring.GpuBase() != 0ull &&
+                                             vtx_ring.Capacity() >= 4096u)
+                                                ? (vtx_ring.GpuBase() + 0x480ull)
+                                                : (ubo_ring.GpuBase() + 0x880ull));
+                u_ok = ProbeInlineBufDescType(ctx, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, va1, va2, va3, &u_w3);
+                s_ok = ProbeInlineBufDescType(ctx, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, va1, va2, va3, &s_w3);
+            }
+            g_inline_buf_probe.ubo_ok = u_ok;
+            g_inline_buf_probe.ubo_word3 = u_w3;
+            g_inline_buf_probe.ssbo_ok = s_ok;
+            g_inline_buf_probe.ssbo_word3 = s_w3;
+            g_inline_buf_probe.ready_dev.store(dev_u, std::memory_order_release);
+#ifndef MARIACHII_PUBLIC_BUILD
+            platform::Log("gpu_rec: inline_buf_desc ubo=%d(w3=0x%08x) ssbo=%d(w3=0x%08x) dsz=%zu/%zu cis=%zu",
+                          u_ok ? 1 : 0, u_w3, s_ok ? 1 : 0, s_w3, ubo_dsz, ssbo_dsz, cis_dsz);
+#endif
+        }
+        pthread_mutex_unlock(&g_inline_buf_probe.mtx);
+    }
+    return {g_inline_buf_probe.ubo_ok, g_inline_buf_probe.ssbo_ok,
+            g_inline_buf_probe.ubo_word3, g_inline_buf_probe.ssbo_word3};
+}
+
+static inline void CopyCisDescBytes(void* dst, const void* src, size_t cis_dsz) noexcept {
+    if (cis_dsz == 96u) std::memcpy(dst, src, 96u);
+    else if (cis_dsz == 64u) std::memcpy(dst, src, 64u);
+    else if (cis_dsz == 48u) std::memcpy(dst, src, 48u);
+    else if (cis_dsz == 32u) std::memcpy(dst, src, 32u);
+    else std::memcpy(dst, src, cis_dsz);
+}
+
 static inline void WaitSpinOrBackoff(uint32_t& spins, uint32_t spin_limit = 8192u) noexcept {
     if (spins < spin_limit) {
         _mm_pause();
         ++spins;
+#ifdef MARIACHII_HOST_BUILD
     } else if (spins < spin_limit * 8u) {
         sched_yield();
         ++spins;
     } else {
-#ifdef MARIACHII_HOST_BUILD
         usleep(50);
-#else
-        sceKernelUsleep(50);
-#endif
     }
+#else
+    } else if (spins < (spin_limit * 16u > 16384u ? spin_limit * 16u : 16384u)) {
+        sched_yield();
+        for (int k = 0; k < 8; ++k) _mm_pause();
+        ++spins;
+    } else {
+        sceKernelUsleep(50);
+    }
+#endif
 }
 
 void ParallelRecorder::WakeWorkers() {
@@ -65,19 +209,64 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
     (void)is_secondary;
     const size_t desc_half_cap = desc_buf_.Capacity() / kFramesInFlight;
     const size_t desc_slot_off = static_cast<size_t>(cur_slot_) * desc_half_cap;
-    VkDescriptorBufferBindingInfoEXT dbbi{};
-    dbbi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
-    dbbi.address = desc_buf_.GpuBase() + desc_slot_off;
-    dbbi.usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
-                 VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
-    ctx_->CmdBindDescriptorBuffersEXT(cb, 1, &dbbi);
+    VkDescriptorBufferBindingInfoEXT dbbi[2]{};
+    dbbi[0].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+    dbbi[0].address = desc_buf_.GpuBase() + desc_slot_off;
+    dbbi[0].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                    VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+    uint32_t dbbi_cnt = 1u;
+    if (bindless_heap_ready_ && bindless_desc_buf_.GpuBase() != 0ull) {
+        dbbi[1].sType = VK_STRUCTURE_TYPE_DESCRIPTOR_BUFFER_BINDING_INFO_EXT;
+        dbbi[1].address = bindless_desc_buf_.GpuBase() + static_cast<size_t>(cur_slot_) * bindless_desc_stride_;
+        dbbi[1].usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                        VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT;
+        dbbi_cnt = 2u;
+    }
+    ctx_->CmdBindDescriptorBuffersEXT(cb, dbbi_cnt, dbbi);
     VkPipeline bound_pipe = VK_NULL_HANDLE;
     uint32_t bound_desc_off = UINT32_MAX;
     VkPipelineLayout bound_desc_layout = VK_NULL_HANDLE;
+    bool bound_desc_heap = false;
+    VkShaderStageFlags bound_pc0_stages = 0u;
+    uint8_t bound_pc0_kind = 0u;
+    float bound_pc0_ra_w = -1.0f;
+    float bound_pc0_ra_h = -1.0f;
+    VkShaderStageFlags bound_bt_stages = 0u;
+    uint64_t bound_bt_base[2] = {UINT64_MAX, UINT64_MAX};
     uint32_t last_ds_pipe = 0u;
     uint32_t last_ds_draw_idx = UINT32_MAX;
     uint32_t last_ds_off = UINT32_MAX;
+    const DrawCbufBlock* last_ds_cb = nullptr;
+    uint64_t last_ds_safe_va = UINT64_MAX;
+    uint32_t last_ds_safe_sz = 0u;
+    uint32_t last_ubo_pipe = 0u;
+    const DrawCbufBlock* last_ubo_cb = nullptr;
+    uint64_t last_ubo_safe_va = UINT64_MAX;
+    uint32_t last_ubo_safe_sz = 0u;
+    uint64_t last_ubo_hash = 0ull;
     const uint32_t dset_epoch = worker_desc_epoch_;
+    PrivateWorkerDescCache* priv_dc = nullptr;
+    uint32_t priv_dc_gen = 0u;
+    if (worker != nullptr && worker->id < kMaxWorkers) {
+        priv_dc = &g_worker_desc_caches[worker->id];
+        if (__builtin_expect(priv_dc->owner != this || priv_dc->desc_base != dbbi[0].address ||
+                             priv_dc->epoch != dset_epoch ||
+                             worker->desc_set_cache[0].epoch != dset_epoch, 0)) {
+            priv_dc->owner = this;
+            priv_dc->desc_base = dbbi[0].address;
+            priv_dc->epoch = dset_epoch;
+            priv_dc->reuse_probe_rem = 16u;
+            priv_dc->reuse_probe_hits = 0u;
+            priv_dc->reuse_skip_rem = 0u;
+            if (++priv_dc->local_gen == 0u) {
+                priv_dc->local_gen = 1u;
+                std::memset(priv_dc->ways, 0, sizeof(priv_dc->ways));
+                std::memset(priv_dc->lru, 0, sizeof(priv_dc->lru));
+            }
+            worker->desc_set_cache[0].epoch = dset_epoch;
+        }
+        priv_dc_gen = priv_dc->local_gen;
+    }
 
     const bool blit_wsi_vp = BlitsPresent();
     const bool scale_direct_swap = (!blit_wsi_vp && pass.rt_va == swapchain_rt_va_ && pass.width > kRtWidth);
@@ -92,42 +281,49 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
     bool cur_sc_is_full = true;
     bool vp_set = false;
     bool sc_set = false;
+    float cur_bc[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float cur_db[3]{0.0f, 0.0f, 0.0f};
+    uint8_t cur_s_fcmp = 0xFFu, cur_s_bcmp = 0xFFu;
+    uint8_t cur_s_fwr = 0xFFu, cur_s_bwr = 0xFFu;
+    uint8_t cur_s_fref = 0u, cur_s_bref = 0u;
+    bool static_dyn_inited = false;
     if (draw_res == nullptr) {
         ctx_->CmdSetViewport(cb, 0, 1, &cur_vp);
         ctx_->CmdSetScissor(cb, 0, 1, &cur_sc);
         vp_set = true;
         sc_set = true;
-    }
-    float cur_bc[4]{0.0f, 0.0f, 0.0f, 0.0f};
-    if (ctx_->CmdSetBlendConstants != nullptr) {
-        ctx_->CmdSetBlendConstants(cb, cur_bc);
-    }
-    float cur_db[3]{0.0f, 0.0f, 0.0f};
-    if (ctx_->CmdSetDepthBias != nullptr) {
-        ctx_->CmdSetDepthBias(cb, 0.0f, 0.0f, 0.0f);
-    }
-    uint8_t cur_s_fcmp = 0xFFu, cur_s_bcmp = 0xFFu;
-    uint8_t cur_s_fwr = 0xFFu, cur_s_bwr = 0xFFu;
-    uint8_t cur_s_fref = 0u, cur_s_bref = 0u;
-    if (ctx_->CmdSetStencilCompareMask != nullptr) {
-        ctx_->CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
-    }
-    if (ctx_->CmdSetStencilWriteMask != nullptr) {
-        ctx_->CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
-    }
-    if (ctx_->CmdSetStencilReference != nullptr) {
-        ctx_->CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+        if (ctx_->CmdSetBlendConstants != nullptr) {
+            ctx_->CmdSetBlendConstants(cb, cur_bc);
+        }
+        if (ctx_->CmdSetDepthBias != nullptr) {
+            ctx_->CmdSetDepthBias(cb, 0.0f, 0.0f, 0.0f);
+        }
+        if (ctx_->CmdSetStencilCompareMask != nullptr) {
+            ctx_->CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
+        }
+        if (ctx_->CmdSetStencilWriteMask != nullptr) {
+            ctx_->CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
+        }
+        if (ctx_->CmdSetStencilReference != nullptr) {
+            ctx_->CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0u);
+        }
+        static_dyn_inited = true;
     }
     const bool dyn13 = ctx_->has_vk13_dyn_state;
     const bool dyn_vi = ctx_->has_vertex_input_dynamic_state;
     const bool pass_is_depth_only = (!pass.HasAnyColorRt() && pass.zeta_va != 0);
+    const bool pass_zeta_has_stencil = (pass.zeta_va != 0ull) && tegra::ZetaFormatHasStencil(pass.zeta_fmt);
     const uint32_t pass_att_cnt = pass_is_depth_only ? 0u : ((pass.rt_count >= 1u && pass.rt_count <= 8u) ? pass.rt_count : 1u);
     uint8_t pass_int_rt_mask = 0u;
     if (draw_res != nullptr && pass_att_cnt > 0u) {
-        for (uint32_t r = 0; r < pass_att_cnt; ++r) {
-            const uint64_t rva = (r == 0 && pass.rt_vas[0] == 0) ? pass.rt_va : pass.rt_vas[r];
-            const VkFormat rfmt = (rva == 0ull) ? VK_FORMAT_UNDEFINED : ResolvePassRtFormat(pass, r, rva == swapchain_rt_va_);
-            if (tegra::IsIntegerVkFormat(rfmt)) pass_int_rt_mask |= static_cast<uint8_t>(1u << r);
+        if (pass.pass_index < kMaxPassesPerFrame && pass_inh_info_[pass.pass_index].att_cnt == pass_att_cnt) {
+            pass_int_rt_mask = pass_inh_info_[pass.pass_index].int_rt_mask;
+        } else {
+            for (uint32_t r = 0; r < pass_att_cnt; ++r) {
+                const uint64_t rva = (r == 0 && pass.rt_vas[0] == 0) ? pass.rt_va : pass.rt_vas[r];
+                const VkFormat rfmt = (rva == 0ull) ? VK_FORMAT_UNDEFINED : ResolvePassRtFormat(pass, r, rva == swapchain_rt_va_);
+                if (tegra::IsIntegerVkFormat(rfmt)) pass_int_rt_mask |= static_cast<uint8_t>(1u << r);
+            }
         }
     }
     const bool eds3_blend = (ctx_->has_eds3_blend && pass_att_cnt > 0u);
@@ -138,23 +334,32 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
     const bool eds3_logic = ctx_->has_eds3_logic_op_enable;
     bool eds3_pass_inited = false;
     bool cur_eds3_blend_valid = false;
-    uint32_t cur_eds3_rt_blend[8]{};
+    uint32_t cur_eds3_rt_blend[8];
+    VkBool32 cur_eds3_enables[8];
+    VkColorBlendEquationEXT cur_eds3_eqs[8];
     bool cur_eds3_cmask_valid = false;
     uint32_t cur_eds3_eff_cmask = 0u;
     int cur_eds3_dclamp = -1;
     int cur_eds3_a2c = -1;
+    uint32_t prev_dyn_cp_flags = UINT32_MAX;
+    uint32_t prev_dyn_frag_mask = UINT32_MAX;
+    uint32_t prev_dyn_topo = UINT32_MAX;
+    uint64_t prev_dyn_gs_va = UINT64_MAX;
+    uint32_t cur_eds3_cp_flags = UINT32_MAX;
+    uint32_t cur_eds3_frag_mask = UINT32_MAX;
     uint32_t cur_dyn_df = UINT32_MAX;
     uint32_t cur_dyn_st = UINT32_MAX;
     uint32_t cur_dyn_topo = UINT32_MAX;
-    uint32_t cur_vi_regs[kMaxVtxAttribs]{};
-    uint32_t cur_vi_stride[kMaxVbStreams]{};
-    uint32_t cur_vi_div[kMaxVbStreams]{};
+    uint32_t cur_vi_regs[kMaxVtxAttribs];
+    uint32_t cur_vi_stride[kMaxVbStreams];
+    uint32_t cur_vi_div[kMaxVbStreams];
     uint16_t cur_vi_inst = 0xFFFFu;
     uint16_t cur_vi_en = 0xFFFFu;
     uint32_t cur_vi_gen = 0u;
     uint32_t cur_dyn_state_gen = 0u;
     const DrawRenderState* cur_state_ptr = nullptr;
     bool cur_vi_valid = false;
+    bool cur_vi_empty = false;
     const bool has_rejected = (dbg_state_ != nullptr && dbg_state_->HasRejectedShaders());
     if (dyn13 && draw_res == nullptr) {
         ctx_->CmdSetCullMode(cb, VK_CULL_MODE_NONE);
@@ -178,30 +383,69 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
     const size_t ubo_dsz = ctx_->desc_buf_props.uniformBufferDescriptorSize;
     const size_t ssbo_dsz = ctx_->desc_buf_props.storageBufferDescriptorSize;
     const size_t cis_dsz = ctx_->desc_buf_props.combinedImageSamplerDescriptorSize;
-    const bool use_buf_cache = (worker != nullptr && ubo_dsz <= 32u && ssbo_dsz <= 32u);
-    const bool use_cis_cache = (worker != nullptr && cis_dsz <= 96u);
+    static_assert(Worker::kBufCacheSize == PrivateWorkerDescCache::kBufSets * 2u);
+    static_assert(Worker::kCisCacheSize == PrivateWorkerDescCache::kCisSets * 2u);
+    const bool use_buf_cache = (priv_dc != nullptr && ubo_dsz <= 32u && ssbo_dsz <= 32u);
+    const bool use_cis_cache = (priv_dc != nullptr && cis_dsz <= 96u);
     const uint32_t cis_epoch = (desc_cache_epoch_ ^ (tex_cache_.ViewDestroyEpoch() * 2654435761u)) | 1u;
     const VkSampler def_sampler = tex_cache_.DefaultSampler();
 
     uint32_t prev_pipe_id = 0;
     const shader::CompiledPipeline* prev_cp = nullptr;
-    uint64_t bound_vb_off[kMaxVbStreams]{};
+    uint32_t local_pipe_ids[16]{};
+    const shader::CompiledPipeline* local_pipe_ptrs[16]{};
+    uint64_t bound_vb_off[kMaxVbStreams];
     uint16_t bound_vb_ssbo_mask = 0u;
+    uint16_t bound_vb_bound_mask = 0u;
     uint32_t bound_vb_cnt = 0;
+    uint32_t cur_vi_used_streams = 0u;
     uint64_t bound_ib_off = UINT64_MAX;
     VkBuffer bound_ib_buf = VK_NULL_HANDLE;
     VkIndexType bound_ib_type = VK_INDEX_TYPE_MAX_ENUM;
     const VkBuffer vtx_handle = vtx_ring_.Handle();
     const VkBuffer ssbo_handle = ssbo_pool_.Handle();
-    const VkBuffer vbs_const[kMaxVbStreams]{
-        vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle,
-        vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle};
-    if (ctx_->CmdBindVertexBuffers != nullptr && vtx_handle != VK_NULL_HANDLE) {
+    if (draw_res == nullptr && ctx_->CmdBindVertexBuffers != nullptr && vtx_handle != VK_NULL_HANDLE) {
+        const VkBuffer vbs_init[kMaxVbStreams]{
+            vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle,
+            vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle, vtx_handle};
         const VkDeviceSize zero_offs[kMaxVbStreams]{};
-        ctx_->CmdBindVertexBuffers(cb, 0, kMaxVbStreams, vbs_const, zero_offs);
+        ctx_->CmdBindVertexBuffers(cb, 0, kMaxVbStreams, vbs_init, zero_offs);
+        std::fill_n(bound_vb_off, kMaxVbStreams, 0ull);
+        bound_vb_bound_mask = 0xFFFFu;
         bound_vb_cnt = kMaxVbStreams;
     }
 
+    const uint32_t base_global_di = (global_first_draw != 0 ? global_first_draw : pass.first_draw);
+    const bool use_packed_desc = !draw_desc_off_.empty();
+    const uint32_t desc_off_cnt = static_cast<uint32_t>(draw_desc_off_.size());
+    const uint32_t* const desc_off_ptr = draw_desc_off_.data();
+    const bool bp_enabled = (frame_hot_cfg_.binding_plan_cache != 0u);
+    const uint64_t def_ubo_va = DefaultUboVa();
+    const auto inline_probe = EnsureInlineBufDescProbe(ctx_, def_ubo_va, ubo_ring_, ssbo_pool_, vtx_ring_);
+    const bool use_inline_ubo = inline_probe.ubo_ok;
+    const uint32_t inline_ubo_w3 = inline_probe.ubo_word3;
+    const bool use_inline_ssbo = inline_probe.ssbo_ok;
+    const uint32_t inline_ssbo_w3 = inline_probe.ssbo_word3;
+    const DrawPacket* const cur_draws_ptr = (cur_draws_ != nullptr) ? cur_draws_->data() : nullptr;
+    const DrawResources* const cur_draw_res_ptr = (cur_draw_res_ != nullptr) ? cur_draw_res_->data() : nullptr;
+    const uint32_t* const db_off_ptr = draw_bound_off_.data();
+    const uint16_t* const db_cnt_ptr = draw_bound_cnt_.data();
+    const size_t db_sz = draw_bound_off_.size();
+    const DrawBoundSlot* const db_arena_ptr = draw_bound_arena_.data();
+    const size_t bt_sz = draw_bindless_table_bases_.size();
+    const uint64_t* const bt_ptr = draw_bindless_table_bases_.data();
+    const size_t ma_sz = mesh_args_off_.size();
+    const uint64_t* const ma_ptr = mesh_args_off_.data();
+    const VkBuffer mesh_arena_handle = mesh_arena_.Handle();
+    auto fast_draw_bounds = [&](uint32_t di, uint32_t* out_cnt) -> const DrawBoundSlot* {
+        if (di >= db_sz) {
+            *out_cnt = 0u;
+            return nullptr;
+        }
+        const uint32_t cnt = db_cnt_ptr[di];
+        *out_cnt = cnt;
+        return (cnt > 0u) ? (db_arena_ptr + db_off_ptr[di]) : nullptr;
+    };
     const bool use_occ = (occ_subspans != nullptr && occ_subspan_cnt > 0u &&
                           occ_query_pool_ != VK_NULL_HANDLE &&
                           ctx_->CmdBeginQuery != nullptr && ctx_->CmdEndQuery != nullptr);
@@ -216,6 +460,14 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
     uint32_t local_bp_hits = 0u;
     uint32_t local_bp_bypasses = 0u;
     for (uint32_t i = 0; i < draw_count; ++i) {
+        if (__builtin_expect(i + 2u < draw_count, 1)) {
+            __builtin_prefetch(&draws[i + 2u], 0, 1);
+            if (draw_res != nullptr) {
+                const auto* pref_dr = reinterpret_cast<const char*>(&draw_res[i + 2u]);
+                __builtin_prefetch(pref_dr, 0, 1);
+                __builtin_prefetch(pref_dr + 64u, 0, 1);
+            }
+        }
         if (__builtin_expect(use_occ, 0)) {
             const uint32_t gdi = global_first_draw + i;
             if (occ_open && gdi >= occ_subspans[occ_i].end_draw) {
@@ -227,8 +479,10 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             }
             while (occ_i < occ_subspan_cnt && gdi >= occ_subspans[occ_i].end_draw) ++occ_i;
             if (!occ_open && occ_i < occ_subspan_cnt && gdi >= occ_subspans[occ_i].start_draw) {
-                const VkQueryControlFlags qflags = ctx_->has_occlusion_query_precise
-                                                       ? static_cast<VkQueryControlFlags>(VK_QUERY_CONTROL_PRECISE_BIT) : 0u;
+                // Keep RDNA2 conservative ZPASS counting enabled: RADV already sets
+                // PERFECT_ZPASS_COUNTS(1) unconditionally, whereas VK_QUERY_CONTROL_PRECISE_BIT
+                // sets DISABLE_CONSERVATIVE_ZPASS_COUNTS(1) and stalls high-overdraw passes.
+                const VkQueryControlFlags qflags = 0u;
                 ctx_->CmdBeginQuery(cb, occ_query_pool_, occ_subspans[occ_i].qslot, qflags);
                 occ_open = true;
             }
@@ -244,16 +498,25 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             if (d.pipeline_id == prev_pipe_id) {
                 cp = prev_cp;
             } else {
-                cp = pipe_cache_.FindById(d.pipeline_id);
+                const uint32_t pslot = d.pipeline_id & 15u;
+                if (local_pipe_ids[pslot] == d.pipeline_id) {
+                    cp = local_pipe_ptrs[pslot];
+                } else {
+                    cp = pipe_cache_.FindById(d.pipeline_id);
+                    local_pipe_ids[pslot] = d.pipeline_id;
+                    local_pipe_ptrs[pslot] = cp;
+                }
                 prev_pipe_id = d.pipeline_id;
                 prev_cp = cp;
             }
             if (cp != nullptr) {
                 if (cp->ptr_list_fill.valid || cp->is_compute || cp->pipeline == VK_NULL_HANDLE) {
                     if (cp->is_compute) {
+                        shader::RecordDrawSkipComputeInGfx();
                         platform::Log("gpu_rec: WARN skipped compute pipeline id=%u in graphics draw", d.pipeline_id);
                     } else if (cp->pipeline == VK_NULL_HANDLE && !cp->ptr_list_fill.valid) {
                         shader::RecordAsyncDeferredDraw();
+                        shader::RecordDrawSkipZeroPipeline();
                     }
                     mark_occ_skip();
                     continue;
@@ -263,32 +526,93 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             }
         } else if (d.vs_gpu_va != 0 || d.fs_gpu_va != 0) {
             // Skip Switch 2 draws whose shader failed to compile instead of drawing a fallback test triangle.
+            shader::RecordDrawSkipFailedShader();
             mark_occ_skip();
             continue;
         }
-        const uint32_t global_di = (global_first_draw != 0 ? global_first_draw : pass.first_draw) + i;
-        const bool use_packed_desc = !draw_desc_off_.empty();
+        const uint32_t global_di = base_global_di + i;
         const uint32_t d_desc_off = use_packed_desc
-                                        ? ((global_di < draw_desc_off_.size()) ? draw_desc_off_[global_di] : UINT32_MAX)
+                                        ? ((global_di < desc_off_cnt) ? desc_off_ptr[global_di] : UINT32_MAX)
                                         : d.descriptor_offset;
         const size_t d_need_sz = (cp != nullptr) ? cp->desc_set_size : desc_set_size_;
-        if (d_desc_off == UINT32_MAX || static_cast<size_t>(d_desc_off) + d_need_sz > desc_half_cap) {
+        if (__builtin_expect(d_desc_off == UINT32_MAX || static_cast<size_t>(d_desc_off) + d_need_sz > desc_half_cap, 0)) {
             desc_skip_draws_.fetch_add(1, std::memory_order_relaxed);
+            shader::RecordDrawSkipDescOverflow();
             mark_occ_skip();
             continue;
         }
-        if (!use_packed_desc && cp != nullptr && cp->desc_set_size > desc_stride_) {
-            mark_occ_skip();
-            continue;
-        }
-        if (!use_packed_desc && !desc_buf_.EnsureRangeCommitted(desc_slot_off + d_desc_off, d_need_sz)) {
-            desc_skip_draws_.fetch_add(1, std::memory_order_relaxed);
-            mark_occ_skip();
-            continue;
+        if (__builtin_expect(!use_packed_desc, 0)) {
+            if (cp != nullptr && cp->desc_set_size > desc_stride_) {
+                shader::RecordDrawSkipDescStride();
+                mark_occ_skip();
+                continue;
+            }
+            if (!desc_buf_.EnsureRangeCommitted(desc_slot_off + d_desc_off, d_need_sz)) {
+                desc_skip_draws_.fetch_add(1, std::memory_order_relaxed);
+                shader::RecordDrawSkipDescUncommitted();
+                mark_occ_skip();
+                continue;
+            }
         }
         if (dr != nullptr) {
-            const DrawRenderState& st = dr->State();
+            const uint32_t want_df = d.draw_flags & 0x00000BF6u;
             const bool state_changed = (dr->state == nullptr || dr->state != cur_state_ptr);
+            const uint32_t want_cp_flags = (cp != nullptr)
+                ? ((cp->has_fs ? 1u : 0u) |
+                   (cp->is_mesh_emul ? 2u : 0u) |
+                   (cp->uses_split_sets ? 4u : 0u) |
+                   (cp->has_tess ? 8u : 0u) |
+                   ((cp->mesh_prim_verts >= 3u ? 3u : cp->mesh_prim_verts) << 4))
+                : 0x80000000u;
+            const uint32_t want_frag_mask = (cp != nullptr) ? cp->frag_color_mask : 0xFFFFFFFFu;
+            const bool non_mesh_topo = (cp == nullptr || (!cp->is_mesh_emul && !cp->has_tess));
+            if (__builtin_expect(!static_dyn_inited || state_changed ||
+                                 want_cp_flags != prev_dyn_cp_flags || want_frag_mask != prev_dyn_frag_mask ||
+                                 want_df != cur_dyn_df || (non_mesh_topo && d.topology != prev_dyn_topo) ||
+                                 dr->gs_gpu_va != prev_dyn_gs_va, 0)) {
+            const DrawRenderState& st = dr->State();
+            if (__builtin_expect(!static_dyn_inited, 0)) {
+                static_dyn_inited = true;
+                if (ctx_->CmdSetBlendConstants != nullptr) {
+                    ctx_->CmdSetBlendConstants(cb, st.blend_const);
+                    cur_bc[0] = st.blend_const[0]; cur_bc[1] = st.blend_const[1];
+                    cur_bc[2] = st.blend_const[2]; cur_bc[3] = st.blend_const[3];
+                }
+                if (ctx_->CmdSetDepthBias != nullptr) {
+                    ctx_->CmdSetDepthBias(cb, st.depth_bias_const, st.depth_bias_clamp, st.depth_bias_slope);
+                    cur_db[0] = st.depth_bias_const; cur_db[1] = st.depth_bias_clamp; cur_db[2] = st.depth_bias_slope;
+                }
+                if (ctx_->CmdSetStencilCompareMask != nullptr) {
+                    if (st.stencil_front_cmp_mask == st.stencil_back_cmp_mask) {
+                        ctx_->CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, st.stencil_front_cmp_mask);
+                    } else {
+                        ctx_->CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, st.stencil_front_cmp_mask);
+                        ctx_->CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, st.stencil_back_cmp_mask);
+                    }
+                    cur_s_fcmp = st.stencil_front_cmp_mask;
+                    cur_s_bcmp = st.stencil_back_cmp_mask;
+                }
+                if (ctx_->CmdSetStencilWriteMask != nullptr) {
+                    if (st.stencil_front_write_mask == st.stencil_back_write_mask) {
+                        ctx_->CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, st.stencil_front_write_mask);
+                    } else {
+                        ctx_->CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, st.stencil_front_write_mask);
+                        ctx_->CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, st.stencil_back_write_mask);
+                    }
+                    cur_s_fwr = st.stencil_front_write_mask;
+                    cur_s_bwr = st.stencil_back_write_mask;
+                }
+                if (ctx_->CmdSetStencilReference != nullptr) {
+                    if (st.stencil_front_ref == st.stencil_back_ref) {
+                        ctx_->CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, st.stencil_front_ref);
+                    } else {
+                        ctx_->CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, st.stencil_front_ref);
+                        ctx_->CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, st.stencil_back_ref);
+                    }
+                    cur_s_fref = st.stencil_front_ref;
+                    cur_s_bref = st.stencil_back_ref;
+                }
+            }
             if (__builtin_expect(state_changed, 0)) {
                 if (!vp_set || !sc_set || st.dyn_state_gen == 0u || st.dyn_state_gen != cur_dyn_state_gen) {
                     cur_dyn_state_gen = st.dyn_state_gen;
@@ -326,20 +650,31 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         // Clamp to 15-bit [0..16383] so RDNA2 PA_SC_WINDOW_SCISSOR never wraps
                         // (32768 & 0x7FFF == 0 silently clips the entire pass to empty).
                         constexpr int32_t kMaxScCoord = 16383;
-                        const double raw_ox = static_cast<double>(st.sc_x) * static_cast<double>(swap_sx);
-                        const double raw_oy = static_cast<double>(st.sc_y) * static_cast<double>(swap_sy);
-                        const double raw_ew = static_cast<double>(st.sc_w) * static_cast<double>(swap_sx) + 0.5;
-                        const double raw_eh = static_cast<double>(st.sc_h) * static_cast<double>(swap_sy) + 0.5;
-                        int32_t ox = (raw_ox <= 0.0) ? 0
-                                   : (raw_ox >= static_cast<double>(kMaxScCoord) ? kMaxScCoord : static_cast<int32_t>(raw_ox));
-                        int32_t oy = (raw_oy <= 0.0) ? 0
-                                   : (raw_oy >= static_cast<double>(kMaxScCoord) ? kMaxScCoord : static_cast<int32_t>(raw_oy));
-                        const double max_ew = static_cast<double>(kMaxScCoord - ox);
-                        const double max_eh = static_cast<double>(kMaxScCoord - oy);
-                        uint32_t ew = (raw_ew <= 0.0) ? 0u
-                                    : (raw_ew >= max_ew ? static_cast<uint32_t>(kMaxScCoord - ox) : static_cast<uint32_t>(raw_ew));
-                        uint32_t eh = (raw_eh <= 0.0) ? 0u
-                                    : (raw_eh >= max_eh ? static_cast<uint32_t>(kMaxScCoord - oy) : static_cast<uint32_t>(raw_eh));
+                        int32_t ox, oy;
+                        uint32_t ew, eh;
+                        if (__builtin_expect(swap_sx == 1.0f && swap_sy == 1.0f, 1)) {
+                            ox = (st.sc_x <= 0) ? 0 : ((st.sc_x >= kMaxScCoord) ? kMaxScCoord : st.sc_x);
+                            oy = (st.sc_y <= 0) ? 0 : ((st.sc_y >= kMaxScCoord) ? kMaxScCoord : st.sc_y);
+                            const uint32_t max_ew = (ox < kMaxScCoord) ? static_cast<uint32_t>(kMaxScCoord - ox) : 0u;
+                            const uint32_t max_eh = (oy < kMaxScCoord) ? static_cast<uint32_t>(kMaxScCoord - oy) : 0u;
+                            ew = (st.sc_w >= max_ew) ? max_ew : st.sc_w;
+                            eh = (st.sc_h >= max_eh) ? max_eh : st.sc_h;
+                        } else {
+                            const double raw_ox = static_cast<double>(st.sc_x) * static_cast<double>(swap_sx);
+                            const double raw_oy = static_cast<double>(st.sc_y) * static_cast<double>(swap_sy);
+                            const double raw_ew = static_cast<double>(st.sc_w) * static_cast<double>(swap_sx) + 0.5;
+                            const double raw_eh = static_cast<double>(st.sc_h) * static_cast<double>(swap_sy) + 0.5;
+                            ox = (raw_ox <= 0.0) ? 0
+                               : (raw_ox >= static_cast<double>(kMaxScCoord) ? kMaxScCoord : static_cast<int32_t>(raw_ox));
+                            oy = (raw_oy <= 0.0) ? 0
+                               : (raw_oy >= static_cast<double>(kMaxScCoord) ? kMaxScCoord : static_cast<int32_t>(raw_oy));
+                            const double max_ew = static_cast<double>(kMaxScCoord - ox);
+                            const double max_eh = static_cast<double>(kMaxScCoord - oy);
+                            ew = (raw_ew <= 0.0) ? 0u
+                               : (raw_ew >= max_ew ? static_cast<uint32_t>(kMaxScCoord - ox) : static_cast<uint32_t>(raw_ew));
+                            eh = (raw_eh <= 0.0) ? 0u
+                               : (raw_eh >= max_eh ? static_cast<uint32_t>(kMaxScCoord - oy) : static_cast<uint32_t>(raw_eh));
+                        }
                         VkRect2D want_sc{{ox, oy}, {ew, eh}};
                         if (!sc_set || want_sc.offset.x != cur_sc.offset.x || want_sc.offset.y != cur_sc.offset.y ||
                             want_sc.extent.width != cur_sc.extent.width || want_sc.extent.height != cur_sc.extent.height) {
@@ -374,7 +709,7 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         cur_db[2] = st.depth_bias_slope;
                     }
                 }
-                if ((st.stencil_state & 1u) != 0u) {
+                if (pass_zeta_has_stencil && (st.stencil_state & 1u) != 0u) {
                     if (ctx_->CmdSetStencilCompareMask != nullptr) {
                         if (st.stencil_front_cmp_mask != cur_s_fcmp) {
                             ctx_->CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, st.stencil_front_cmp_mask);
@@ -407,7 +742,7 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     }
                 }
                 if (dyn13) {
-                    const uint32_t want_st = st.stencil_state & 0x01FFFFFFu;
+                    const uint32_t want_st = pass_zeta_has_stencil ? (st.stencil_state & 0x01FFFFFFu) : 0u;
                     if (want_st != cur_dyn_st) {
                         const bool first_st = (cur_dyn_st == UINT32_MAX);
                         if (first_st || ((want_st ^ cur_dyn_st) & 1u)) {
@@ -440,79 +775,89 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         cur_dyn_st = want_st;
                     }
                 }
-                if (dyn_vi && cp != nullptr) {
-                    if (cp->is_mesh_emul) {
-                        cur_vi_valid = false;
-                        cur_vi_gen = 0u;
-                    } else if (!(cur_vi_valid && st.vi_gen != 0u && st.vi_gen == cur_vi_gen) &&
-                               (!cur_vi_valid || st.vb_instanced_mask != cur_vi_inst ||
-                                st.vb_enabled_mask != cur_vi_en ||
-                                std::memcmp(st.vtx_attrib_regs, cur_vi_regs, sizeof(cur_vi_regs)) != 0 ||
-                                std::memcmp(st.vb_stride, cur_vi_stride, sizeof(cur_vi_stride)) != 0 ||
-                                std::memcmp(st.vb_divisor, cur_vi_div, sizeof(cur_vi_div)) != 0)) {
-                        VkVertexInputBindingDescription2EXT v_bindings[kMaxVbStreams];
-                        VkVertexInputAttributeDescription2EXT v_attribs[kMaxVtxAttribs];
-                        uint32_t bind_cnt = 0;
-                        uint32_t attr_cnt = 0;
-                        uint32_t used_streams = 0;
-                        const uint16_t en_mask = st.vb_enabled_mask;
-                        for (uint32_t a = 0; a < kMaxVtxAttribs; ++a) {
-                            const uint32_t reg = st.vtx_attrib_regs[a];
-                            if (reg == 0u || ((reg >> 6) & 1u) != 0u) continue;
-                            const uint32_t buf = reg & 0x1Fu;
-                            if (buf >= kMaxVbStreams || (en_mask & (1u << buf)) == 0u) continue;
-                            const VkFormat fmt = tegra::DecodeMaxwellVertexFormat((reg >> 21) & 0x3Fu, (reg >> 27) & 7u);
-                            if (fmt == VK_FORMAT_UNDEFINED) continue;
-                            auto& ad = v_attribs[attr_cnt++];
-                            ad.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
-                            ad.pNext = nullptr;
-                            ad.location = a;
-                            ad.binding = buf;
-                            ad.format = fmt;
-                            ad.offset = (reg >> 7) & 0x3FFFu;
-                            used_streams |= (1u << buf);
+                cur_state_ptr = dr->state;
+            }
+            if (__builtin_expect(dyn_vi && cp != nullptr &&
+                                 (cp->is_mesh_emul ? (cur_vi_valid || (cur_vi_empty != cp->uses_split_sets))
+                                                   : (state_changed || !cur_vi_valid)), 0)) {
+                if (__builtin_expect(cp->is_mesh_emul, 0)) {
+                    if (cp->uses_split_sets) {
+                        if (!cur_vi_empty) {
+                            ctx_->CmdSetVertexInputEXT(cb, 0u, nullptr, 0u, nullptr);
+                            cur_vi_empty = true;
                         }
-                        for (uint32_t s = 0; s < kMaxVbStreams; ++s) {
-                            if ((used_streams & (1u << s)) != 0u) {
-                                auto& bd = v_bindings[bind_cnt++];
-                                bd.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
-                                bd.pNext = nullptr;
-                                bd.binding = s;
-                                const bool inst = ((st.vb_instanced_mask & (1u << s)) != 0u);
-                                uint32_t eff_stride = st.vb_stride[s];
-                                uint32_t eff_div = inst ? st.vb_divisor[s] : 1u;
-                                if (inst && eff_div == 0u) {
-                                    if (!ctx_->has_vertex_attribute_zero_divisor) {
-                                        eff_stride = 0u;
-                                        eff_div = 1u;
-                                    }
-                                } else if (inst && eff_div > 1u && !ctx_->has_vertex_attribute_divisor) {
-                                    eff_div = 1u;
-                                }
-                                bd.stride = eff_stride;
-                                bd.inputRate = inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
-                                bd.divisor = eff_div;
-                            }
-                        }
-                        ctx_->CmdSetVertexInputEXT(cb, bind_cnt, bind_cnt > 0u ? v_bindings : nullptr,
-                                                   attr_cnt, attr_cnt > 0u ? v_attribs : nullptr);
-                        std::memcpy(cur_vi_regs, st.vtx_attrib_regs, sizeof(cur_vi_regs));
-                        std::memcpy(cur_vi_stride, st.vb_stride, sizeof(cur_vi_stride));
-                        std::memcpy(cur_vi_div, st.vb_divisor, sizeof(cur_vi_div));
-                        cur_vi_inst = st.vb_instanced_mask;
-                        cur_vi_en = st.vb_enabled_mask;
-                        cur_vi_gen = st.vi_gen;
-                        cur_vi_valid = true;
+                    } else {
+                        cur_vi_empty = false;
                     }
+                    cur_vi_valid = false;
+                    cur_vi_gen = 0u;
+                    cur_vi_used_streams = 0u;
+                } else if ((state_changed || !cur_vi_valid) &&
+                           !(cur_vi_valid && st.vi_gen != 0u && st.vi_gen == cur_vi_gen) &&
+                           (!cur_vi_valid || st.vb_instanced_mask != cur_vi_inst ||
+                            st.vb_enabled_mask != cur_vi_en ||
+                            std::memcmp(st.vtx_attrib_regs, cur_vi_regs, sizeof(cur_vi_regs)) != 0 ||
+                            std::memcmp(st.vb_stride, cur_vi_stride, sizeof(cur_vi_stride)) != 0 ||
+                            std::memcmp(st.vb_divisor, cur_vi_div, sizeof(cur_vi_div)) != 0)) {
+                    VkVertexInputBindingDescription2EXT v_bindings[kMaxVbStreams];
+                    VkVertexInputAttributeDescription2EXT v_attribs[kMaxVtxAttribs];
+                    uint32_t bind_cnt = 0;
+                    uint32_t attr_cnt = 0;
+                    uint32_t used_streams = 0;
+                    const uint16_t en_mask = st.vb_enabled_mask;
+                    for (uint32_t a = 0; a < kMaxVtxAttribs; ++a) {
+                        const uint32_t reg = st.vtx_attrib_regs[a];
+                        if (reg == 0u || ((reg >> 6) & 1u) != 0u) continue;
+                        const uint32_t buf = reg & 0x1Fu;
+                        if (buf >= kMaxVbStreams || (en_mask & (1u << buf)) == 0u) continue;
+                        const VkFormat fmt = tegra::DecodeMaxwellVertexFormat((reg >> 21) & 0x3Fu, (reg >> 27) & 7u);
+                        if (fmt == VK_FORMAT_UNDEFINED) continue;
+                        auto& ad = v_attribs[attr_cnt++];
+                        ad.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_ATTRIBUTE_DESCRIPTION_2_EXT;
+                        ad.pNext = nullptr;
+                        ad.location = a;
+                        ad.binding = buf;
+                        ad.format = fmt;
+                        ad.offset = (reg >> 7) & 0x3FFFu;
+                        used_streams |= (1u << buf);
+                    }
+                    uint32_t us = used_streams;
+                    while (us != 0u) {
+                        const uint32_t s = static_cast<uint32_t>(__builtin_ctz(us));
+                        us &= us - 1u;
+                        auto& bd = v_bindings[bind_cnt++];
+                        bd.sType = VK_STRUCTURE_TYPE_VERTEX_INPUT_BINDING_DESCRIPTION_2_EXT;
+                        bd.pNext = nullptr;
+                        bd.binding = s;
+                        const bool inst = ((st.vb_instanced_mask & (1u << s)) != 0u);
+                        uint32_t eff_stride = st.vb_stride[s];
+                        uint32_t eff_div = inst ? st.vb_divisor[s] : 1u;
+                        if (inst && eff_div == 0u) {
+                            if (!ctx_->has_vertex_attribute_zero_divisor) {
+                                eff_stride = 0u;
+                                eff_div = 1u;
+                            }
+                        } else if (inst && eff_div > 1u && !ctx_->has_vertex_attribute_divisor) {
+                            eff_div = 1u;
+                        }
+                        bd.stride = eff_stride;
+                        bd.inputRate = inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+                        bd.divisor = eff_div;
+                    }
+                    ctx_->CmdSetVertexInputEXT(cb, bind_cnt, bind_cnt > 0u ? v_bindings : nullptr,
+                                               attr_cnt, attr_cnt > 0u ? v_attribs : nullptr);
+                    std::memcpy(cur_vi_regs, st.vtx_attrib_regs, sizeof(cur_vi_regs));
+                    std::memcpy(cur_vi_stride, st.vb_stride, sizeof(cur_vi_stride));
+                    std::memcpy(cur_vi_div, st.vb_divisor, sizeof(cur_vi_div));
+                    cur_vi_inst = st.vb_instanced_mask;
+                    cur_vi_en = st.vb_enabled_mask;
+                    cur_vi_gen = st.vi_gen;
+                    cur_vi_valid = true;
+                    cur_vi_empty = false;
+                    cur_vi_used_streams = used_streams;
                 }
-                cur_state_ptr = (cp != nullptr && cp->is_mesh_emul) ? nullptr : dr->state;
-            } else if (__builtin_expect(dyn_vi && cp != nullptr && cp->is_mesh_emul, 0)) {
-                cur_vi_valid = false;
-                cur_vi_gen = 0u;
-                cur_state_ptr = nullptr;
             }
             if (dyn13) {
-                const uint32_t want_df = d.draw_flags & 0x00000BF6u;
                 if (want_df != cur_dyn_df) {
                     const uint32_t diff = (cur_dyn_df == UINT32_MAX) ? 0xFFFFFFFFu : (want_df ^ cur_dyn_df);
                     if (diff & 0x180u) ctx_->CmdSetCullMode(cb, static_cast<VkCullModeFlags>((want_df >> 7) & 3u));
@@ -535,6 +880,17 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                                     : VK_FALSE);
                         cur_dyn_topo = eff_topo;
                     }
+                } else if (cp != nullptr && cp->is_mesh_emul && cp->uses_split_sets) {
+                    const uint32_t m_topo = (cp->mesh_prim_verts == 1u) ? 0u
+                                            : ((cp->mesh_prim_verts == 2u) ? 1u : 4u);
+                    if (m_topo != cur_dyn_topo) {
+                        const VkPrimitiveTopology vtopo = (m_topo == 0u) ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                                          : ((m_topo == 1u) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                                            : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+                        ctx_->CmdSetPrimitiveTopology(cb, vtopo);
+                        ctx_->CmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+                        cur_dyn_topo = m_topo;
+                    }
                 } else {
                     cur_dyn_topo = UINT32_MAX;
                 }
@@ -545,14 +901,15 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     if (eds3_pmode) ctx_->CmdSetPolygonModeEXT(cb, VK_POLYGON_MODE_FILL);
                     if (eds3_logic) ctx_->CmdSetLogicOpEnableEXT(cb, VK_FALSE);
                 }
-                if (eds3_dclamp) {
+                if (eds3_dclamp && (cur_eds3_dclamp < 0 || state_changed)) {
                     const int want_dc = ((st.stencil_state >> 25) & 1u) ? 1 : 0;
                     if (want_dc != cur_eds3_dclamp) {
                         ctx_->CmdSetDepthClampEnableEXT(cb, want_dc ? VK_TRUE : VK_FALSE);
                         cur_eds3_dclamp = want_dc;
                     }
                 }
-                if (eds3_a2c) {
+                if (eds3_a2c && (cur_eds3_a2c < 0 || state_changed ||
+                                 want_cp_flags != cur_eds3_cp_flags || want_frag_mask != cur_eds3_frag_mask)) {
                     const int want_a2c = (((st.stencil_state >> 26) & 1u) && cp->has_fs &&
                                           (cp->frag_color_mask & 0x8u) != 0u) ? 1 : 0;
                     if (want_a2c != cur_eds3_a2c) {
@@ -561,34 +918,54 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     }
                 }
                 if (eds3_blend && (!cur_eds3_blend_valid || state_changed)) {
-                    bool diff = !cur_eds3_blend_valid;
-                    if (!diff) {
-                        for (uint32_t ai = 0; ai < pass_att_cnt; ++ai) {
-                            if (st.rt_blend[ai] != cur_eds3_rt_blend[ai]) { diff = true; break; }
-                        }
-                    }
-                    if (diff) {
-                        VkBool32 enables[8]{};
-                        VkColorBlendEquationEXT eqs[8]{};
+                    bool en_diff = false;
+                    bool eq_diff = false;
+                    if (!cur_eds3_blend_valid) {
                         for (uint32_t ai = 0; ai < pass_att_cnt; ++ai) {
                             VkPipelineColorBlendAttachmentState tmp{};
                             tegra::UnpackRtBlend(st.rt_blend[ai], tmp);
                             const bool is_int = ((pass_int_rt_mask & (1u << ai)) != 0u);
-                            enables[ai] = is_int ? VK_FALSE : tmp.blendEnable;
-                            eqs[ai].srcColorBlendFactor = tmp.srcColorBlendFactor;
-                            eqs[ai].dstColorBlendFactor = tmp.dstColorBlendFactor;
-                            eqs[ai].colorBlendOp = tmp.colorBlendOp;
-                            eqs[ai].srcAlphaBlendFactor = tmp.srcAlphaBlendFactor;
-                            eqs[ai].dstAlphaBlendFactor = tmp.dstAlphaBlendFactor;
-                            eqs[ai].alphaBlendOp = tmp.alphaBlendOp;
+                            cur_eds3_enables[ai] = is_int ? VK_FALSE : tmp.blendEnable;
+                            cur_eds3_eqs[ai].srcColorBlendFactor = tmp.srcColorBlendFactor;
+                            cur_eds3_eqs[ai].dstColorBlendFactor = tmp.dstColorBlendFactor;
+                            cur_eds3_eqs[ai].colorBlendOp = tmp.colorBlendOp;
+                            cur_eds3_eqs[ai].srcAlphaBlendFactor = tmp.srcAlphaBlendFactor;
+                            cur_eds3_eqs[ai].dstAlphaBlendFactor = tmp.dstAlphaBlendFactor;
+                            cur_eds3_eqs[ai].alphaBlendOp = tmp.alphaBlendOp;
                             cur_eds3_rt_blend[ai] = st.rt_blend[ai];
                         }
-                        ctx_->CmdSetColorBlendEnableEXT(cb, 0, pass_att_cnt, enables);
-                        ctx_->CmdSetColorBlendEquationEXT(cb, 0, pass_att_cnt, eqs);
+                        en_diff = true;
+                        eq_diff = true;
                         cur_eds3_blend_valid = true;
+                    } else {
+                        for (uint32_t ai = 0; ai < pass_att_cnt; ++ai) {
+                            if (st.rt_blend[ai] == cur_eds3_rt_blend[ai]) continue;
+                            cur_eds3_rt_blend[ai] = st.rt_blend[ai];
+                            VkPipelineColorBlendAttachmentState tmp{};
+                            tegra::UnpackRtBlend(st.rt_blend[ai], tmp);
+                            const bool is_int = ((pass_int_rt_mask & (1u << ai)) != 0u);
+                            const VkBool32 want_en = is_int ? VK_FALSE : tmp.blendEnable;
+                            if (want_en != cur_eds3_enables[ai]) {
+                                cur_eds3_enables[ai] = want_en;
+                                en_diff = true;
+                            }
+                            VkColorBlendEquationEXT want_eq{};
+                            want_eq.srcColorBlendFactor = tmp.srcColorBlendFactor;
+                            want_eq.dstColorBlendFactor = tmp.dstColorBlendFactor;
+                            want_eq.colorBlendOp = tmp.colorBlendOp;
+                            want_eq.srcAlphaBlendFactor = tmp.srcAlphaBlendFactor;
+                            want_eq.dstAlphaBlendFactor = tmp.dstAlphaBlendFactor;
+                            want_eq.alphaBlendOp = tmp.alphaBlendOp;
+                            if (std::memcmp(&want_eq, &cur_eds3_eqs[ai], sizeof(want_eq)) != 0) {
+                                cur_eds3_eqs[ai] = want_eq;
+                                eq_diff = true;
+                            }
+                        }
                     }
+                    if (en_diff) ctx_->CmdSetColorBlendEnableEXT(cb, 0, pass_att_cnt, cur_eds3_enables);
+                    if (eq_diff) ctx_->CmdSetColorBlendEquationEXT(cb, 0, pass_att_cnt, cur_eds3_eqs);
                 }
-                if (eds3_cmask) {
+                if (eds3_cmask && (!cur_eds3_cmask_valid || state_changed || want_frag_mask != cur_eds3_frag_mask)) {
                     const uint32_t want_cm = st.color_mask_packed & cp->frag_color_mask;
                     if (!cur_eds3_cmask_valid || want_cm != cur_eds3_eff_cmask) {
                         VkColorComponentFlags masks[8]{};
@@ -600,19 +977,35 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         cur_eds3_cmask_valid = true;
                     }
                 }
+                cur_eds3_cp_flags = want_cp_flags;
+                cur_eds3_frag_mask = want_frag_mask;
+            }
+            prev_dyn_cp_flags = want_cp_flags;
+            prev_dyn_frag_mask = want_frag_mask;
+            if (non_mesh_topo) prev_dyn_topo = d.topology;
+            prev_dyn_gs_va = dr->gs_gpu_va;
             }
         }
         if (want_pipe == VK_NULL_HANDLE) continue;
+        const VkShaderStageFlags pstages =
+            (cp != nullptr && cp->is_mesh_emul && !cp->uses_split_sets)
+                ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT)
+                : static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_ALL_GRAPHICS);
         if (want_pipe != bound_pipe) {
             ctx_->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, want_pipe);
             bound_pipe = want_pipe;
             if (cp != nullptr && ctx_->CmdPushConstants != nullptr) {
-                const VkShaderStageFlags pstages = cp->is_mesh_emul
-                                                       ? (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT)
-                                                       : VK_SHADER_STAGE_ALL_GRAPHICS;
-                if (cp->uses_rescaling) {
+                if (cp->uses_rescaling &&
+                    (bound_pc0_kind != 1u || bound_pc0_stages != pstages)) {
                     struct { uint32_t w[6]; float down; } rc{{0, 0, 0, 0, 0, 0}, 1.0f};
                     ctx_->CmdPushConstants(cb, want_layout, pstages, 0, sizeof(rc), &rc);
+                    if (pstages != bound_bt_stages) {
+                        bound_bt_stages = 0u;
+                        bound_bt_base[0] = UINT64_MAX;
+                        bound_bt_base[1] = UINT64_MAX;
+                    }
+                    bound_pc0_kind = cp->uses_render_area ? 0u : 1u;
+                    bound_pc0_stages = pstages;
                 }
                 if (cp->uses_render_area) {
                     const bool vp_off = (dr != nullptr && dr->State().vp_transform_enabled == 0u);
@@ -622,77 +1015,92 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     const float ra_h = (vp_off && cur_vp.height != 0.0f)
                                            ? std::fabs(cur_vp.height)
                                            : static_cast<float>(pass.height > 0 ? pass.height : kRtHeight);
-                    const float ra[4] = {ra_w, ra_h, 0.0f, 0.0f};
-                    ctx_->CmdPushConstants(cb, want_layout, pstages, 0, sizeof(ra), ra);
+                    if (bound_pc0_kind != 2u || bound_pc0_stages != pstages ||
+                        ra_w != bound_pc0_ra_w || ra_h != bound_pc0_ra_h) {
+                        const float ra[4] = {ra_w, ra_h, 0.0f, 0.0f};
+                        ctx_->CmdPushConstants(cb, want_layout, pstages, 0, sizeof(ra), ra);
+                        if (pstages != bound_bt_stages) {
+                            bound_bt_stages = 0u;
+                            bound_bt_base[0] = UINT64_MAX;
+                            bound_bt_base[1] = UINT64_MAX;
+                        }
+                        bound_pc0_kind = 2u;
+                        bound_pc0_stages = pstages;
+                        bound_pc0_ra_w = ra_w;
+                        bound_pc0_ra_h = ra_h;
+                    }
                 }
             }
         }
-        if (cp != nullptr && cp->is_mesh_emul) {
-            const VkDeviceSize offset = d_desc_off;
-            ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                   want_layout, 0, 1, &buf_idx, &offset);
-            bound_desc_off = d_desc_off;
-            bound_desc_layout = want_layout;
-            if (cp->mesh_has_task || (dr != nullptr && dr->indirect_gpu_va != 0 && dr->host_indirect_off != UINT64_MAX)) {
-                if (global_di < mesh_args_off_.size() && mesh_args_off_[global_di] != UINT64_MAX &&
-                    ctx_->CmdDrawIndirect != nullptr) {
-                    ctx_->CmdDrawIndirect(cb, mesh_arena_.Handle(), mesh_args_off_[global_di] + 16u, 1u, 0u);
-                } else {
-                    mark_occ_skip();
+        if (__builtin_expect(cp != nullptr && cp->bindless_table_count > 0u && ctx_->CmdPushConstants != nullptr, 0)) {
+            const size_t bti = static_cast<size_t>(global_di) * 2u;
+            const uint64_t bt0 = (bti < bt_sz) ? bt_ptr[bti] : 0ull;
+            const uint64_t bt1 = (bti + 1u < bt_sz) ? bt_ptr[bti + 1u] : 0ull;
+            if (pstages != bound_bt_stages || bt0 != bound_bt_base[0] || bt1 != bound_bt_base[1]) {
+                const uint32_t btw[4] = {
+                    static_cast<uint32_t>(bt0), static_cast<uint32_t>(bt0 >> 32),
+                    static_cast<uint32_t>(bt1), static_cast<uint32_t>(bt1 >> 32),
+                };
+                ctx_->CmdPushConstants(cb, want_layout, pstages, 32u, 16u, btw);
+                if (pstages != bound_pc0_stages) {
+                    bound_pc0_kind = 0u;
+                    bound_pc0_stages = 0u;
+                    bound_pc0_ra_w = -1.0f;
+                    bound_pc0_ra_h = -1.0f;
                 }
-            } else {
-                const uint32_t groups = d.vertex_count <= 65535u ? d.vertex_count : 65535u;
-                const uint32_t verts = groups * cp->mesh_max_primitives * cp->mesh_prim_verts;
-                if (global_di < mesh_args_off_.size() && mesh_args_off_[global_di] != UINT64_MAX && verts > 0u) {
-                    ctx_->CmdDraw(cb, verts, 1u, 0u, 0u);
-                } else if (verts > 0u) {
-                    mark_occ_skip();
-                }
+                bound_bt_base[0] = bt0;
+                bound_bt_base[1] = bt1;
+                bound_bt_stages = pstages;
             }
-            continue;
         }
-        const uint64_t safe_va = d.ubo_gpu_va != 0 ? d.ubo_gpu_va : DefaultUboVa();
+        const bool is_mesh_emul = (cp != nullptr && cp->is_mesh_emul);
+        if (__builtin_expect(is_mesh_emul, 0)) {
+            if (global_di >= mesh_allocs_.size() || mesh_allocs_[global_di].out_off == UINT64_MAX ||
+                mesh_allocs_[global_di].groups == 0u || cp->mesh_cs_pipeline == VK_NULL_HANDLE) {
+                mark_occ_skip();
+                continue;
+            }
+        }
+        const uint64_t safe_va = d.ubo_gpu_va != 0 ? d.ubo_gpu_va : def_ubo_va;
         const uint32_t safe_sz = d.ubo_size >= 128u ? d.ubo_size : 128u;
-        const uint32_t global_di_b = (global_first_draw != 0 ? global_first_draw : pass.first_draw) + i;
         uint32_t db_cnt = 0u;
-        const DrawBoundSlot* db = (dr != nullptr) ? DrawBoundsFor(global_di_b, &db_cnt) : nullptr;
+        const DrawBoundSlot* db = (dr != nullptr) ? fast_draw_bounds(global_di, &db_cnt) : nullptr;
         uint32_t eff_desc_off = d_desc_off;
         bool reused_desc = false;
         uint64_t dset_hash = 0ull;
-        const bool bp_enabled = (frame_hot_cfg_.binding_plan_cache != 0u);
-        const bool can_reuse_desc = (bp_enabled && worker != nullptr && cp != nullptr && dr != nullptr &&
-                                     use_packed_desc && cur_draws_ != nullptr && cur_draw_res_ != nullptr);
+        const bool can_reuse_desc = (bp_enabled && priv_dc != nullptr && cp != nullptr && dr != nullptr &&
+                                     !is_mesh_emul && use_packed_desc && cur_draws_ptr != nullptr && cur_draw_res_ptr != nullptr);
         if (!bp_enabled && worker != nullptr && cp != nullptr && dr != nullptr && use_packed_desc &&
             (i & 63u) == 0u) {
             ++local_bp_bypasses;
         }
         const DrawCbufBlock* const dr_cb = (dr != nullptr) ? dr->cbufs : nullptr;
+        bool store_desc_cache = false;
         if (can_reuse_desc) {
-            auto match_desc = [&](uint32_t cdi) -> bool {
-                const auto& cd = (*cur_draws_)[cdi];
-                if (cd.pipeline_id != d.pipeline_id) return false;
-                const auto& cdr = (*cur_draw_res_)[cdi];
-                const uint64_t csafe_va = cd.ubo_gpu_va != 0 ? cd.ubo_gpu_va : DefaultUboVa();
-                const uint32_t csafe_sz = cd.ubo_size >= 128u ? cd.ubo_size : 128u;
-                const DrawCbufBlock* const cdr_cb = cdr.cbufs;
-                if (!(dr_cb != nullptr && dr_cb == cdr_cb && dr->tess == nullptr && cdr.tess == nullptr &&
-                      safe_va == csafe_va && safe_sz == csafe_sz)) {
-                    for (uint8_t bi_u8 : cp->ubo_binding_indices) {
-                        const auto& b = cp->bindings[bi_u8];
-                        uint64_t uva = safe_va, cuva = csafe_va;
-                        uint32_t usz = safe_sz, cusz = csafe_sz;
-                        if (b.cbuf_index < 18u) {
-                            const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
-                            const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
-                            if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
-                            const auto sb = cdr.GetCbufSlot(st_idx, b.cbuf_index);
-                            if (sb.has_valid && sb.host_va != 0ull) { cuva = sb.host_va; cusz = sb.size; }
-                        }
-                        if (uva != cuva || usz != cusz) return false;
-                    }
+            if (last_ds_pipe == d.pipeline_id && last_ds_draw_idx != UINT32_MAX &&
+                dr_cb != nullptr && dr_cb == last_ds_cb && dr->tess == nullptr &&
+                safe_va == last_ds_safe_va && safe_sz == last_ds_safe_sz &&
+                cp->resolve_binding_indices.empty() && cp->extra_array_slot_count == 0u) {
+                eff_desc_off = last_ds_off;
+                reused_desc = true;
+            } else if (priv_dc->reuse_skip_rem > 0u) {
+                if (--priv_dc->reuse_skip_rem == 0u) {
+                    priv_dc->reuse_probe_rem = 8u;
+                    priv_dc->reuse_probe_hits = 0u;
                 }
+            } else if (use_inline_ubo && use_inline_ssbo && cp->resolve_binding_indices.empty() &&
+                       cp->extra_array_slot_count == 0u && cp->bindings.size() <= 3u) {
+                // Writing <=3 inline RADV descriptors (~3-9 ns) beats hashing/probing PrivateWorkerDescCache.
+            } else {
+            store_desc_cache = true;
+            auto match_desc = [&](uint32_t cdi) -> bool {
+                const auto& cd = cur_draws_ptr[cdi];
+                if (cd.pipeline_id != d.pipeline_id) return false;
+                const auto& cdr = cur_draw_res_ptr[cdi];
+                const uint64_t csafe_va = cd.ubo_gpu_va != 0 ? cd.ubo_gpu_va : def_ubo_va;
+                const uint32_t csafe_sz = cd.ubo_size >= 128u ? cd.ubo_size : 128u;
                 uint32_t cdb_cnt = 0u;
-                const DrawBoundSlot* cdb = DrawBoundsFor(cdi, &cdb_cnt);
+                const DrawBoundSlot* cdb = fast_draw_bounds(cdi, &cdb_cnt);
                 for (uint8_t bi_u8 : cp->resolve_binding_indices) {
                     const size_t bi = bi_u8;
                     const uint64_t a0 = (db != nullptr && bi < db_cnt) ? db[bi].a : 0ull;
@@ -713,30 +1121,64 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         if (db[ei].a != cdb[ei].a || db[ei].b != cdb[ei].b) return false;
                     }
                 }
+                const DrawCbufBlock* const cdr_cb = cdr.cbufs;
+                if (!(dr_cb != nullptr && dr_cb == cdr_cb && dr->tess == nullptr && cdr.tess == nullptr &&
+                      safe_va == csafe_va && safe_sz == csafe_sz)) {
+                    for (uint8_t bi_u8 : cp->ubo_binding_indices) {
+                        const auto& b = cp->bindings[bi_u8];
+                        uint64_t uva = safe_va, cuva = csafe_va;
+                        uint32_t usz = safe_sz, cusz = csafe_sz;
+                        if (b.cbuf_index < 18u) {
+                            const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
+                            const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
+                            if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
+                            const auto sb = cdr.GetCbufSlot(st_idx, b.cbuf_index);
+                            if (sb.has_valid && sb.host_va != 0ull) { cuva = sb.host_va; cusz = sb.size; }
+                        }
+                        if (uva != cuva || usz != cusz) return false;
+                    }
+                }
                 return true;
             };
             if (last_ds_pipe == d.pipeline_id && last_ds_draw_idx != UINT32_MAX && match_desc(last_ds_draw_idx)) {
                 eff_desc_off = last_ds_off;
                 reused_desc = true;
             } else {
-                uint64_t h = static_cast<uint64_t>(d.pipeline_id) * 0x9e3779b97f4a7c15ull;
-                for (uint8_t bi_u8 : cp->ubo_binding_indices) {
-                    const auto& b = cp->bindings[bi_u8];
-                    uint64_t uva = safe_va;
-                    uint32_t usz = safe_sz;
-                    if (b.cbuf_index < 18u) {
-                        const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
-                        const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
-                        if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
-                    }
-                    h ^= (uva ^ (static_cast<uint64_t>(usz) << 40));
-                    h *= 0x9e3779b97f4a7c15ull;
-                }
-                for (uint8_t bi_u8 : cp->resolve_binding_indices) {
-                    const size_t bi = bi_u8;
-                    if (db != nullptr && bi < db_cnt) {
-                        h ^= db[bi].a ^ (db[bi].b * 0x517cc1b727220a95ull);
+                uint64_t h;
+                if (dr_cb != nullptr && dr_cb == last_ubo_cb && d.pipeline_id == last_ubo_pipe &&
+                    dr->tess == nullptr && safe_va == last_ubo_safe_va && safe_sz == last_ubo_safe_sz) {
+                    h = last_ubo_hash;
+                } else {
+                    h = static_cast<uint64_t>(d.pipeline_id) * 0x9e3779b97f4a7c15ull;
+                    for (uint8_t bi_u8 : cp->ubo_binding_indices) {
+                        const auto& b = cp->bindings[bi_u8];
+                        uint64_t uva = safe_va;
+                        uint32_t usz = safe_sz;
+                        if (b.cbuf_index < 18u) {
+                            const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
+                            const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
+                            if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
+                        }
+                        h ^= (uva ^ (static_cast<uint64_t>(usz) << 40));
                         h *= 0x9e3779b97f4a7c15ull;
+                    }
+                    if (dr_cb != nullptr && dr->tess == nullptr) {
+                        last_ubo_pipe = d.pipeline_id;
+                        last_ubo_cb = dr_cb;
+                        last_ubo_safe_va = safe_va;
+                        last_ubo_safe_sz = safe_sz;
+                        last_ubo_hash = h;
+                    }
+                }
+                if (!cp->resolve_binding_indices.empty()) {
+                    h ^= (safe_va ^ (static_cast<uint64_t>(safe_sz) << 40));
+                    h *= 0x9e3779b97f4a7c15ull;
+                    for (uint8_t bi_u8 : cp->resolve_binding_indices) {
+                        const size_t bi = bi_u8;
+                        if (db != nullptr && bi < db_cnt) {
+                            h ^= db[bi].a ^ (db[bi].b * 0x517cc1b727220a95ull);
+                            h *= 0x9e3779b97f4a7c15ull;
+                        }
                     }
                 }
                 if (__builtin_expect(cp->extra_array_slot_count > 0u && db != nullptr, 0)) {
@@ -749,15 +1191,30 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                 }
                 h ^= h >> 33;
                 dset_hash = h;
-                const auto& ce = worker->desc_set_cache[h & (Worker::kDescSetCacheSize - 1u)];
-                if (ce.epoch == dset_epoch && ce.hash == h && ce.pipe_id == d.pipeline_id &&
-                    match_desc(ce.src_draw_idx)) {
-                    eff_desc_off = ce.desc_off;
-                    reused_desc = true;
-                    last_ds_pipe = d.pipeline_id;
-                    last_ds_draw_idx = ce.src_draw_idx;
-                    last_ds_off = ce.desc_off;
+                const uint32_t set = static_cast<uint32_t>(h & (PrivateWorkerDescCache::kSets - 1u));
+                auto* ways = priv_dc->ways[set];
+                for (uint32_t wi = 0u; wi < PrivateWorkerDescCache::kWays; ++wi) {
+                    const auto& ce = ways[wi];
+                    if (ce.gen == priv_dc_gen && ce.hash == h && ce.pipe_id == d.pipeline_id &&
+                        match_desc(ce.src_draw_idx)) {
+                        eff_desc_off = ce.desc_off;
+                        reused_desc = true;
+                        priv_dc->lru[set] = static_cast<uint8_t>(wi ^ 1u);
+                        last_ds_pipe = d.pipeline_id;
+                        last_ds_draw_idx = ce.src_draw_idx;
+                        last_ds_off = ce.desc_off;
+                        last_ds_cb = dr_cb;
+                        last_ds_safe_va = safe_va;
+                        last_ds_safe_sz = safe_sz;
+                        break;
+                    }
                 }
+            }
+            if (reused_desc) ++priv_dc->reuse_probe_hits;
+            if (priv_dc->reuse_probe_rem > 0u && --priv_dc->reuse_probe_rem == 0u &&
+                priv_dc->reuse_probe_hits < 2u) {
+                priv_dc->reuse_skip_rem = (priv_dc->reuse_probe_hits == 0u) ? 256u : 64u;
+            }
             }
         }
         if (reused_desc) {
@@ -766,40 +1223,72 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
             }
             // Descriptor set bytes already populated in desc_buf_ by this worker in this frame.
         } else if (cp == nullptr) {
-            VkDescriptorAddressInfoEXT addr_info{};
-            addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
-            addr_info.address = safe_va;
-            addr_info.range = safe_sz;
-            addr_info.format = VK_FORMAT_UNDEFINED;
+            if (__builtin_expect(use_inline_ubo && safe_va != 0ull && safe_sz <= 0xFFFFFFFCu, 1)) {
+                WriteInlineBufDesc(desc_cpu + d_desc_off + desc_binding0_off_, safe_va, safe_sz, inline_ubo_w3);
+            } else {
+                VkDescriptorAddressInfoEXT addr_info{};
+                addr_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT;
+                addr_info.address = safe_va;
+                addr_info.range = safe_sz;
+                addr_info.format = VK_FORMAT_UNDEFINED;
 
-            VkDescriptorGetInfoEXT get_info{};
-            get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
-            get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-            get_info.data.pUniformBuffer = &addr_info;
+                VkDescriptorGetInfoEXT get_info{};
+                get_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                get_info.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                get_info.data.pUniformBuffer = &addr_info;
 
-            ctx_->GetDescriptorEXT(ctx_->device, &get_info, ubo_dsz,
-                                   desc_cpu + d_desc_off + desc_binding0_off_);
+                ctx_->GetDescriptorEXT(ctx_->device, &get_info, ubo_dsz,
+                                       desc_cpu + d_desc_off + desc_binding0_off_);
+            }
         } else {
             uint8_t* set_dst = desc_cpu + d_desc_off;
-            for (size_t bi = 0; bi < cp->bindings.size(); ++bi) {
-                const auto& b = cp->bindings[bi];
-                uint8_t* dst = set_dst + cp->binding_offsets[bi];
+            const size_t nbind = cp->bindings.size();
+            const auto* const bindings_ptr = cp->bindings.data();
+            const VkDeviceSize* const boffs_ptr = cp->binding_offsets.data();
+            for (size_t bi = 0; bi < nbind; ++bi) {
+                const auto& b = bindings_ptr[bi];
+                uint8_t* dst = set_dst + boffs_ptr[bi];
                 if (b.type == 0) {
                     uint64_t uva = safe_va;
                     uint32_t usz = safe_sz;
                     if (dr != nullptr && b.cbuf_index < 18u) {
                         const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
-                        const auto sa = dr->GetCbufSlot(st_idx, b.cbuf_index);
-                        if (sa.has_valid && sa.host_va != 0ull) { uva = sa.host_va; usz = sa.size; }
+                        const uint32_t bit = 1u << b.cbuf_index;
+                        if (st_idx < 3u && dr_cb != nullptr) {
+                            if ((dr_cb->valid_mask[st_idx] & bit) != 0u) {
+                                const auto& cbe = dr_cb->Entry(st_idx, b.cbuf_index);
+                                if (cbe.host_va != 0ull) { uva = cbe.host_va; usz = cbe.size; }
+                            }
+                        } else if (dr->tess != nullptr && st_idx >= 3u && st_idx < 5u) {
+                            const uint32_t ti = st_idx - 3u;
+                            if ((dr->tess->cb_valid_mask[ti] & bit) != 0u) {
+                                const uint64_t hva = dr->tess->cb_host_va[ti][b.cbuf_index];
+                                if (hva != 0ull) { uva = hva; usz = dr->tess->cb_size[ti][b.cbuf_index]; }
+                            }
+                        }
                     }
-                    if (use_buf_cache) {
-                        const size_t bs = static_cast<size_t>(((uva >> 8) ^ (uva >> 19) ^ usz) & (Worker::kBufCacheSize - 1u));
-                        auto& be = worker->buf_cache[bs];
-                        if (be.type == 1u && be.va == uva && be.range == usz) {
-                            if (ubo_dsz == 16u) std::memcpy(dst, be.bytes, 16u);
-                            else std::memcpy(dst, be.bytes, ubo_dsz);
+                    if (__builtin_expect(use_inline_ubo && uva != 0ull && usz <= 0xFFFFFFFCu, 1)) {
+                        WriteInlineBufDesc(dst, uva, usz, inline_ubo_w3);
+                    } else if (use_buf_cache) {
+                        const uint32_t bset = static_cast<uint32_t>(((uva >> 8) ^ (uva >> 19) ^ usz) & (PrivateWorkerDescCache::kBufSets - 1u));
+                        const size_t bs = static_cast<size_t>(bset) << 1u;
+                        auto& be0 = worker->buf_cache[bs];
+                        auto& be1 = worker->buf_cache[bs + 1u];
+                        if (be0.type == 1u && be0.va == uva && be0.range == usz) {
+                            priv_dc->buf_lru[bset] = 1u;
+                            if (ubo_dsz == 16u) std::memcpy(dst, be0.bytes, 16u);
+                            else std::memcpy(dst, be0.bytes, ubo_dsz);
                             continue;
                         }
+                        if (be1.type == 1u && be1.va == uva && be1.range == usz) {
+                            priv_dc->buf_lru[bset] = 0u;
+                            if (ubo_dsz == 16u) std::memcpy(dst, be1.bytes, 16u);
+                            else std::memcpy(dst, be1.bytes, ubo_dsz);
+                            continue;
+                        }
+                        const uint32_t victim = priv_dc->buf_lru[bset] & 1u;
+                        priv_dc->buf_lru[bset] = static_cast<uint8_t>(victim ^ 1u);
+                        auto& be = worker->buf_cache[bs + victim];
                         VkDescriptorAddressInfoEXT ai{VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, nullptr, uva, usz, VK_FORMAT_UNDEFINED};
                         VkDescriptorGetInfoEXT gi{};
                         gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
@@ -820,16 +1309,32 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         ctx_->GetDescriptorEXT(ctx_->device, &gi, ubo_dsz, dst);
                     }
                 } else if (b.type == 1) {
-                    const uint64_t sva = (db != nullptr && bi < db_cnt && db[bi].a != 0) ? db[bi].a : safe_va;
-                    const uint32_t ssz = (db != nullptr && bi < db_cnt && db[bi].a != 0) ? static_cast<uint32_t>(db[bi].b) : safe_sz;
-                    if (use_buf_cache) {
-                        const size_t bs = static_cast<size_t>((((sva >> 8) ^ (sva >> 19) ^ ssz) + 17u) & (Worker::kBufCacheSize - 1u));
-                        auto& be = worker->buf_cache[bs];
-                        if (be.type == 2u && be.va == sva && be.range == ssz) {
-                            if (ssbo_dsz == 16u) std::memcpy(dst, be.bytes, 16u);
-                            else std::memcpy(dst, be.bytes, ssbo_dsz);
+                    const DrawBoundSlot slot = (db != nullptr && bi < db_cnt) ? db[bi] : DrawBoundSlot{};
+                    const uint64_t sva = (slot.a != 0ull) ? slot.a : safe_va;
+                    const uint32_t raw_ssz = (slot.a != 0ull) ? static_cast<uint32_t>(slot.b) : safe_sz;
+                    const uint32_t ssz = (raw_ssz > 0u) ? raw_ssz : 256u;
+                    if (__builtin_expect(use_inline_ssbo && sva != 0ull && ssz <= 0xFFFFFFFCu, 1)) {
+                        WriteInlineBufDesc(dst, sva, ssz, inline_ssbo_w3);
+                    } else if (use_buf_cache) {
+                        const uint32_t bset = static_cast<uint32_t>((((sva >> 8) ^ (sva >> 19) ^ ssz) + 17u) & (PrivateWorkerDescCache::kBufSets - 1u));
+                        const size_t bs = static_cast<size_t>(bset) << 1u;
+                        auto& be0 = worker->buf_cache[bs];
+                        auto& be1 = worker->buf_cache[bs + 1u];
+                        if (be0.type == 2u && be0.va == sva && be0.range == ssz) {
+                            priv_dc->buf_lru[bset] = 1u;
+                            if (ssbo_dsz == 16u) std::memcpy(dst, be0.bytes, 16u);
+                            else std::memcpy(dst, be0.bytes, ssbo_dsz);
                             continue;
                         }
+                        if (be1.type == 2u && be1.va == sva && be1.range == ssz) {
+                            priv_dc->buf_lru[bset] = 0u;
+                            if (ssbo_dsz == 16u) std::memcpy(dst, be1.bytes, 16u);
+                            else std::memcpy(dst, be1.bytes, ssbo_dsz);
+                            continue;
+                        }
+                        const uint32_t victim = priv_dc->buf_lru[bset] & 1u;
+                        priv_dc->buf_lru[bset] = static_cast<uint8_t>(victim ^ 1u);
+                        auto& be = worker->buf_cache[bs + victim];
                         VkDescriptorAddressInfoEXT ai{VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, nullptr, sva, ssz, VK_FORMAT_UNDEFINED};
                         VkDescriptorGetInfoEXT gi{};
                         gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
@@ -850,26 +1355,37 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                         ctx_->GetDescriptorEXT(ctx_->device, &gi, ssbo_dsz, dst);
                     }
                 } else if (b.type == 2) {
-                    const CachedTexture* tex = (db != nullptr && bi < db_cnt && db[bi].a != 0)
-                                                   ? reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(db[bi].a))
+                    const DrawBoundSlot slot = (db != nullptr && bi < db_cnt) ? db[bi] : DrawBoundSlot{};
+                    const CachedTexture* tex = (slot.a != 0ull)
+                                                   ? reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(slot.a))
                                                    : fallback_tex_;
                     if (tex == nullptr || tex->view == VK_NULL_HANDLE) tex = fallback_tex_;
                     if (tex != nullptr && tex->view != VK_NULL_HANDLE) {
                         const bool want_arr = (b.tex_type == 3u);
-                        const VkImageView iv = (want_arr && tex->view_2d_array != VK_NULL_HANDLE) ? tex->view_2d_array : tex->view;
-                        const VkSampler samp = (db != nullptr && bi < db_cnt && db[bi].b != 0)
-                                                   ? reinterpret_cast<VkSampler>(db[bi].b)
+                        const VkImageView iv = IsFallbackTexturePtr(tex)
+                                                   ? FallbackViewForTexType(b.tex_type, tex)
+                                                   : ((want_arr && tex->view_2d_array != VK_NULL_HANDLE) ? tex->view_2d_array : tex->view);
+                        const VkSampler samp = (slot.b != 0ull)
+                                                   ? reinterpret_cast<VkSampler>(slot.b)
                                                    : def_sampler;
                         if (use_cis_cache) {
                             const uint64_t vk = reinterpret_cast<uint64_t>(iv);
                             const uint64_t sk = reinterpret_cast<uint64_t>(samp);
-                            const size_t cs = static_cast<size_t>((((vk >> 4) ^ (vk >> 14)) * 31ull + (sk >> 4)) &
-                                                                  (Worker::kCisCacheSize - 1u));
-                            auto& ce = worker->cis_cache[cs];
-                            if (ce.epoch == cis_epoch && ce.view == iv && ce.sampler == samp) {
-                                if (cis_dsz == 96u) std::memcpy(dst, ce.bytes, 96u);
-                                else std::memcpy(dst, ce.bytes, cis_dsz);
+                            const uint32_t cset = static_cast<uint32_t>((((vk >> 4) ^ (vk >> 14)) * 31ull + (sk >> 4)) &
+                                                                        (PrivateWorkerDescCache::kCisSets - 1u));
+                            const size_t cs = static_cast<size_t>(cset) << 1u;
+                            auto& ce0 = worker->cis_cache[cs];
+                            auto& ce1 = worker->cis_cache[cs + 1u];
+                            if (ce0.epoch == cis_epoch && ce0.view == iv && ce0.sampler == samp) {
+                                priv_dc->cis_lru[cset] = 1u;
+                                CopyCisDescBytes(dst, ce0.bytes, cis_dsz);
+                            } else if (ce1.epoch == cis_epoch && ce1.view == iv && ce1.sampler == samp) {
+                                priv_dc->cis_lru[cset] = 0u;
+                                CopyCisDescBytes(dst, ce1.bytes, cis_dsz);
                             } else {
+                                const uint32_t victim = priv_dc->cis_lru[cset] & 1u;
+                                priv_dc->cis_lru[cset] = static_cast<uint8_t>(victim ^ 1u);
+                                auto& ce = worker->cis_cache[cs + victim];
                                 VkDescriptorImageInfo dii{samp, iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                                 VkDescriptorGetInfoEXT dgi{};
                                 dgi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
@@ -879,9 +1395,15 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                                 ce.view = iv;
                                 ce.sampler = samp;
                                 ce.epoch = cis_epoch;
-                                if (cis_dsz == 96u) std::memcpy(dst, ce.bytes, 96u);
-                                else std::memcpy(dst, ce.bytes, cis_dsz);
+                                CopyCisDescBytes(dst, ce.bytes, cis_dsz);
                             }
+                        } else if (iv != tex->view && (!want_arr || iv != tex->view_2d_array)) {
+                            VkDescriptorImageInfo dii{samp, iv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                            VkDescriptorGetInfoEXT dgi{};
+                            dgi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                            dgi.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                            dgi.data.pCombinedImageSampler = &dii;
+                            ctx_->GetDescriptorEXT(ctx_->device, &dgi, cis_dsz, dst);
                         } else {
                             tex_cache_.WriteDescriptor(*tex, dst, samp, want_arr);
                         }
@@ -905,19 +1427,29 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                                     atex = fallback_tex_;
                                 }
                                 if (atex != nullptr && atex->view != VK_NULL_HANDLE) {
-                                    const VkImageView aiv = (want_arr && atex->view_2d_array != VK_NULL_HANDLE)
-                                                                ? atex->view_2d_array
-                                                                : atex->view;
+                                    const VkImageView aiv = IsFallbackTexturePtr(atex)
+                                                                ? FallbackViewForTexType(b.tex_type, atex)
+                                                                : ((want_arr && atex->view_2d_array != VK_NULL_HANDLE)
+                                                                       ? atex->view_2d_array
+                                                                       : atex->view);
                                     if (use_cis_cache) {
                                         const uint64_t vk = reinterpret_cast<uint64_t>(aiv);
                                         const uint64_t sk = reinterpret_cast<uint64_t>(asamp);
-                                        const size_t cs = static_cast<size_t>((((vk >> 4) ^ (vk >> 14)) * 31ull + (sk >> 4)) &
-                                                                              (Worker::kCisCacheSize - 1u));
-                                        auto& ce = worker->cis_cache[cs];
-                                        if (ce.epoch == cis_epoch && ce.view == aiv && ce.sampler == asamp) {
-                                            if (cis_dsz == 96u) std::memcpy(adst, ce.bytes, 96u);
-                                            else std::memcpy(adst, ce.bytes, cis_dsz);
+                                        const uint32_t cset = static_cast<uint32_t>((((vk >> 4) ^ (vk >> 14)) * 31ull + (sk >> 4)) &
+                                                                                    (PrivateWorkerDescCache::kCisSets - 1u));
+                                        const size_t cs = static_cast<size_t>(cset) << 1u;
+                                        auto& ce0 = worker->cis_cache[cs];
+                                        auto& ce1 = worker->cis_cache[cs + 1u];
+                                        if (ce0.epoch == cis_epoch && ce0.view == aiv && ce0.sampler == asamp) {
+                                            priv_dc->cis_lru[cset] = 1u;
+                                            CopyCisDescBytes(adst, ce0.bytes, cis_dsz);
+                                        } else if (ce1.epoch == cis_epoch && ce1.view == aiv && ce1.sampler == asamp) {
+                                            priv_dc->cis_lru[cset] = 0u;
+                                            CopyCisDescBytes(adst, ce1.bytes, cis_dsz);
                                         } else {
+                                            const uint32_t victim = priv_dc->cis_lru[cset] & 1u;
+                                            priv_dc->cis_lru[cset] = static_cast<uint8_t>(victim ^ 1u);
+                                            auto& ce = worker->cis_cache[cs + victim];
                                             VkDescriptorImageInfo dii{asamp, aiv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
                                             VkDescriptorGetInfoEXT dgi{};
                                             dgi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
@@ -927,9 +1459,15 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                                             ce.view = aiv;
                                             ce.sampler = asamp;
                                             ce.epoch = cis_epoch;
-                                            if (cis_dsz == 96u) std::memcpy(adst, ce.bytes, 96u);
-                                            else std::memcpy(adst, ce.bytes, cis_dsz);
+                                            CopyCisDescBytes(adst, ce.bytes, cis_dsz);
                                         }
+                                    } else if (aiv != atex->view && (!want_arr || aiv != atex->view_2d_array)) {
+                                        VkDescriptorImageInfo dii{asamp, aiv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                                        VkDescriptorGetInfoEXT dgi{};
+                                        dgi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                                        dgi.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                                        dgi.data.pCombinedImageSampler = &dii;
+                                        ctx_->GetDescriptorEXT(ctx_->device, &dgi, cis_dsz, adst);
                                     } else {
                                         tex_cache_.WriteDescriptor(*atex, adst, asamp, want_arr);
                                     }
@@ -974,60 +1512,170 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
                     }
                 }
             }
+            if (__builtin_expect(is_mesh_emul, 0)) {
+                const auto& ma = mesh_allocs_[global_di];
+                const uint64_t ma_base = mesh_arena_.GpuBase();
+                auto write_mesh_aux = [&](uint8_t* adst, uint64_t va, uint64_t rng) {
+                    if (__builtin_expect(use_inline_ssbo && va != 0ull && rng <= 0xFFFFFFFCull, 1)) {
+                        WriteInlineBufDesc(adst, va, static_cast<uint32_t>(rng), inline_ssbo_w3);
+                    } else {
+                        VkDescriptorAddressInfoEXT ai{VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT, nullptr, va, rng, VK_FORMAT_UNDEFINED};
+                        VkDescriptorGetInfoEXT gi{};
+                        gi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT;
+                        gi.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        gi.data.pStorageBuffer = &ai;
+                        ctx_->GetDescriptorEXT(ctx_->device, &gi, ssbo_dsz, adst);
+                    }
+                };
+                if (cp->uses_split_sets) {
+                    write_mesh_aux(set_dst + cp->mesh_gfx_aux_offsets[0], ma_base + ma.out_off, ma.out_sz);
+                    if (cp->mesh_has_task) {
+                        write_mesh_aux(set_dst + cp->mesh_gfx_aux_offsets[1], ma_base + ma.args_off, 256u);
+                        write_mesh_aux(set_dst + cp->task_payload_offset, ma_base + ma.payload_off, ma.payload_sz);
+                    }
+                }
+                write_mesh_aux(set_dst + cp->mesh_aux_offsets[0], ma_base + ma.out_off, ma.out_sz);
+                if (cp->mesh_has_task) {
+                    write_mesh_aux(set_dst + cp->mesh_aux_offsets[1], ma_base + ma.payload_off, ma.payload_sz);
+                    write_mesh_aux(set_dst + cp->mesh_aux_offsets[2], ma_base + ma.offsets_off, ma.offsets_sz);
+                    write_mesh_aux(set_dst + cp->mesh_aux_offsets[3], ma_base + ma.args_off, 256u);
+                }
+            }
             if (can_reuse_desc) {
-                worker->desc_set_cache[dset_hash & (Worker::kDescSetCacheSize - 1u)] = {
-                    dset_hash, d.pipeline_id, global_di_b, d_desc_off, dset_epoch};
+                if (store_desc_cache) {
+                    const uint32_t set = static_cast<uint32_t>(dset_hash & (PrivateWorkerDescCache::kSets - 1u));
+                    const uint32_t wi = priv_dc->lru[set] & 1u;
+                    priv_dc->ways[set][wi] = {dset_hash, d.pipeline_id, global_di, d_desc_off, priv_dc_gen};
+                    priv_dc->lru[set] = static_cast<uint8_t>(wi ^ 1u);
+                }
                 last_ds_pipe = d.pipeline_id;
-                last_ds_draw_idx = global_di_b;
+                last_ds_draw_idx = global_di;
                 last_ds_off = d_desc_off;
+                last_ds_cb = dr_cb;
+                last_ds_safe_va = safe_va;
+                last_ds_safe_sz = safe_sz;
             }
         }
-        if (eff_desc_off != bound_desc_off || want_layout != bound_desc_layout) {
-            if (cp != nullptr && cp->uses_split_sets) {
-                const uint32_t bidxs[2] = {buf_idx, buf_idx};
-                const VkDeviceSize offs[2] = {
-                    static_cast<VkDeviceSize>(eff_desc_off),
-                    static_cast<VkDeviceSize>(eff_desc_off) + cp->desc_set_size_vs,
-                };
-                ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                       want_layout, 0, 2, bidxs, offs);
-            } else {
-                const VkDeviceSize offset = eff_desc_off;
-                ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                                       want_layout, 0, 1, &buf_idx, &offset);
+        {
+            const bool need_bind_heap = (cp != nullptr && cp->uses_bindless_tic_heap && bindless_heap_ready_);
+            if (eff_desc_off != bound_desc_off || want_layout != bound_desc_layout ||
+                (need_bind_heap && !bound_desc_heap)) {
+                if (cp != nullptr && cp->uses_split_sets) {
+                    const uint32_t bidxs[2] = {buf_idx, buf_idx};
+                    const VkDeviceSize offs[2] = {
+                        static_cast<VkDeviceSize>(eff_desc_off),
+                        static_cast<VkDeviceSize>(eff_desc_off) + cp->desc_set_size_vs,
+                    };
+                    ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                           want_layout, 0, 2, bidxs, offs);
+                } else {
+                    const VkDeviceSize offset = eff_desc_off;
+                    ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                           want_layout, 0, 1, &buf_idx, &offset);
+                }
+                if (need_bind_heap && (!bound_desc_heap || want_layout != bound_desc_layout)) {
+                    const uint32_t hbi = 1u;
+                    const VkDeviceSize hoff = 0u;
+                    ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                                           want_layout, 2u, 1u, &hbi, &hoff);
+                }
+                bound_desc_off = eff_desc_off;
+                bound_desc_layout = want_layout;
+                bound_desc_heap = need_bind_heap;
             }
-            bound_desc_off = eff_desc_off;
-            bound_desc_layout = want_layout;
+        }
+        if (__builtin_expect(is_mesh_emul, 0)) {
+            if (cp->mesh_has_task || (dr != nullptr && dr->indirect_gpu_va != 0 && dr->host_indirect_off != UINT64_MAX)) {
+                if (global_di < ma_sz && ma_ptr[global_di] != UINT64_MAX &&
+                    ctx_->CmdDrawIndirect != nullptr) {
+                    ctx_->CmdDrawIndirect(cb, mesh_arena_handle, ma_ptr[global_di] + 16u, 1u, 0u);
+                } else {
+                    mark_occ_skip();
+                }
+            } else {
+                const uint32_t groups = d.vertex_count <= 65535u ? d.vertex_count : 65535u;
+                const uint32_t verts = groups * cp->mesh_max_primitives * cp->mesh_prim_verts;
+                if (global_di < ma_sz && ma_ptr[global_di] != UINT64_MAX && verts > 0u) {
+                    ctx_->CmdDraw(cb, verts, 1u, 0u, 0u);
+                } else if (verts > 0u) {
+                    mark_occ_skip();
+                }
+            }
+            continue;
         }
 
         bool missing_vb = false;
-        if (dr != nullptr && dr->vb_valid_mask != 0 && ctx_->CmdBindVertexBuffers != nullptr) {
-            const uint32_t max_s = 32u - static_cast<uint32_t>(__builtin_clz(static_cast<uint32_t>(dr->vb_valid_mask)));
-            const uint16_t want_ssbo_mask = static_cast<uint16_t>(dr->vb_in_ssbo_mask & dr->vb_valid_mask);
-            const uint16_t low_mask = (max_s >= kMaxVbStreams) ? 0xFFFFu : static_cast<uint16_t>((1u << max_s) - 1u);
-            VkDeviceSize offs[kMaxVbStreams];
-            bool changed = (max_s > bound_vb_cnt) || ((bound_vb_ssbo_mask & low_mask) != want_ssbo_mask);
-            for (uint32_t s = 0; s < max_s; ++s) {
-                if ((dr->vb_valid_mask & (1u << s)) != 0u && dr->host_vb_off[s] == UINT64_MAX - 1ull) {
+        if (dr != nullptr && ((dr->vb_valid_mask | cur_vi_used_streams) != 0u) && ctx_->CmdBindVertexBuffers != nullptr) {
+            const uint32_t need_gap_mask = static_cast<uint32_t>(
+                cur_vi_used_streams & ~static_cast<uint32_t>(bound_vb_bound_mask) &
+                ~static_cast<uint32_t>(dr->vb_valid_mask));
+            uint32_t vm = dr->vb_valid_mask;
+            uint16_t dirty_mask = 0u;
+            while (vm != 0u) {
+                const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
+                vm &= vm - 1u;
+                const uint64_t raw_off = dr->host_vb_off[s];
+                if (raw_off == UINT64_MAX - 1ull) {
                     missing_vb = true;
+                    break;
                 }
-                const uint64_t o = (dr->host_vb_off[s] < UINT64_MAX - 1ull) ? dr->host_vb_off[s] : 0ull;
-                offs[s] = o;
-                if (o != bound_vb_off[s]) changed = true;
+                const uint64_t o = (raw_off < UINT64_MAX - 1ull) ? raw_off : 0ull;
+                const uint16_t sbit = static_cast<uint16_t>(1u << s);
+                const bool want_ssbo = ((dr->vb_in_ssbo_mask & sbit) != 0u);
+                const bool cur_ssbo = ((bound_vb_ssbo_mask & sbit) != 0u);
+                if (s >= bound_vb_cnt || (bound_vb_bound_mask & sbit) == 0u ||
+                    o != bound_vb_off[s] || want_ssbo != cur_ssbo) {
+                    dirty_mask |= sbit;
+                }
             }
-            if (!missing_vb && changed) {
-                if (want_ssbo_mask == 0u) {
-                    ctx_->CmdBindVertexBuffers(cb, 0, max_s, vbs_const, offs);
-                } else {
-                    VkBuffer vbs[kMaxVbStreams];
-                    for (uint32_t s = 0; s < max_s; ++s) {
-                        vbs[s] = ((want_ssbo_mask & (1u << s)) != 0u) ? ssbo_handle : vtx_handle;
+            if (!missing_vb) {
+                dirty_mask |= static_cast<uint16_t>(need_gap_mask);
+            }
+            if (!missing_vb && dirty_mask != 0u) {
+                uint32_t rem = dirty_mask;
+                while (rem != 0u) {
+                    const uint32_t run_start = static_cast<uint32_t>(__builtin_ctz(rem));
+                    uint32_t run_end = run_start + 1u;
+                    while (run_end < kMaxVbStreams && ((rem & (1u << run_end)) != 0u)) {
+                        ++run_end;
                     }
-                    ctx_->CmdBindVertexBuffers(cb, 0, max_s, vbs, offs);
+                    const uint32_t cnt = run_end - run_start;
+                    if (cnt == 1u) {
+                        const uint16_t sbit = static_cast<uint16_t>(1u << run_start);
+                        const bool active = ((dr->vb_valid_mask & sbit) != 0u);
+                        const bool want_ssbo = active && ((dr->vb_in_ssbo_mask & sbit) != 0u);
+                        const VkBuffer vb = want_ssbo ? ssbo_handle : vtx_handle;
+                        const VkDeviceSize off = active
+                            ? ((dr->host_vb_off[run_start] < UINT64_MAX - 1ull) ? dr->host_vb_off[run_start] : 0ull)
+                            : 0ull;
+                        ctx_->CmdBindVertexBuffers(cb, run_start, 1u, &vb, &off);
+                        bound_vb_off[run_start] = off;
+                        bound_vb_bound_mask |= sbit;
+                        bound_vb_ssbo_mask = want_ssbo ? static_cast<uint16_t>(bound_vb_ssbo_mask | sbit)
+                                                       : static_cast<uint16_t>(bound_vb_ssbo_mask & ~sbit);
+                    } else {
+                        VkDeviceSize offs[kMaxVbStreams];
+                        VkBuffer vbs[kMaxVbStreams];
+                        for (uint32_t k = 0u; k < cnt; ++k) {
+                            const uint32_t s = run_start + k;
+                            const uint16_t sbit = static_cast<uint16_t>(1u << s);
+                            const bool active = ((dr->vb_valid_mask & sbit) != 0u);
+                            const bool want_ssbo = active && ((dr->vb_in_ssbo_mask & sbit) != 0u);
+                            const VkDeviceSize o = active
+                                ? ((dr->host_vb_off[s] < UINT64_MAX - 1ull) ? dr->host_vb_off[s] : 0ull)
+                                : 0ull;
+                            offs[k] = o;
+                            vbs[k] = want_ssbo ? ssbo_handle : vtx_handle;
+                            bound_vb_off[s] = o;
+                            bound_vb_bound_mask |= sbit;
+                            bound_vb_ssbo_mask = want_ssbo ? static_cast<uint16_t>(bound_vb_ssbo_mask | sbit)
+                                                           : static_cast<uint16_t>(bound_vb_ssbo_mask & ~sbit);
+                        }
+                        ctx_->CmdBindVertexBuffers(cb, run_start, cnt, vbs, offs);
+                    }
+                    if (run_end > bound_vb_cnt) bound_vb_cnt = run_end;
+                    rem &= ~(((1u << cnt) - 1u) << run_start);
                 }
-                for (uint32_t s = 0; s < max_s; ++s) bound_vb_off[s] = offs[s];
-                bound_vb_ssbo_mask = static_cast<uint16_t>((bound_vb_ssbo_mask & ~low_mask) | want_ssbo_mask);
-                if (max_s > bound_vb_cnt) bound_vb_cnt = max_s;
             }
         }
         if (__builtin_expect(missing_vb, 0)) {
@@ -1147,6 +1795,7 @@ void ParallelRecorder::RecordPassDraws(VkCommandBuffer cb, const PassBatch& pass
 }
 
 void* ParallelRecorder::WorkerEntry(void* arg) {
+    platform::ScopedSigAltStack sig_alt_stack;
     auto* w = static_cast<Worker*>(arg);
 #ifndef MARIACHII_HOST_BUILD
     // Worker 0 runs inline on the renderer. Only workers 1..3 enter here.
@@ -1167,10 +1816,7 @@ void ParallelRecorder::RunParallelFor(uint32_t count, ParallelForFn fn, void* us
         fn(0u, count, 0u, user);
         return;
     }
-    pfor_count_ = count;
-    pfor_fn_ = fn;
-    pfor_user_ = user;
-    DispatchWorkers(WorkerJobKind::CustomFor, kMaxWorkers);
+    DispatchCustomFor(count, kMaxWorkers, fn, user);
 }
 
 void ParallelRecorder::RunParallelExact(uint32_t count, uint32_t max_workers, ParallelForFn fn, void* user) {
@@ -1183,10 +1829,29 @@ void ParallelRecorder::RunParallelExact(uint32_t count, uint32_t max_workers, Pa
         fn(0u, count, 0u, user);
         return;
     }
+    DispatchCustomFor(count, nw, fn, user);
+}
+
+void ParallelRecorder::DispatchCustomFor(uint32_t count, uint32_t worker_count, ParallelForFn fn, void* user) {
+    if (worker_count == 0u) worker_count = 1u;
+    if (worker_count > kMaxWorkers) worker_count = kMaxWorkers;
+    // Acquire worker_pool_busy_ BEFORE publishing pfor_* fields so a concurrent
+    // TryRunParallelForExact() on gpu_thread_ can never have its live arguments overwritten mid-run.
+    while (worker_pool_busy_.exchange(1u, std::memory_order_acquire) != 0u) {
+        _mm_pause();
+    }
     pfor_count_ = count;
     pfor_fn_ = fn;
     pfor_user_ = user;
-    DispatchWorkers(WorkerJobKind::CustomFor, nw);
+    job_kind_.store(static_cast<uint32_t>(WorkerJobKind::CustomFor), std::memory_order_relaxed);
+    active_workers_.store(worker_count, std::memory_order_relaxed);
+    completed_workers_.Reset();
+    if (worker_count > 1u) {
+        WakeWorkers();
+    }
+    const uint32_t b1 = pfor_count_ / worker_count;
+    if (b1 > 0u) pfor_fn_(0u, b1, 0u, pfor_user_);
+    JoinWorkerJob(worker_count);
 }
 
 void ParallelRecorder::DispatchWorkers(WorkerJobKind kind, uint32_t worker_count) {
@@ -1438,11 +2103,14 @@ void ParallelRecorder::RunWorkerBgRefreshSsbos(Worker& w) {
                         std::memcmp(cur_ptr + done + off, fastmem + caddr, pg) != 0) {
                         if (direct_write) {
                             std::memcpy(cur_ptr + done + off, fastmem + caddr, pg);
+                            ssbo_pool_.FlushCpuRangeNoFence(e.host_off[cur_s] + done + off, pg);
                             if (dbl) {
                                 std::memcpy(next_ptr + done + off, fastmem + caddr, pg);
+                                ssbo_pool_.FlushCpuRangeNoFence(e.host_off[next_s] + done + off, pg);
                             }
                         } else if (dbl) {
                             std::memcpy(next_ptr + done + off, fastmem + caddr, pg);
+                            ssbo_pool_.FlushCpuRangeNoFence(e.host_off[next_s] + done + off, pg);
                             StageSsboDelta(wid, e.host_off[cur_s] + done + off, fastmem + caddr, pg);
                         } else {
                             StageSsboDelta(wid, e.host_off[cur_s] + done + off, fastmem + caddr, pg);
@@ -1546,11 +2214,14 @@ void ParallelRecorder::RunWorkerBgRefreshSsbos(Worker& w) {
                     std::memcmp(cur_ptr + pos + off, fastmem + caddr, pg) != 0) {
                     if (direct_write) {
                         std::memcpy(cur_ptr + pos + off, fastmem + caddr, pg);
+                        ssbo_pool_.FlushCpuRangeNoFence(e.host_off[cur_s] + pos + off, pg);
                         if (dbl) {
                             std::memcpy(next_ptr + pos + off, fastmem + caddr, pg);
+                            ssbo_pool_.FlushCpuRangeNoFence(e.host_off[next_s] + pos + off, pg);
                         }
                     } else if (dbl) {
                         std::memcpy(next_ptr + pos + off, fastmem + caddr, pg);
+                        ssbo_pool_.FlushCpuRangeNoFence(e.host_off[next_s] + pos + off, pg);
                         StageSsboDelta(wid, e.host_off[cur_s] + pos + off, fastmem + caddr, pg);
                     } else {
                         StageSsboDelta(wid, e.host_off[cur_s] + pos + off, fastmem + caddr, pg);
@@ -1566,7 +2237,10 @@ void ParallelRecorder::RunWorkerBgRefreshSsbos(Worker& w) {
             large_ssbo_changed_[li].store(1u, std::memory_order_relaxed);
         }
     }
-    if (local_copy) job_ssbo_copy_bytes_.fetch_add(local_copy, std::memory_order_relaxed);
+    if (local_copy) {
+        ssbo_pool_.FlushCpuFence();
+        job_ssbo_copy_bytes_.fetch_add(local_copy, std::memory_order_relaxed);
+    }
     if (local_skip) job_ssbo_skip_bytes_.fetch_add(local_skip, std::memory_order_relaxed);
 }
 
@@ -1794,10 +2468,10 @@ void ParallelRecorder::CopyDeferredConstants(uint32_t wid) {
     uint32_t local_bp_hits_dc = 0u;
     uint32_t local_bp_byp_dc = 0u;
     for (;;) {
-        const uint32_t base = next_def_cb_.fetch_add(128u, std::memory_order_relaxed);
+        const uint32_t base = next_def_cb_.fetch_add(32u, std::memory_order_relaxed);
         if (base >= n_draws) break;
-        const uint32_t end = (base + 128u < n_draws) ? (base + 128u) : n_draws;
-        uint32_t indirect[128];
+        const uint32_t end = (base + 32u < n_draws) ? (base + 32u) : n_draws;
+        uint32_t indirect[32];
         uint32_t count = 0;
         for (uint32_t di = base; di < end; ++di) {
             if (di + 2u < end) {
@@ -1903,6 +2577,17 @@ void ParallelRecorder::CopyVertexTransfers() {
     // 0. Copy dynamic vertex/index buffers (and async zero-fills) into vtx_ring_ in parallel across all 4 CCX-1 workers
     const uint32_t n_vtx = static_cast<uint32_t>(pending_vtx_copies_.size());
     bool did_nt_stream = false;
+#ifndef MARIACHII_HOST_BUILD
+    bool did_wb_flush = false;
+    auto flush_wb_lines = [](const void* ptr, size_t len) {
+        if (len == 0u) return;
+        const uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t{63u};
+        const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+        for (uintptr_t p = start; p < end; p += 64u) {
+            _mm_clflushopt(reinterpret_cast<const void*>(p));
+        }
+    };
+#endif
     for (;;) {
         const uint32_t base = next_vtx_cp_.fetch_add(8u, std::memory_order_relaxed);
         if (base >= n_vtx) break;
@@ -1912,23 +2597,19 @@ void ParallelRecorder::CopyVertexTransfers() {
             if (!vc.dst || vc.sz == 0) continue;
             if (vc.src == nullptr) {
                 std::memset(vc.dst, 0, vc.sz);
+#ifndef MARIACHII_HOST_BUILD
+                flush_wb_lines(vc.dst, vc.sz);
+                did_wb_flush = true;
+#endif
                 continue;
             }
 #ifdef __AVX2__
-            if (vc.sz >= 4096u) {
-                // Non-temporal AVX2 streaming write avoids RFO write-allocates that evict Zen 2's 4 MiB L3
-                // during heavy streaming scenes (~1000 dynamic VB copies averaging ~9-10 KiB each).
+            // Restrict non-temporal streaming strictly to 64-byte-aligned interior cache lines
+            // (never sharing a 64 B line with a WB head/tail or an adjacent worker's slice!).
+            if (vc.sz >= 4096u && (reinterpret_cast<uintptr_t>(vc.dst) & 63u) == 0u) {
                 uint8_t* dst = vc.dst;
                 const uint8_t* src = vc.src;
                 size_t rem = vc.sz;
-                const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 31u;
-                if (mis != 0u) {
-                    const size_t head = 32u - mis;
-                    std::memcpy(dst, src, head);
-                    dst += head;
-                    src += head;
-                    rem -= head;
-                }
                 while (rem >= 128u) {
                     __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
                     __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 32));
@@ -1942,17 +2623,35 @@ void ParallelRecorder::CopyVertexTransfers() {
                     dst += 128;
                     rem -= 128;
                 }
-                if (rem > 0u) std::memcpy(dst, src, rem);
+                if (rem > 0u) {
+                    std::memcpy(dst, src, rem);
+#ifndef MARIACHII_HOST_BUILD
+                    flush_wb_lines(dst, rem);
+                    did_wb_flush = true;
+#endif
+                }
                 did_nt_stream = true;
                 continue;
             }
 #endif
             std::memcpy(vc.dst, vc.src, vc.sz);
+#ifndef MARIACHII_HOST_BUILD
+            flush_wb_lines(vc.dst, vc.sz);
+            did_wb_flush = true;
+#endif
         }
     }
+#ifndef MARIACHII_HOST_BUILD
+    if (did_wb_flush) {
+        _mm_mfence();
+    } else if (did_nt_stream) {
+        _mm_sfence();
+    }
+#else
     if (did_nt_stream) {
         _mm_sfence();
     }
+#endif
 }
 
 void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
@@ -2057,6 +2756,7 @@ void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
                         std::memcmp(cur_ptr + done + off, fastmem + caddr, pg) != 0) {
                         if (dbl) {
                             std::memcpy(next_ptr + done + off, fastmem + caddr, pg);
+                            ssbo_pool_.FlushCpuRangeNoFence(e.host_off[next_s] + done + off, pg);
                             StageSsboDelta(wid, e.host_off[cur_s] + done + off, fastmem + caddr, pg);
                         } else {
                             StageSsboDelta(wid, e.host_off[cur_s] + done + off, fastmem + caddr, pg);
@@ -2148,6 +2848,7 @@ void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
                         std::memcmp(cur_ptr + pos + off, fastmem + caddr, pg) != 0) {
                         if (dbl) {
                             std::memcpy(next_ptr + pos + off, fastmem + caddr, pg);
+                            ssbo_pool_.FlushCpuRangeNoFence(e.host_off[next_s] + pos + off, pg);
                             StageSsboDelta(wid, e.host_off[cur_s] + pos + off, fastmem + caddr, pg);
                         } else {
                             StageSsboDelta(wid, e.host_off[cur_s] + pos + off, fastmem + caddr, pg);
@@ -2188,7 +2889,10 @@ void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
             }
         }
     }
-    if (local_copy) job_ssbo_copy_bytes_.fetch_add(local_copy, std::memory_order_relaxed);
+    if (local_copy) {
+        ssbo_pool_.FlushCpuFence();
+        job_ssbo_copy_bytes_.fetch_add(local_copy, std::memory_order_relaxed);
+    }
     if (local_skip) job_ssbo_skip_bytes_.fetch_add(local_skip, std::memory_order_relaxed);
     if (prof_w0) job_prof_w0_ns_[4] = platform::NowNs();
 
@@ -2199,7 +2903,7 @@ void ParallelRecorder::RunWorkerCopyAndRefresh(Worker& w) {
             const uint32_t y0 = (job.height * wid) / n_workers;
             const uint32_t y1 = (job.height * (wid + 1u)) / n_workers;
             uint32_t lmin = UINT32_MAX, lmax = 0u;
-            TextureCache::CheckDirtyPitchR8Slice(job, y0, y1, &lmin, &lmax);
+            TextureCache::CheckDirtyPitchR8Slice(job, y0, y1, &lmin, &lmax, wid);
             if (lmin < lmax) {
                 uint32_t cur_min = dirty_pitch_min_y_[fi].load(std::memory_order_relaxed);
                 while (lmin < cur_min && !dirty_pitch_min_y_[fi].compare_exchange_weak(cur_min, lmin, std::memory_order_relaxed)) {}
@@ -2299,15 +3003,6 @@ bool ParallelRecorder::Has2DArrayPromoCandidate(uint64_t tex_gva, uint32_t width
 bool ParallelRecorder::HasCubePromoCandidate(uint64_t tex_gva, uint32_t width, uint32_t height,
                                              uint32_t depth, uint32_t tex_type, const uint32_t tic[8],
                                              VkFormat want_vk_fmt, uint32_t tic_fmt) const {
-    for (uint32_t ovs = 0u; ovs < vol_pool_active_; ++ovs) {
-        const auto& ovl = vol_pool_[ovs];
-        if (ovl.gpu_va != 0ull && ovl.image != VK_NULL_HANDLE &&
-            (ovl.tex_type == 3u || ovl.tex_type == 8u) && ovl.layer_stride != 0ull &&
-            ovl.CubeCovers(tex_gva)) {
-            return false;
-        }
-    }
-    if (has_6rt_mrt_pass_) return true;
     const uint32_t bpp_g = SurfaceFormatBpp(want_vk_fmt);
     if (bpp_g == 0u) return false;
     const uint32_t total_faces = (tex_type == 8u) ? (depth * 6u) : 6u;
@@ -2317,6 +3012,29 @@ bool ParallelRecorder::HasCubePromoCandidate(uint64_t tex_gva, uint32_t width, u
     TegraMipLevelInfo tmi[16]{};
     size_t tic_stride = 0u;
     ComputeTegraMipLayout(width, height, 1u, 1u, 1u, bpp_g, bh_g, 1u, tws_g, nmip_g, false, tmi, &tic_stride);
+    for (uint32_t ovs = 0u; ovs < vol_pool_active_; ++ovs) {
+        const auto& ovl = vol_pool_[ovs];
+        if (ovl.gpu_va == 0ull || ovl.image == VK_NULL_HANDLE ||
+            (ovl.tex_type != 3u && ovl.tex_type != 8u) || ovl.layer_stride == 0ull) continue;
+        if (ovl.gpu_va == tex_gva) {
+            if (ovl.width == width && ovl.height == height &&
+                (ovl.layer_stride == tic_stride || tic_stride == 0u) &&
+                (nmip_g <= 1u || ovl.mip_levels >= std::min(nmip_g, 8u))) {
+                return false;
+            }
+        } else if (tex_gva > ovl.gpu_va && ovl.CubeCovers(tex_gva)) {
+            const uint64_t in_face = (tex_gva - ovl.gpu_va) % ovl.layer_stride;
+            const uint32_t nm = std::min(ovl.mip_levels, 8u);
+            for (uint32_t m = 0u; m < nm; ++m) {
+                if (in_face == ovl.cube_offsets[m] &&
+                    std::max(1u, ovl.width >> m) == width &&
+                    std::max(1u, ovl.height >> m) == height) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (has_6rt_mrt_pass_) return true;
     if (tic_stride == 0u) return false;
 
     const auto& entries = image_registry_.Entries();
@@ -2333,7 +3051,7 @@ bool ParallelRecorder::HasCubePromoCandidate(uint64_t tex_gva, uint32_t width, u
         const auto& e = entries[idx];
         if (e.gpu_va >= cube_end) break;
         if (e.kind != SurfaceKind::Rt || e.slot == 0u) continue;
-        if (e.width != width || e.height != height) continue;
+        if (CubeSide(e.width, e.height, SurfaceFormatBpp(e.vk_fmt)) != width) continue;
         if (!SurfaceFmtCompatible(e.vk_fmt, (e.flags & ImageRegistry::kFlagIsSrgb) != 0u,
                                   want_vk_fmt, tic_fmt, false,
                                   (e.flags & ImageRegistry::kFlagHasR32Uint) != 0u,
@@ -2349,7 +3067,10 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     // Aliasing consults the published offsets, never the ring bytes. Workers
     // can start descriptor resolution as soon as all transfers are claimed.
     // The dispatch join covers the final streaming stores and their sfences.
+    const bool prof_w0 = job_prof_tex_ && (w.id == 0u);
+    const uint64_t t_w0_copy0 = prof_w0 ? platform::NowNs() : 0ull;
     if (!pending_vtx_copies_.empty()) CopyVertexTransfers();
+    if (prof_w0) job_prof_par_w0_ns_[0] += platform::NowNs() - t_w0_copy0;
     const uint8_t* fastmem = job_fastmem_;
     const auto tspan = job_translate_span_ts_;
     void* user = job_translate_user_;
@@ -2360,8 +3081,6 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     const auto& draws = *cur_draws_;
     auto& draw_res = *cur_draw_res_mut_;
     const uint32_t n = static_cast<uint32_t>(draws.size() < draw_res.size() ? draws.size() : draw_res.size());
-    const uint64_t ubo_base = ubo_ring_.GpuBase();
-    const uint8_t* ubo_cpu = ubo_ring_.MappedBase();
     uint8_t* ephem_ssbo_cpu = nullptr;
     uint64_t ephem_ssbo_gpu = 0ull;
     uint32_t ephem_ssbo_rem = 0u;
@@ -2399,7 +3118,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
         uint64_t dummy = 0;
         return tspan(gva, &dummy, wid, user);
     };
-    auto find_ssbo_ro = [&](uint64_t ssbo_gva, uint32_t want_sz, bool is_written, uint32_t* out_sz) -> uint64_t {
+    auto find_ssbo_ro = [&](uint64_t ssbo_gva, uint32_t want_sz, bool is_written, uint32_t* out_sz,
+                            uint32_t write_pass = 0u) -> uint64_t {
         if (!has_ssbo_hash || ssbo_gva < 0x100000ull) return 0ull;
         if (want_sz < 256u) want_sz = 256u;
         if (want_sz > 64u * 1024u * 1024u) want_sz = 64u * 1024u * 1024u;
@@ -2419,7 +3139,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     gw_small_reactivated_.store(true, std::memory_order_relaxed);
                 }
                 if (is_written && e.gpu_written) {
-                    MarkGwWrittenFromWorker(wid, static_cast<uint32_t>(idx), cur_frame);
+                    MarkGwWrittenFromWorker(wid, static_cast<uint32_t>(idx), cur_frame, write_pass);
                     if (__atomic_load_n(&e.last_gpu_write_cs_idx, __ATOMIC_RELAXED) != UINT32_MAX) {
                         __atomic_store_n(&e.last_gpu_write_cs_idx, UINT32_MAX, __ATOMIC_RELAXED);
                     }
@@ -2440,33 +3160,46 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 if (gss[mid].prefix_max_end <= ssbo_gva) lo = mid + 1u;
                 else hi = mid;
             }
+            const GpuSsboRange* best_r = nullptr;
             for (size_t idx = lo; idx < gss.size(); ++idx) {
                 const auto& r = gss[idx];
                 if (r.gva > ssbo_gva) break;
-                // The range index may have been built before this frame's PreSync.
                 if (r.entry_idx >= ssbo_entries_.size()) continue;
                 auto& re = ssbo_entries_[r.entry_idx];
                 if (ssbo_gva < r.end && (re.cpu_no_access || re.last_presync_frame == cur_frame)) {
                     const uint64_t off = ssbo_gva - r.gva;
                     const uint32_t avail = static_cast<uint32_t>(r.end - ssbo_gva);
                     if (avail >= want_sz || (want_sz == 65536u && off < 4096u && avail >= 256u)) {
-                        if (re.UsesLargeShadow()) {
-                            const uint32_t chk_sz = (want_sz <= 524288u) ? ((want_sz < avail) ? want_sz : avail) : 4096u;
-                            if (!re.large_shadow || !re.large_shadow->HasRange(off, chk_sz, re.size)) {
-                                return 0ull; // one-time serial fallback to seed sparse 4 KiB shadow pages
-                            }
+                        if (best_r == nullptr || (r.end - r.gva) < (best_r->end - best_r->gva) ||
+                            ((r.end - r.gva) == (best_r->end - best_r->gva) && r.gva == ssbo_gva && best_r->gva != ssbo_gva)) {
+                            best_r = &r;
                         }
-                        re.TouchFromWorker(cur_frame);
-                        if (is_written) {
-                            MarkGwWrittenFromWorker(wid, r.entry_idx, cur_frame);
-                            if (__atomic_load_n(&re.last_gpu_write_cs_idx, __ATOMIC_RELAXED) != UINT32_MAX) {
-                                __atomic_store_n(&re.last_gpu_write_cs_idx, UINT32_MAX, __ATOMIC_RELAXED);
-                            }
-                        }
-                        if (out_sz) *out_sz = avail;
-                        return r.hva + off;
                     }
                 }
+            }
+            if (best_r != nullptr) {
+                const auto& r = *best_r;
+                auto& re = ssbo_entries_[r.entry_idx];
+                const uint64_t off = ssbo_gva - r.gva;
+                const uint32_t avail = static_cast<uint32_t>(r.end - ssbo_gva);
+                if (re.UsesLargeShadow()) {
+                    const uint32_t chk_sz =
+                        (want_sz <= kLargeShadowFullRangeMaxBytes)
+                            ? ((want_sz < avail) ? want_sz : avail)
+                            : 4096u;
+                    if (!re.large_shadow || !re.large_shadow->HasRange(off, chk_sz, re.size)) {
+                        return 0ull; // one-time serial fallback to seed sparse 4 KiB shadow pages
+                    }
+                }
+                re.TouchFromWorker(cur_frame);
+                if (is_written) {
+                    MarkGwWrittenFromWorker(wid, r.entry_idx, cur_frame, write_pass);
+                    if (__atomic_load_n(&re.last_gpu_write_cs_idx, __ATOMIC_RELAXED) != UINT32_MAX) {
+                        __atomic_store_n(&re.last_gpu_write_cs_idx, UINT32_MAX, __ATOMIC_RELAXED);
+                    }
+                }
+                if (out_sz) *out_sz = avail;
+                return r.hva + off;
             }
         }
         if (!is_written) {
@@ -2510,6 +3243,36 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     const bool patch_views = HOT_PARAM(defer_image_views) != 0u;
     auto& pending = pending_views_[wid];
     pending.Reset();
+    struct LocalBindlessTbl {
+        uint64_t tbl_gva = 0ull;
+        uint64_t heap_base = 0ull;
+        uint32_t heap_sz = 0u;
+        uint32_t tbl_sz = 0u;
+        bool ok = false;
+    } l_btbl[4]{};
+    uint32_t l_btbl_cnt = 0u;
+    auto resolve_bindless_tbl = [&](uint64_t tgva, uint64_t thint,
+                                    uint64_t* ob, uint32_t* os, uint32_t* ot) -> bool {
+        for (uint32_t i = 0u; i < l_btbl_cnt; ++i) {
+            if (l_btbl[i].tbl_gva == tgva) {
+                if (!l_btbl[i].ok) return false;
+                if (ob) *ob = l_btbl[i].heap_base;
+                if (os) *os = l_btbl[i].heap_sz;
+                if (ot) *ot = l_btbl[i].tbl_sz;
+                return true;
+            }
+        }
+        uint64_t hb = 0ull;
+        uint32_t hsz = 0u, tsz = 0u;
+        const bool ok = ResolveBindlessCbufTableSpan(
+            tgva, thint, fastmem, nullptr, nullptr, tspan, wid, user, &hb, &hsz, &tsz);
+        if (l_btbl_cnt < 4u) l_btbl[l_btbl_cnt++] = {tgva, hb, hsz, tsz, ok};
+        if (!ok) return false;
+        if (ob) *ob = hb;
+        if (os) *os = hsz;
+        if (ot) *ot = tsz;
+        return true;
+    };
 
     auto match_cbufs = [&](const DrawResources& a, const DrawResources& b, const uint32_t mask[5]) -> bool {
         const DrawCbufBlock* ab = a.cbufs;
@@ -2535,8 +3298,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         const uint32_t bit = 1u << sl;
                         const auto& ace = ab->Entry(st, sl);
                         const auto& bce = bb->Entry(st, sl);
-                        const bool a_ring = ((ab->valid_mask[st] & bit) != 0u) && (ace.host_va >= ubo_base);
-                        const bool b_ring = ((bb->valid_mask[st] & bit) != 0u) && (bce.host_va >= ubo_base);
+                        const bool a_ring = ((ab->valid_mask[st] & bit) != 0u) && (ace.host_va != 0ull);
+                        const bool b_ring = ((bb->valid_mask[st] & bit) != 0u) && (bce.host_va != 0ull);
                         if (a_ring != b_ring) return false;
                         if (a_ring) {
                             if (ace.host_va != bce.host_va || ace.size != bce.size) return false;
@@ -2571,8 +3334,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(m));
                     m &= m - 1u;
                     const uint32_t bit = 1u << sl;
-                    const bool a_ring = ((at->cb_valid_mask[ts] & bit) != 0u) && (at->cb_host_va[ts][sl] >= ubo_base);
-                    const bool b_ring = ((bt->cb_valid_mask[ts] & bit) != 0u) && (bt->cb_host_va[ts][sl] >= ubo_base);
+                    const bool a_ring = ((at->cb_valid_mask[ts] & bit) != 0u) && (at->cb_host_va[ts][sl] != 0ull);
+                    const bool b_ring = ((bt->cb_valid_mask[ts] & bit) != 0u) && (bt->cb_host_va[ts][sl] != 0ull);
                     if (a_ring != b_ring) return false;
                     if (a_ring) {
                         if (at->cb_host_va[ts][sl] != bt->cb_host_va[ts][sl] ||
@@ -2592,10 +3355,31 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     uint64_t last_tsc_pool_va = 0, last_tsc_pool_cpu = 0, last_tsc_pool_contig = 0;
     uint32_t last_pid = 0;
     const shader::CompiledPipeline* last_cp = nullptr;
-    uint64_t last_gw_vb_va[kMaxVbStreams]{};
-    const GpuSsboRange* last_gw_vb_r[kMaxVbStreams]{};
-    uint64_t last_gw_ib_va = 0;
-    const GpuSsboRange* last_gw_ib_r = nullptr;
+    const GpuSsboRange* gw_hit_cache[64]{};
+    struct GwMissEntry { uint64_t gva = 0ull; uint32_t need = 0u; uint32_t pad = 0u; };
+    GwMissEntry gw_miss_cache[64]{};
+    auto find_gw_cached = [&](uint64_t gva, uint32_t need_bytes, bool* out_miss_hit = nullptr) -> const GpuSsboRange* {
+        if (out_miss_hit) *out_miss_hit = false;
+        const uint32_t h_idx = static_cast<uint32_t>(((gva >> 16) ^ (gva >> 28)) & 63u);
+        const GpuSsboRange*& cslot = gw_hit_cache[h_idx];
+        if (cslot != nullptr && gva >= cslot->gva && gva + need_bytes <= cslot->end) {
+            return cslot;
+        }
+        const uint32_t m_idx = static_cast<uint32_t>(((gva >> 4) ^ (gva >> 18)) & 63u);
+        GwMissEntry& mslot = gw_miss_cache[m_idx];
+        if (mslot.gva == gva && mslot.need == need_bytes) {
+            if (out_miss_hit) *out_miss_hit = true;
+            return nullptr;
+        }
+        if (const GpuSsboRange* r = FindCoveringGpuWrittenRange(gva, need_bytes)) {
+            cslot = r;
+            return r;
+        }
+        mslot = {gva, need_bytes, 0u};
+        return nullptr;
+    };
+    uint64_t last_gw_vb_miss_pg[kMaxVbStreams]{};
+    uint64_t last_gw_ib_miss_pg = 0;
     uint32_t prev_ok_di = UINT32_MAX;
     uint32_t prev_ok_pid = 0;
     uint32_t prev_ok_pass = UINT32_MAX;
@@ -2603,14 +3387,57 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     uint32_t prev_ok_live_flags = 0;
     uint64_t prev_ok_tic_key = 0ull;
     uint64_t prev_ok_tsc_key = 0ull;
+    uint32_t prev_bh_pid = 0u;
+    const DrawCbufBlock* prev_bh_cbufs = nullptr;
+    uint64_t prev_bh_tic = 0ull;
+    uint64_t prev_bh_tsc = 0ull;
+    bool prev_bh_mw = false;
+    uint64_t prev_bh_all = 0ull;
+    uint64_t prev_bh_ssbo = 0ull;
+    uint64_t prev_bh_tex = 0ull;
     auto is_depth_pool_tex = [&](const CachedTexture* t) -> bool {
         return t != nullptr && t >= &depth_pool_[0].tex && t <= &depth_pool_[kMaxDepthSlots - 2u].tex_array;
+    };
+    auto& w_ps = worker_pass_sampled_[wid];
+    const uintptr_t ps_rt_lo = reinterpret_cast<uintptr_t>(&rt_pool_[0]);
+    const uintptr_t ps_rt_hi = reinterpret_cast<uintptr_t>(&rt_pool_[rt_pool_active_]);
+    const uintptr_t ps_vol_lo = reinterpret_cast<uintptr_t>(&vol_pool_[0]);
+    const uintptr_t ps_vol_hi = reinterpret_cast<uintptr_t>(&vol_pool_[vol_pool_active_]);
+    const uintptr_t ps_dp_lo = reinterpret_cast<uintptr_t>(&depth_pool_[0]);
+    const uintptr_t ps_dp_hi = reinterpret_cast<uintptr_t>(&depth_pool_[depth_pool_active_]);
+    auto record_live_tex = [&](uint32_t pidx, const CachedTexture* t) {
+        if (t == nullptr || pidx >= w_ps.size()) return;
+        auto& ps = w_ps[pidx];
+        const uintptr_t tv = reinterpret_cast<uintptr_t>(t);
+        if (tv >= ps_rt_lo && tv < ps_rt_hi) {
+            ps.AddRt(static_cast<uint16_t>((tv - ps_rt_lo) / sizeof(RtSlot)));
+        } else if (tv >= ps_vol_lo && tv < ps_vol_hi) {
+            ps.AddVol(static_cast<uint16_t>((tv - ps_vol_lo) / sizeof(VolSlot)));
+        } else if (tv >= ps_dp_lo && tv < ps_dp_hi) {
+            ps.AddDepth(static_cast<uint16_t>((tv - ps_dp_lo) / sizeof(DepthSlot)));
+        } else if (image_registry_.HasAnyCpuVa()) {
+            ps.overflow_mask = PassSampledSlots::kOvAll;
+        } else {
+            const uint64_t gva = t->gpu_va;
+            uint8_t ov = 0u;
+            if (BloomMayContain(rt_va_bloom_, gva)) ov |= PassSampledSlots::kOvRt;
+            if (BloomMayContain(vol_va_bloom_, gva)) ov |= PassSampledSlots::kOvVol;
+            if (BloomMayContain(depth_va_bloom_, gva)) ov |= PassSampledSlots::kOvDepth;
+            ps.overflow_mask |= (ov != 0u) ? ov : PassSampledSlots::kOvAll;
+        }
+    };
+    auto record_sm_slot = [&](uint32_t pidx, const SurfaceMatch& m) {
+        if (pidx >= w_ps.size()) return;
+        auto& ps = w_ps[pidx];
+        if (m.kind == SurfaceKind::Rt) ps.AddRt(static_cast<uint16_t>(m.slot));
+        else if (m.kind == SurfaceKind::Vol) ps.AddVol(static_cast<uint16_t>(m.slot));
+        else if (m.kind == SurfaceKind::Depth) ps.AddDepth(static_cast<uint16_t>(m.slot));
     };
 
     static const CachedTexture* const kUnmappedTexSentinel =
         reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(1u));
 
-    const uint32_t tex_chunk = (n >= 512u) ? 64u : 32u;
+    const uint32_t tex_chunk = (n >= 4096u) ? 128u : ((n >= 512u) ? 64u : 32u);
     TextureCache::SourceHints sources;
     const bool warm_sources = HOT_PARAM(tex_warm_sources) && fastmem;
     for (;;) {
@@ -2621,7 +3448,14 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             pending_vb_assign_fn_(base, end, pending_vb_assign_user_);
         }
         for (uint32_t di = base; di < end; ++di) {
+            if (di + 8u < end) {
+                __builtin_prefetch(&draws[di + 8u], 0, 1);
+                __builtin_prefetch(&draw_res[di + 8u], 0, 1);
+            }
             const auto& d = draws[di];
+            if (__builtin_expect(d.topology == 7u || d.topology == 8u, 0)) {
+                frame_has_quad_draws_.store(1u, std::memory_order_relaxed);
+            }
             auto& dr = draw_res[di];
             uint32_t db_cnt = 0u;
             DrawBoundSlot* const db = MutableDrawBoundsFor(di, &db_cnt);
@@ -2632,93 +3466,153 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             last_pid = d.pipeline_id;
             last_cp = cp;
             if (cp == nullptr) continue;
+            if (__builtin_expect(cp->has_bda_span_table, 0)) {
+                frame_has_gfx_bda_span_table_.store(1u, std::memory_order_relaxed);
+                worker_bda_span_draws_[wid].push_back(di);
+            }
 
-            // Parallel per-draw VB/IB aliasing to GPU-written SSBOs (cbuf GW-aliasing runs once per unique DrawCbufBlock!)
+            // Parallel per-draw IB/VB aliasing to GPU-written SSBOs (resolve IB before VB so
+            // ComputeIndexedVbBytes never inspects stale CPU IB bytes when IB is GPU-written).
+            const uint64_t t_w0_gw0 = prof_w0 ? platform::NowNs() : 0ull;
             if (!gpu_written_ranges_.empty()) {
                 const uint64_t min_g = gpu_written_min_g_;
                 const uint64_t max_e = gpu_written_max_e_;
                 const uint64_t ssbo_base = ssbo_pool_.GpuBase();
+                if (dr.indexed && dr.indirect_gpu_va == 0 && dr.ib_gpu_va != 0 &&
+                    dr.ib_format != kIbWidenedFromU8) {
+                    const uint32_t isz = (dr.ib_format == 2u) ? 4u : ((dr.ib_format == 0u) ? 1u : 2u);
+                    const uint64_t ib_va = dr.ib_gpu_va + static_cast<uint64_t>(dr.ib_first) * isz;
+                    const uint64_t ib_pg = ib_va & ~0xFFFFull;
+                    bool ib_may_gw = (ib_va >= min_g && ib_va < max_e);
+                    if (ib_may_gw && !gw_bloom_all) {
+                        if (ib_pg == last_gw_ib_miss_pg) {
+                            ib_may_gw = false;
+                        } else if (!GwBloomMayContain(gpu_written_bloom_, ib_pg)) {
+                            last_gw_ib_miss_pg = ib_pg;
+                            ib_may_gw = false;
+                        }
+                    }
+                    if (ib_may_gw) {
+                        const uint64_t ib_need64 = (d.vertex_count > 0u)
+                                                       ? (static_cast<uint64_t>(d.vertex_count) * isz)
+                                                       : 4ull;
+                        const uint32_t ib_need = static_cast<uint32_t>(ib_need64 > 0xFFFFFFFFull ? 0xFFFFFFFFull : (ib_need64 < 4ull ? 4ull : ib_need64));
+                        const GpuSsboRange* r = find_gw_cached(ib_va, ib_need);
+                        if (r != nullptr && !r->xfb_only && r->hva >= ssbo_base) {
+                            const bool has_ib_snap = (dr.vb_snap != nullptr && dr.vb_snap->ib_snap != 0u);
+                            const bool written_now = IsSsboWrittenAtOrBeforePass(r->entry_idx, cur_frame, d.pass_index);
+                            if (!has_ib_snap || written_now) {
+                                if (r->entry_idx < ssbo_entries_.size()) {
+                                    ssbo_entries_[r->entry_idx].TouchFromWorker(cur_frame);
+                                }
+                                dr.host_ib_off = (r->hva - ssbo_base) + (ib_va - r->gva);
+                                dr.ib_in_ssbo = true;
+                            }
+                        }
+                    }
+                }
                 uint32_t vm = dr.vb_valid_mask;
                 if (vm != 0u) {
                     const bool has_bias = (dr.vb_vertex_bias > 0);
-                    const DrawRenderState& st_vb = dr.State();
+                    const DrawRenderState* st_vb_ptr = has_bias ? &dr.State() : nullptr;
                     while (vm != 0u) {
                         const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
                         vm &= vm - 1u;
+                        uint64_t vb_bias_b = 0ull;
+                        if (__builtin_expect(has_bias, 0)) {
+                            const bool is_inst_b = ((st_vb_ptr->vb_instanced_mask & (1u << s)) != 0u);
+                            if (!is_inst_b) {
+                                vb_bias_b = static_cast<uint64_t>(dr.vb_vertex_bias) * st_vb_ptr->vb_stride[s];
+                            }
+                        }
+                        const uint64_t vgva = dr.vb_gpu_va[s] + vb_bias_b;
+                        if (vgva < min_g || vgva >= max_e) continue;
+                        const uint64_t vpg = vgva & ~0xFFFFull;
+                        if (!gw_bloom_all) {
+                            if (vpg == last_gw_vb_miss_pg[s]) continue;
+                            if (!GwBloomMayContain(gpu_written_bloom_, vpg)) {
+                                last_gw_vb_miss_pg[s] = vpg;
+                                continue;
+                            }
+                        }
+                        if (st_vb_ptr == nullptr) st_vb_ptr = &dr.State();
+                        const DrawRenderState& st_vb = *st_vb_ptr;
                         const bool is_inst = ((st_vb.vb_instanced_mask & (1u << s)) != 0u);
                         const uint32_t stride = st_vb.vb_stride[s];
-                        const uint64_t vb_bias_b =
-                            (has_bias && !is_inst)
-                                ? (static_cast<uint64_t>(dr.vb_vertex_bias) * stride)
-                                : 0ull;
-                        const uint64_t vgva = dr.vb_gpu_va[s] + vb_bias_b;
-                        if (vgva < min_g || vgva >= max_e ||
-                            (!gw_bloom_all && !GwBloomMayContain(gpu_written_bloom_, vgva & ~0xFFFFull))) {
-                            continue;
-                        }
-                        uint64_t vb_need = 4ull;
+                        uint64_t tight_need = 4ull;
                         if (stride == 0u) {
-                            vb_need = tegra::ZeroStrideStreamBytes(st_vb.vtx_attrib_regs, s, kMaxVtxAttribs);
-                        } else if (dr.has_vb_limits && dr.vb_limit_bytes[s] > vb_bias_b) {
-                            vb_need = static_cast<uint64_t>(dr.vb_limit_bytes[s]) - vb_bias_b;
+                            tight_need = tegra::ZeroStrideStreamBytes(st_vb.vtx_attrib_regs, s, kMaxVtxAttribs);
                         } else if (is_inst) {
                             const uint32_t div = st_vb.vb_divisor[s];
                             uint64_t ic = static_cast<uint64_t>(d.first_instance) + d.instance_count;
                             if (div == 0u) ic = 1ull;
                             else if (div > 1u) ic = (ic + div - 1ull) / div;
-                            vb_need = (ic > 0ull ? ic : 1ull) * stride;
+                            tight_need = (ic > 0ull ? ic : 1ull) * stride;
                         } else if (!dr.indexed && d.vertex_count > 0u) {
                             const uint64_t end_v = static_cast<uint64_t>(d.first_vertex) + d.vertex_count;
                             const uint64_t bias_v = has_bias ? static_cast<uint64_t>(dr.vb_vertex_bias) : 0ull;
-                            vb_need = (end_v > bias_v ? (end_v - bias_v) : 1ull) * stride;
+                            tight_need = (end_v > bias_v ? (end_v - bias_v) : 1ull) * stride;
                         } else {
-                            vb_need = stride;
+                            tight_need = stride;
                         }
-                        if (vb_need < 4ull) vb_need = 4ull;
+                        if (tight_need < 4ull) tight_need = 4ull;
+                        uint64_t vb_need = tight_need;
+                        bool used_limit = false;
+                        if (stride != 0u && dr.has_vb_limits && dr.vb_limit_bytes[s] > vb_bias_b) {
+                            vb_need = static_cast<uint64_t>(dr.vb_limit_bytes[s]) - vb_bias_b;
+                            if (vb_need < 4ull) vb_need = 4ull;
+                            used_limit = true;
+                        }
                         const uint32_t vb_need32 = static_cast<uint32_t>(vb_need > 0xFFFFFFFFull ? 0xFFFFFFFFull : vb_need);
-                        const GpuSsboRange* r = nullptr;
-                        if (vgva == last_gw_vb_va[s] &&
-                            (last_gw_vb_r[s] == nullptr ||
-                             (vgva >= last_gw_vb_r[s]->gva && vgva + vb_need32 <= last_gw_vb_r[s]->end))) {
-                            r = last_gw_vb_r[s];
-                        } else {
-                            r = FindCoveringGpuWrittenRange(vgva, vb_need32);
-                            last_gw_vb_va[s] = vgva;
-                            last_gw_vb_r[s] = r;
+                        uint32_t matched_need32 = vb_need32;
+                        const GpuSsboRange* r = find_gw_cached(vgva, vb_need32);
+                        if (r == nullptr && used_limit) {
+                            // Oversized whole-ring VB limit missed; retry only with a proven exact footprint
+                            // (never shrink to a single-vertex fallback stride when IB is GPU-written/indirect).
+                            bool retry_exact = (stride == 0u) || is_inst || (!dr.indexed && d.vertex_count > 0u);
+                            uint64_t retry_need = tight_need;
+                            if (dr.indexed && !is_inst && stride > 0u) {
+                                retry_need = ComputeIndexedVbBytes(d, dr, st_vb, stride, vb_bias_b, &retry_exact);
+                                if (retry_need < 4ull) retry_need = 4ull;
+                            }
+                            if (retry_exact && retry_need < vb_need) {
+                                matched_need32 = static_cast<uint32_t>(
+                                    retry_need > 0xFFFFFFFFull ? 0xFFFFFFFFull : retry_need);
+                                r = find_gw_cached(vgva, matched_need32);
+                            }
                         }
                         if (r != nullptr && r->hva >= ssbo_base && !r->xfb_only) {
-                            dr.host_vb_off[s] = (r->hva - ssbo_base) + (vgva - r->gva);
-                            dr.vb_in_ssbo_mask |= static_cast<uint16_t>(1u << s);
-                        }
-                    }
-                }
-                if (dr.indexed && dr.indirect_gpu_va == 0 && dr.ib_gpu_va != 0 &&
-                    dr.ib_format != kIbWidenedFromU8) {
-                    const uint32_t isz = (dr.ib_format == 2u) ? 4u : ((dr.ib_format == 0u) ? 1u : 2u);
-                    const uint64_t ib_va = dr.ib_gpu_va + static_cast<uint64_t>(dr.ib_first) * isz;
-                    if (ib_va >= min_g && ib_va < max_e &&
-                        (gw_bloom_all || GwBloomMayContain(gpu_written_bloom_, ib_va & ~0xFFFFull))) {
-                        const uint64_t ib_need64 = (d.vertex_count > 0u)
-                                                       ? (static_cast<uint64_t>(d.vertex_count) * isz)
-                                                       : 4ull;
-                        const uint32_t ib_need = static_cast<uint32_t>(ib_need64 > 0xFFFFFFFFull ? 0xFFFFFFFFull : (ib_need64 < 4ull ? 4ull : ib_need64));
-                        const GpuSsboRange* r = nullptr;
-                        if (ib_va == last_gw_ib_va &&
-                            (last_gw_ib_r == nullptr ||
-                             (ib_va >= last_gw_ib_r->gva && ib_va + ib_need <= last_gw_ib_r->end))) {
-                            r = last_gw_ib_r;
-                        } else {
-                            r = FindCoveringGpuWrittenRange(ib_va, ib_need);
-                            last_gw_ib_va = ib_va;
-                            last_gw_ib_r = r;
-                        }
-                        if (r != nullptr && !r->xfb_only && r->hva >= ssbo_base) {
-                            dr.host_ib_off = (r->hva - ssbo_base) + (ib_va - r->gva);
-                            dr.ib_in_ssbo = true;
+                            bool span_ok = true;
+                            if (dr.indexed && !is_inst && stride > 0u && (!used_limit || matched_need32 < vb_need32)) {
+                                const uint64_t exact_need = ComputeIndexedVbBytes(d, dr, st_vb, stride, vb_bias_b);
+                                if (exact_need > matched_need32 && vgva + exact_need > r->end) {
+                                    const uint32_t exact32 = static_cast<uint32_t>(
+                                        exact_need > 0xFFFFFFFFull ? 0xFFFFFFFFull : exact_need);
+                                    const GpuSsboRange* r2 = find_gw_cached(vgva, exact32);
+                                    if (r2 != nullptr && r2->hva >= ssbo_base && !r2->xfb_only) {
+                                        r = r2;
+                                    } else {
+                                        span_ok = false;
+                                    }
+                                }
+                            }
+                            if (span_ok) {
+                                const bool has_vb_snap =
+                                    (dr.vb_snap != nullptr && (dr.vb_snap->vb_mask & (1u << s)) != 0u);
+                                const bool written_now = IsSsboWrittenAtOrBeforePass(r->entry_idx, cur_frame, d.pass_index);
+                                if (!has_vb_snap || written_now) {
+                                    if (r->entry_idx < ssbo_entries_.size()) {
+                                        ssbo_entries_[r->entry_idx].TouchFromWorker(cur_frame);
+                                    }
+                                    dr.host_vb_off[s] = (r->hva - ssbo_base) + (vgva - r->gva);
+                                    dr.vb_in_ssbo_mask |= static_cast<uint16_t>(1u << s);
+                                }
+                            }
                         }
                     }
                 }
             }
+            if (prof_w0) job_prof_par_w0_ns_[1] += platform::NowNs() - t_w0_gw0;
             const uint16_t cur_tic_snap_id = snap_view ? snap_view->DrawTicId(di) : 0u;
             const uint16_t cur_tsc_snap_id = snap_view ? snap_view->DrawTscId(di) : 0u;
             if (cur_tic_snap_id == 0u && dr.tic_pool_va != last_tic_pool_va) {
@@ -2802,6 +3696,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 return false;
             };
 
+            if (__builtin_expect(cp->uses_bindless_tic_heap && d.pass_index < w_ps.size(), 0)) {
+                w_ps[d.pass_index].overflow_mask = PassSampledSlots::kOvAll;
+            }
             if (db == nullptr || (cp->ssbo_binding_indices.empty() && cp->tex_binding_indices.empty())) {
                 continue;
             }
@@ -2811,6 +3708,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             bool ssbo_cached = false;
             bool tex_cached = false;
             uint32_t draw_live_flags = 0u; // bit 0 = live surf, bit 1 = depth_pool tex
+            const uint64_t t_w0_bset0 = prof_w0 ? platform::NowNs() : 0ull;
             const bool can_ssbo_cache = allow_bset_cache && !cp->ssbo_binding_indices.empty() && !cp->has_ssbo_handle_program;
             const bool can_tex_cache = allow_bset_cache && !cp->tex_binding_indices.empty() &&
                                        !cp->ssbo_binding_indices.empty() && !cp->has_ssbo_handle_program;
@@ -2828,9 +3726,14 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 ((prev_ok_live_flags & 1u) == 0u || (prev_ok_pass == d.pass_index && prev_ok_wd == draw_writes_depth))) {
                 const auto& cdr = draw_res[prev_ok_di];
                 if (prev_ok_tic_key == tic_pool_key && prev_ok_tsc_key == tsc_pool_key &&
+                    cdr.is_maxwell_sass == dr.is_maxwell_sass &&
                     match_cbufs(dr, cdr, cp->binding_cbuf_mask)) {
                     const DrawBoundSlot* const cdb = DrawBoundsFor(prev_ok_di);
                     for (uint8_t bi_u8 : cp->ssbo_binding_indices) db[bi_u8] = cdb[bi_u8];
+                    if (cp->bindless_table_count > 0u && (di * 2u + 1u) < draw_bindless_table_bases_.size()) {
+                        draw_bindless_table_bases_[di * 2u] = draw_bindless_table_bases_[prev_ok_di * 2u];
+                        draw_bindless_table_bases_[di * 2u + 1u] = draw_bindless_table_bases_[prev_ok_di * 2u + 1u];
+                    }
                     copy_tex_slots(cdb);
                     if (!draw_writes_depth && (prev_ok_live_flags & 2u) != 0u &&
                         d.pass_index < pass_has_depth_sample_.size()) {
@@ -2840,9 +3743,17 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
             }
             if (allow_bset_cache) {
+                if (dr.tess == nullptr && dr.cbufs != nullptr && dr.cbufs == prev_bh_cbufs &&
+                    d.pipeline_id == prev_bh_pid && tic_pool_key == prev_bh_tic && tsc_pool_key == prev_bh_tsc &&
+                    dr.is_maxwell_sass == prev_bh_mw) {
+                    all_bset_h = prev_bh_all;
+                    ssbo_bset_h = prev_bh_ssbo;
+                    tex_bset_h = prev_bh_tex;
+                } else {
                 const uint64_t pid_h = static_cast<uint64_t>(d.pipeline_id) * 0x9e3779b97f4a7c15ull;
                 const uint64_t pool_h = (tic_pool_key * 0x517cc1b727220a95ull) ^
-                                        (tsc_pool_key * 0x2545f4914f6cdd1dull);
+                                        (tsc_pool_key * 0x2545f4914f6cdd1dull) ^
+                                        (dr.is_maxwell_sass ? 0x94d049bb133111ebull : 0ull);
                 all_bset_h = pid_h ^ pool_h;
                 ssbo_bset_h = pid_h;
                 tex_bset_h = pid_h ^ pool_h;
@@ -2854,7 +3765,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         const uint32_t st = ce.stage;
                         const uint32_t bit = 1u << ce.slot;
                         if ((cp->binding_cbuf_mask[st] & bit) == 0u) continue;
-                        const bool ring = ((blk->valid_mask[st] & bit) != 0u) && (ce.host_va >= ubo_base);
+                        const bool ring = ((blk->valid_mask[st] & bit) != 0u) && (ce.host_va != 0ull);
                         const uint64_t v = ring ? (ce.host_va ^ (static_cast<uint64_t>(ce.size) << 40))
                                                 : (((blk->guest_mask[st] & bit) != 0u) ? ce.guest_va : 0ull);
                         const uint64_t term = v + (static_cast<uint64_t>((st << 5) | ce.slot) << 56);
@@ -2866,6 +3777,17 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             tex_bset_h = (tex_bset_h ^ term) * 0x9e3779b97f4a7c15ull;
                         }
                     }
+                    if (dr.tess == nullptr) {
+                        prev_bh_pid = d.pipeline_id;
+                        prev_bh_cbufs = blk;
+                        prev_bh_tic = tic_pool_key;
+                        prev_bh_tsc = tsc_pool_key;
+                        prev_bh_mw = dr.is_maxwell_sass;
+                        prev_bh_all = all_bset_h;
+                        prev_bh_ssbo = ssbo_bset_h;
+                        prev_bh_tex = tex_bset_h;
+                    }
+                }
                 }
                 if (__builtin_expect(dr.tess != nullptr, 0)) {
                     const DrawTessInfo* ti = dr.tess;
@@ -2876,7 +3798,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(pm));
                             pm &= pm - 1u;
                             const uint32_t bit = 1u << sl;
-                            const bool ring = ((ti->cb_valid_mask[ts] & bit) != 0u) && (ti->cb_host_va[ts][sl] >= ubo_base);
+                            const bool ring = ((ti->cb_valid_mask[ts] & bit) != 0u) && (ti->cb_host_va[ts][sl] != 0ull);
                             const uint64_t v = ring ? (ti->cb_host_va[ts][sl] ^ (static_cast<uint64_t>(ti->cb_size[ts][sl]) << 40))
                                                     : (((ti->cb_guest_mask[ts] & bit) != 0u) ? ti->cb_guest_va[ts][sl] : 0ull);
                             const uint64_t term = v + (static_cast<uint64_t>((st << 5) | sl) << 56);
@@ -2900,11 +3822,16 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     const bool cd_wd = ((cd.draw_flags & 2u) != 0u) && ((cd.draw_flags & 4u) != 0u);
                     if (cd.pipeline_id == d.pipeline_id &&
                         ((bs_live & 1u) == 0u || (cd.pass_index == d.pass_index && cd_wd == draw_writes_depth)) &&
+                        cdr.is_maxwell_sass == dr.is_maxwell_sass &&
                         (cdr.tic_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTicId(cdi) : 0u) << 48)) == tic_pool_key &&
                         (cdr.tsc_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTscId(cdi) : 0u) << 48)) == tsc_pool_key &&
                         match_cbufs(dr, cdr, cp->binding_cbuf_mask)) {
                         const DrawBoundSlot* const cdb = DrawBoundsFor(cdi);
                         for (uint8_t bi_u8 : cp->ssbo_binding_indices) db[bi_u8] = cdb[bi_u8];
+                        if (cp->bindless_table_count > 0u && (di * 2u + 1u) < draw_bindless_table_bases_.size()) {
+                            draw_bindless_table_bases_[di * 2u] = draw_bindless_table_bases_[cdi * 2u];
+                            draw_bindless_table_bases_[di * 2u + 1u] = draw_bindless_table_bases_[cdi * 2u + 1u];
+                        }
                         copy_tex_slots(cdb);
                         if (!draw_writes_depth && (bs_live & 2u) != 0u &&
                             d.pass_index < pass_has_depth_sample_.size()) {
@@ -2933,6 +3860,10 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         if (cd.pipeline_id == d.pipeline_id && match_cbufs(dr, cdr, cp->ssbo_cbuf_mask)) {
                             const DrawBoundSlot* const cdb = DrawBoundsFor(cdi);
                             for (uint8_t bi_u8 : cp->ssbo_binding_indices) db[bi_u8] = cdb[bi_u8];
+                            if (cp->bindless_table_count > 0u && (di * 2u + 1u) < draw_bindless_table_bases_.size()) {
+                                draw_bindless_table_bases_[di * 2u] = draw_bindless_table_bases_[cdi * 2u];
+                                draw_bindless_table_bases_[di * 2u + 1u] = draw_bindless_table_bases_[cdi * 2u + 1u];
+                            }
                             ssbo_cached = true;
                         }
                     }
@@ -2947,6 +3878,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         const bool cd_wd = ((cd.draw_flags & 2u) != 0u) && ((cd.draw_flags & 4u) != 0u);
                         if (cd.pipeline_id == d.pipeline_id &&
                             ((tbs_live & 1u) == 0u || (cd.pass_index == d.pass_index && cd_wd == draw_writes_depth)) &&
+                            cdr.is_maxwell_sass == dr.is_maxwell_sass &&
                             (cdr.tic_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTicId(cdi) : 0u) << 48)) == tic_pool_key &&
                             (cdr.tsc_pool_va | (static_cast<uint64_t>(snap_view ? snap_view->DrawTscId(cdi) : 0u) << 48)) == tsc_pool_key &&
                             match_cbufs(dr, cdr, cp->tex_cbuf_mask)) {
@@ -2966,32 +3898,137 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             uint32_t cached_cb_key = UINT32_MAX;
             const uint8_t* cached_cb_ptr = nullptr;
             uint32_t cached_cb_sz = 0;
+            const uint64_t t_w0_ssbo0 = prof_w0 ? platform::NowNs() : 0ull;
+            if (prof_w0) job_prof_par_w0_ns_[2] += t_w0_ssbo0 - t_w0_bset0;
 
             if (!ssbo_cached) {
                 for (uint8_t bi_u8 : cp->ssbo_binding_indices) {
                     const size_t bi = bi_u8;
                     const auto& b = cp->bindings[bi];
                     db[bi] = {0ull, 0ull};
-                    if (b.cbuf_index >= 18u) continue;
+                    const bool is_fixed_va = shader::IsFixedGpuVaBinding(b);
+                    const bool is_fixed_indirect = shader::IsFixedGpuVaIndirect(b);
+                    const bool is_hp_indirect = shader::IsHandleProgramSsboBinding(b);
+                    if (shader::IsBdaSpanTableBinding(b)) {
+                        frame_has_gfx_bda_span_table_.store(1u, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!is_fixed_va && !is_hp_indirect && b.cbuf_index >= 18u) continue;
+                    const bool is_bindless_cbuf = shader::IsBindlessCbufBinding(b);
+                    const bool is_bindless_table = shader::IsBindlessCbufTableBinding(b);
+                    const bool is_bda_table = shader::IsBdaBufferTableBinding(b);
+                    const bool has_indirect = shader::IsIndirectSsboBinding(b) || is_hp_indirect;
                     const uint32_t st_idx = shader::StageMaskToCbufStage(b.stage_mask);
                     uint64_t ssbo_gva = 0, ssbo_sz_raw = 0;
-                    const auto slot = dr.GetCbufSlot(st_idx, b.cbuf_index);
-                    if (slot.has_valid && slot.host_va >= ubo_base && b.cbuf_offset + 8u <= slot.size) {
-                        const uint64_t roff = slot.host_va - ubo_base;
-                        std::memcpy(&ssbo_gva, ubo_cpu + roff + b.cbuf_offset, 8);
-                        if (b.cbuf_offset + 16u <= slot.size) {
-                            std::memcpy(&ssbo_sz_raw, ubo_cpu + roff + b.cbuf_offset + 8u, 8);
+                    if (is_hp_indirect) {
+                        if (b.handle_program < cp->handle_programs.size() && fastmem != nullptr) {
+                            struct SsboHpCtxW {
+                                const ParallelRecorder* self;
+                                const DrawResources* dr;
+                                uint32_t st_idx;
+                                const uint8_t* fm;
+                                TranslateSpanWorkerFn ts;
+                                uint32_t w;
+                                void* u;
+                            } hctx{this, &dr, st_idx, fastmem, tspan, wid, user};
+                            const uint64_t ptr_va = shader::descriptor::ResolveAddress64(
+                                cp->handle_programs[b.handle_program],
+                                [](uint32_t ci, uint32_t co, void* u) -> uint32_t {
+                                    const auto* c = static_cast<SsboHpCtxW*>(u);
+                                    uint32_t v = 0u;
+                                    if (ci < 18u) {
+                                        const auto slot = c->dr->GetCbufSlot(c->st_idx, ci);
+                                        if (slot.has_valid && co + 4u <= slot.size) {
+                                            if (const uint8_t* p = c->self->TryMapCbufHostPtr(slot.host_va, co, 4u)) {
+                                                std::memcpy(&v, p, 4);
+                                                return v;
+                                            }
+                                        }
+                                        if (slot.has_guest && slot.guest_va != 0ull) {
+                                            uint64_t cg = 0ull;
+                                            const uint64_t cpu = c->ts(slot.guest_va + co, &cg, c->w, c->u);
+                                            if (cpu >= 0x100000ull && cpu < 0x4000000000ull && cg >= 4ull) {
+                                                std::memcpy(&v, c->fm + cpu, 4);
+                                            }
+                                        }
+                                    }
+                                    return v;
+                                },
+                                &hctx, fastmem, [&](uint64_t address) {
+                                    uint64_t cg = 0ull;
+                                    return tspan(address, &cg, wid, user);
+                                });
+                            if (ptr_va >= 0x100000ull) {
+                                const uint64_t h_cpu = translate_ro(ptr_va);
+                                if (h_cpu >= 0x100000ull && h_cpu < 0x4000000000ull) {
+                                    std::memcpy(&ssbo_gva, fastmem + h_cpu, 8);
+                                    ssbo_gva &= 0xFFFFFFFFFFull;
+                                    ssbo_sz_raw = 0ull;
+                                }
+                            }
                         }
-                    } else if (slot.has_guest && slot.guest_va != 0ull) {
-                        const uint64_t cb_cpu = translate_ro(slot.guest_va);
-                        if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
-                            std::memcpy(&ssbo_gva, fastmem + cb_cpu + b.cbuf_offset, 8);
-                            std::memcpy(&ssbo_sz_raw, fastmem + cb_cpu + b.cbuf_offset + 8u, 8);
+                    } else if (is_fixed_va) {
+                        ssbo_gva = shader::FixedGpuVaOf(b);
+                    } else if (is_bindless_table && b.cbuf_offset == shader::kBindlessCbufSelfTableOffset) {
+                        const auto slot = dr.GetCbufSlot(st_idx, b.cbuf_index);
+                        ssbo_gva = slot.guest_va;
+                        ssbo_sz_raw = slot.size;
+                    } else {
+                        const auto slot = dr.GetCbufSlot(st_idx, b.cbuf_index);
+                        const uint8_t* cb_ptr =
+                            (slot.has_valid && b.cbuf_offset + 8u <= slot.size)
+                                ? TryMapCbufHostPtr(slot.host_va, b.cbuf_offset, 8u)
+                                : nullptr;
+                        if (cb_ptr != nullptr) {
+                            std::memcpy(&ssbo_gva, cb_ptr, 8);
+                            if (!is_bindless_cbuf && b.cbuf_offset + 16u <= slot.size) {
+                                if (const uint8_t* sz_ptr = TryMapCbufHostPtr(slot.host_va, b.cbuf_offset + 8u, 8u)) {
+                                    std::memcpy(&ssbo_sz_raw, sz_ptr, 8);
+                                }
+                            }
+                        } else if (slot.has_guest && slot.guest_va != 0ull) {
+                            const uint64_t cb_cpu = translate_ro(slot.guest_va);
+                            if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
+                                std::memcpy(&ssbo_gva, fastmem + cb_cpu + b.cbuf_offset, 8);
+                                if (!is_bindless_cbuf) {
+                                    std::memcpy(&ssbo_sz_raw, fastmem + cb_cpu + b.cbuf_offset + 8u, 8);
+                                }
+                            }
+                        }
+                        if (is_bindless_cbuf) {
+                            shader::DecodeBindlessCbufDesc(ssbo_gva, &ssbo_gva, &ssbo_sz_raw);
                         }
                     }
                     ssbo_gva &= 0xFFFFFFFFFFull;
-                    if (ssbo_gva >= 0x100000ull && b.indirect_offset != 0xFFFFFFFFu) {
-                        const uint64_t h_cpu = translate_ro(ssbo_gva + b.indirect_offset);
+                    if (is_bda_table) {
+                        uint64_t shva = 0ull;
+                        uint32_t ssz = 0u;
+                        const uint32_t bda_frame = static_cast<uint32_t>(gpu_submit_seq_ + 1u);
+                        if (LookupBdaBufferTable(this, ssbo_gva, bda_frame, &shva, &ssz)) {
+                            db[bi] = {shva, ssz};
+                        }
+                        continue;
+                    }
+                    if (is_bindless_table) {
+                        uint64_t heap_base = 0ull;
+                        uint32_t heap_sz = 0u;
+                        if (resolve_bindless_tbl(ssbo_gva, ssbo_sz_raw, &heap_base, &heap_sz, nullptr)) {
+                            ssbo_gva = heap_base;
+                            ssbo_sz_raw = heap_sz;
+                            for (uint8_t k = 0u; k < cp->bindless_table_count; ++k) {
+                                const auto& tb = cp->bindings[cp->bindless_table_ssbo_bi[k]];
+                                if (tb.stage_mask == b.stage_mask && tb.cbuf_index == b.cbuf_index &&
+                                    tb.cbuf_offset == b.cbuf_offset &&
+                                    (di * 2u + k) < draw_bindless_table_bases_.size()) {
+                                    draw_bindless_table_bases_[di * 2u + k] = heap_base;
+                                }
+                            }
+                        } else {
+                            ssbo_gva = 0ull;
+                            ssbo_sz_raw = 0ull;
+                        }
+                    } else if (!is_hp_indirect && ssbo_gva >= 0x100000ull && (has_indirect || is_fixed_indirect)) {
+                        const uint64_t h_cpu = translate_ro(is_fixed_indirect ? ssbo_gva : (ssbo_gva + b.indirect_offset));
                         if (h_cpu >= 0x100000ull && h_cpu < 0x4000000000ull) {
                             std::memcpy(&ssbo_gva, fastmem + h_cpu, 8);
                             ssbo_gva &= 0xFFFFFFFFFFull;
@@ -3004,13 +4041,27 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     if (stage_ssbo_cnt[st_idx] < kMaxShaderBindings) stage_ssbo_gva[st_idx][stage_ssbo_cnt[st_idx]++] = ssbo_gva;
                     if (ssbo_gva >= 0x100000ull) {
                         uint32_t want_sz = 65536u;
-                        if (b.indirect_offset == 0xFFFFFFFFu && ssbo_sz_raw >= 4u && (ssbo_sz_raw & 3u) == 0u &&
+                        if (!has_indirect && !is_fixed_va && ssbo_sz_raw >= 4u && (ssbo_sz_raw & 3u) == 0u &&
                             ssbo_sz_raw <= 64u * 1024u * 1024u) {
                             want_sz = static_cast<uint32_t>(ssbo_sz_raw);
-                        } else if (ssbo_sz_raw >= 16u && ssbo_sz_raw <= 64u * 1024u * 1024u) {
+                        } else if (!is_fixed_va && ssbo_sz_raw >= 16u && ssbo_sz_raw <= 64u * 1024u * 1024u) {
                             want_sz = static_cast<uint32_t>(ssbo_sz_raw);
-                        } else if (ssbo_sz_raw > 64u * 1024u * 1024u && ssbo_sz_raw <= 256ull * 1024u * 1024u) {
+                        } else if (!is_fixed_va && ssbo_sz_raw > 64u * 1024u * 1024u && ssbo_sz_raw <= 256ull * 1024u * 1024u) {
                             want_sz = 64u * 1024u * 1024u;
+                        }
+                        if (!is_bindless_table && !is_fixed_va && !has_indirect && cp->bindless_table_count > 0u) {
+                            for (uint8_t k = 0u; k < cp->bindless_table_count; ++k) {
+                                const auto& tb = cp->bindings[cp->bindless_table_ssbo_bi[k]];
+                                if (tb.stage_mask == b.stage_mask && tb.cbuf_index == b.cbuf_index &&
+                                    tb.cbuf_offset == b.cbuf_offset) {
+                                    uint32_t tbl_sz = 0u;
+                                    if (resolve_bindless_tbl(ssbo_gva, ssbo_sz_raw, nullptr, nullptr, &tbl_sz) &&
+                                        tbl_sz > want_sz) {
+                                        want_sz = tbl_sz;
+                                    }
+                                    break;
+                                }
+                            }
                         }
                         const uint32_t ss = static_cast<uint32_t>((((ssbo_gva >> 4) * 0x9e3779b9u) >> 21) & (kWorkerSsboSlots - 1u));
                         if (l_ssbo[ss].epoch == epoch && l_ssbo[ss].gva == ssbo_gva &&
@@ -3018,13 +4069,13 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             db[bi] = {l_ssbo[ss].hva, l_ssbo[ss].hsz};
                         } else {
                             uint32_t hsz = 0;
-                            const uint64_t hva = find_ssbo_ro(ssbo_gva, want_sz, b.is_written, &hsz);
+                            const uint64_t hva = find_ssbo_ro(ssbo_gva, want_sz, b.is_written, &hsz, d.pass_index + 1u);
                             if (hva == 0ull) {
                                 if (!b.is_written) {
                                     uint64_t first_cg = 0u;
                                     const uint64_t scpu = tspan(ssbo_gva, &first_cg, wid, user);
                                     if (scpu < 0x100000ull || scpu >= 0x4000000000ull) continue;
-                                    if (job_allow_ephemeral_ro_ssbo_ && b.indirect_offset == 0xFFFFFFFFu &&
+                                    if (job_allow_ephemeral_ro_ssbo_ && !has_indirect && !is_fixed_va &&
                                         (ssbo_sz_raw >> 32) == 0ull && ssbo_sz_raw >= 4ull &&
                                         (ssbo_sz_raw & 3ull) == 0ull && ssbo_sz_raw <= 131072ull &&
                                         fastmem != nullptr) {
@@ -3070,6 +4121,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
             }
 
+            const uint64_t t_w0_tex0 = prof_w0 ? platform::NowNs() : 0ull;
+            if (prof_w0) job_prof_par_w0_ns_[3] += t_w0_tex0 - t_w0_ssbo0;
             if (need_serial == 0u && !tex_cached) for (uint8_t bi_u8 : cp->tex_binding_indices) {
                 const size_t bi = bi_u8;
                 const auto& b = cp->bindings[bi];
@@ -3094,13 +4147,21 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             return v;
                         }
                         const auto slot = dr.GetCbufSlot(st_idx, cidx);
-                        if (slot.has_valid && slot.host_va >= ubo_base && coff + 4u <= slot.size) {
-                            const uint8_t* ptr = ubo_cpu + (slot.host_va - ubo_base);
+                        const uint8_t* ptr =
+                            (slot.has_valid && coff + 4u <= slot.size)
+                                ? TryMapCbufHostPtr(slot.host_va, 0u, slot.size)
+                                : nullptr;
+                        if (ptr != nullptr) {
                             cached_cb_key = cb_key;
                             cached_cb_ptr = ptr;
                             cached_cb_sz = slot.size;
                             std::memcpy(&v, ptr + coff, 4);
                             if (ok_out) *ok_out = true;
+                        } else if (slot.has_valid && coff + 4u <= slot.size) {
+                            if (const uint8_t* p4 = TryMapCbufHostPtr(slot.host_va, coff, 4u)) {
+                                std::memcpy(&v, p4, 4);
+                                if (ok_out) *ok_out = true;
+                            }
                         } else if (slot.has_guest && slot.guest_va != 0ull) {
                             const uint64_t cb_cpu = translate_ro(slot.guest_va + coff);
                             if (cb_cpu >= 0x100000ull && cb_cpu < 0x4000000000ull) {
@@ -3126,7 +4187,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         uint32_t w;
                         void* u;
                     } hctx{&read_cb_u32, stage_ssbo_gva[st_idx], stage_ssbo_cnt[st_idx], fastmem, tspan, wid, user};
-                    handle = shader::EvalSwitch2HandleProgram(
+                    handle = shader::descriptor::Resolve(
                         cp->handle_programs[b.handle_program],
                         [](uint32_t ci, uint32_t co, void* u) -> uint32_t {
                             return (*static_cast<HpCtxW*>(u)->rc)(ci, co, nullptr);
@@ -3141,7 +4202,10 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             std::memcpy(&v, c->fm + cpu, 4);
                             return v;
                         },
-                        &hctx, ai);
+                        &hctx, ai, fastmem, [&](uint64_t address) {
+                            uint64_t extent = 0;
+                            return tspan(address,&extent,wid,user);
+                        });
                     got_handle = (handle != 0u);
                 } else {
                     const uint32_t elem_off = (arr_cnt > 1u)
@@ -3163,7 +4227,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     const TexelBufferInfo tb = DecodeTexelBufferTic(tic, b.img_format, b.type == 5u,
                                                                     b.type == 4u && b.tex_type != 0u);
                     uint32_t hsz = 0;
-                    const uint64_t hva = find_ssbo_ro(tb.gva, tb.want_sz, b.type == 5u, &hsz);
+                    const uint64_t hva = find_ssbo_ro(tb.gva, tb.want_sz, b.type == 5u, &hsz, d.pass_index + 1u);
                     if (hva == 0ull) { need_serial = 4u; break; }
                     const uint32_t eff_sz = ClampTexelBufferRange(hsz, tb.byte_size, tb.bpp);
                     out_slot = {hva, (static_cast<uint64_t>(static_cast<uint32_t>(tb.vk_fmt)) << 32) |
@@ -3192,9 +4256,11 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
                 if (l_tic_pool_va == 0ull) l_tic_pool_va = tic_pool_key;
                 const bool use_l_tic = (tic_pool_key == l_tic_pool_va);
-                const uint32_t tic_key = tic_idx | ((b.tex_type == 3u) ? (1u << 20) : 0u);
-                const uint32_t ts = (tic_idx ^ ((b.tex_type == 3u) ? (kWorkerTicSlots >> 1) : 0u)) & (kWorkerTicSlots - 1u);
-                const uint32_t shs = (tic_idx ^ ((b.tex_type == 3u) ? (kSharedTicSlots >> 1) : 0u)) & (kSharedTicSlots - 1u);
+                const uint32_t tic_key = tic_idx | ((b.tex_type == 3u) ? (1u << 20) : 0u) |
+                                         (dr.is_maxwell_sass ? (1u << 21) : 0u);
+                const uint32_t ts = (tic_idx ^ ((b.tex_type == 3u) ? (kWorkerTicSlots >> 1) : 0u) ^
+                                     (dr.is_maxwell_sass ? (kWorkerTicSlots >> 2) : 0u)) & (kWorkerTicSlots - 1u);
+                const uint32_t shs = ((tic_key * 0x9e3779b9u) >> 19) & (kSharedTicSlots - 1u);
                 auto publish_tic = [&](const CachedTexture* tex_p, uint8_t live_f) {
                     if (use_l_tic) l_tic[ts] = {tic_key, (epoch << 1) | (live_f & 1u), tex_p};
                     if (s_tic != nullptr) {
@@ -3257,6 +4323,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         }
                         if (hit_live) {
                             draw_live_flags |= 1u;
+                            record_live_tex(d.pass_index, hit_tex);
                             if (is_depth_pool_tex(hit_tex) || BloomMayContain(depth_va_bloom_, hit_tex->gpu_va)) {
                                 draw_live_flags |= 2u;
                             }
@@ -3276,7 +4343,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 const bool srgb = ((tic[4] >> 22) & 1u) != 0;
                 const uint32_t max_dim = 16384u;
                 if (tex_gva < 0x100000ull || width == 0 || height == 0 || width > max_dim || height > max_dim) continue;
-                if (is_cur_pass_rt(tex_gva)) {
+                if (tex_type != 2u && tex_type != 3u && tex_type != 8u && is_cur_pass_rt(tex_gva)) {
                     int self_rti = -1;
                     if (d.pass_index < passes.size() && d.pass_index < pass_self_sample_rt_.size()) {
                         const auto& pb_r = passes[d.pass_index];
@@ -3408,6 +4475,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                                                 /*allow_create=*/false, &cube_need_serial,
                                                                 (cube_cva >= 0x100000ull && cube_cva < 0x4000000000ull) ? cube_cva : 0ull)) {
                         draw_live_flags |= 1u;
+                        record_live_tex(d.pass_index, view);
                         out_slot.a = reinterpret_cast<uintptr_t>(view);
                         publish_tic(view, 1u);
                         continue;
@@ -3436,7 +4504,23 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     }
                 }
                 sq.exclude_depth_va = cur_pass_zeta;
-                SurfaceMatch sm = image_registry_.Find(sq);
+                if ((tex_type == 3u || tex_type == 8u) && sq.want_vk_fmt != VK_FORMAT_UNDEFINED) {
+                    const uint32_t q_nmip = ((tic[3] >> 28) & 0xFu) + 1u;
+                    TegraMipLevelInfo q_tmi[16]{};
+                    size_t q_stride = 0u;
+                    ComputeTegraMipLayout(width, height, 1u, 1u, 1u, SurfaceFormatBpp(sq.want_vk_fmt),
+                                          1u << ((tic[3] >> 3) & 7u), 1u, (tic[3] >> 10) & 7u,
+                                          q_nmip, false, q_tmi, &q_stride);
+                    sq.layer_stride = static_cast<uint64_t>(q_stride);
+                    sq.min_mips = q_nmip;
+                }
+                const bool maybe_live_exact =
+                    BloomMayContain(rt_va_bloom_, tex_gva) || BloomMayContain(vol_va_bloom_, tex_gva) ||
+                    BloomMayContain(depth_va_bloom_, tex_gva);
+                SurfaceMatch sm{};
+                if (maybe_live_exact) {
+                    sm = image_registry_.Find(sq);
+                }
                 if (!sm.matched && image_registry_.HasAnyCpuVa()) {
                     const uint64_t tcva = translate_ro(tex_gva);
                     if (tcva >= 0x100000ull && tcva < 0x4000000000ull) {
@@ -3446,6 +4530,13 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 bool skip_sm_to_tex_cache = false;
                 if (sm.matched && sm.kind == SurfaceKind::Rt) {
                     const auto& prt = rt_pool_[sm.slot];
+                    if ((tex_type == 1u || tex_type == 7u) && sm.slot < kMaxRtSlots &&
+                        width >= 16u && height >= 16u &&
+                        width <= prt.width && height <= prt.height &&
+                        (width < prt.width || height < prt.height)) {
+                        need_serial = 6u;
+                        break;
+                    }
                     const bool cached_no_promo =
                         (prt.promo_no_promote_rev == rt_struct_epoch_ &&
                          prt.promo_no_promote_tex_type == tex_type &&
@@ -3457,7 +4548,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                          (depth > 24u && depth <= 128u && width <= 512u && height <= 512u));
                     const bool elig_cube =
                         ((tex_type == 3u || tex_type == 8u) && width == height &&
-                         width >= 16u && width <= 512u && depth >= 1u && depth <= 4u);
+                         width >= 4u && width <= 512u && depth >= 1u && depth <= 4u);
                     if (cached_no_promo) {
                         if (prt.promo_fallback_kind == 2u) {
                             skip_sm_to_tex_cache = true;
@@ -3500,11 +4591,14 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 if (sm.matched && !skip_sm_to_tex_cache) {
                     const uint32_t reg_ct = (sm.kind == SurfaceKind::Depth)
                                                 ? tegra::TicSampledCompType(tic[0]) : comp_type;
+                    uint32_t tic_base_mip = 0u, tic_mip_count = 0u;
+                    DecodeTicMipRange(tic, tex_type, tic_base_mip, tic_mip_count);
                     const CachedTexture* found = ResolveRegistryMatchSwizzled(
                         sm, swizzle_bits, tic_fmt, reg_ct, cur_rt_frame, /*allow_create=*/false,
-                        b.tex_type == 3u, d.pass_index, sq.want_vk_fmt);
+                        b.tex_type == 3u, d.pass_index, sq.want_vk_fmt, tic_base_mip, tic_mip_count);
                     if (found != nullptr) {
                         draw_live_flags |= (sm.kind == SurfaceKind::Depth || is_depth_pool_tex(found)) ? 3u : 1u;
+                        record_sm_slot(d.pass_index, sm);
                         out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(found));
                         publish_tic(found, 1u);
                         continue;
@@ -3514,9 +4608,11 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                     // a pending binding through the worker or shared TIC cache.
                     if (patch_views && pending.Append({sm, ViewOwner(sm), di,
                             static_cast<uint16_t>(&out_slot - db), static_cast<uint16_t>(swizzle_bits),
-                            static_cast<uint8_t>(tic_fmt), static_cast<uint8_t>(reg_ct), b.tex_type == 3u,
-                            sq.want_vk_fmt})) {
+                            static_cast<uint8_t>(tic_fmt), static_cast<uint8_t>(reg_ct),
+                            static_cast<uint8_t>(tic_base_mip), static_cast<uint8_t>(tic_mip_count),
+                            b.tex_type == 3u, sq.want_vk_fmt})) {
                         draw_live_flags |= sm.kind == SurfaceKind::Depth ? 3u : 1u;
+                        record_sm_slot(d.pass_index, sm);
                         continue;
                     }
                     need_serial = 11u;
@@ -3524,7 +4620,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 } else if (HasGpuBakedBcCandidate(tex_gva, width, height, tic_fmt, tex_type)) {
                     need_serial = 13u;
                     break;
-                } else if (tex_type == 5u && depth >= 2u && depth <= 24u &&
+                } else if (image_registry_.MayOverlapAnyRt(tex_gva, 256ull << 20) &&
+                           tex_type == 5u && depth >= 2u && depth <= 24u &&
                            width <= 2048u && height <= 2048u && sq.want_vk_fmt != VK_FORMAT_UNDEFINED) {
                     const uint32_t bh_a = 1u << ((tic[3] >> 3) & 7u);
                     const uint32_t tws_a = (tic[3] >> 10) & 7u;
@@ -3542,7 +4639,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             break;
                         }
                     }
-                } else if ((tex_type == 1u || tex_type == 7u) && ((tic[3] >> 28) & 0xFu) >= 1u &&
+                } else if (image_registry_.MayOverlapAnyRt(tex_gva, 64ull << 20) &&
+                           (tex_type == 1u || tex_type == 7u) && ((tic[3] >> 28) & 0xFu) >= 1u &&
                            width <= 2048u && height <= 2048u && sq.want_vk_fmt != VK_FORMAT_UNDEFINED) {
                     const uint32_t bh_2 = 1u << ((tic[3] >> 3) & 7u);
                     const uint32_t tws_2 = (tic[3] >> 10) & 7u;
@@ -3558,8 +4656,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             break;
                         }
                     }
-                } else if ((tex_type == 3u || tex_type == 8u) && width == height &&
-                           width >= 16u && width <= 512u && depth >= 1u && depth <= 4u) {
+                } else if (image_registry_.MayOverlapAnyRt(tex_gva, 64ull << 20) &&
+                           (tex_type == 3u || tex_type == 8u) && width == height &&
+                           width >= 4u && width <= 512u && depth >= 1u && depth <= 4u) {
                     const uint32_t total_faces = (tex_type == 8u) ? (depth * 6u) : 6u;
                     const uint32_t bh_g = 1u << ((tic[3] >> 3) & 7u);
                     const uint32_t tws_g = (tic[3] >> 10) & 7u;
@@ -3578,6 +4677,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
                 const uint32_t min_mip = tic[7] & 0xFu;
                 const uint32_t res_max_mip = (tic[7] >> 4) & 0xFu;
+                const bool maxwell_gob =
+                    (dr.is_maxwell_sass || (((tic[2] >> 24) & 1u) != 0u)) && !IsNativeOrderRange(tex_gva, 1u);
                 const uint64_t vkey = (static_cast<uint64_t>(tic_fmt) & 0x7Full) |
                                       ((static_cast<uint64_t>(comp_type) & 7ull) << 7) |
                                       ((srgb ? 1ull : 0ull) << 10) |
@@ -3586,7 +4687,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                                       ((static_cast<uint64_t>(depth) & 0xFFFFull) << 28) |
                                       ((static_cast<uint64_t>(min_mip) & 0xFull) << 44) |
                                       ((static_cast<uint64_t>(res_max_mip) & 0xFull) << 48) |
-                                      ((static_cast<uint64_t>((tic[2] >> 24) & 1u)) << 52);
+                                      ((maxwell_gob ? 1ull : 0ull) << 52);
                 const auto* cached = tex_cache_.Find(tex_gva, width, height, vkey);
                 if (cached == nullptr) {
                     const uint32_t hdr_ver_w = (tic[2] >> 21) & 7u;
@@ -3701,6 +4802,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 }
                 if (need_serial != 0u) break;
             }
+            if (prof_w0) job_prof_par_w0_ns_[4] += platform::NowNs() - t_w0_tex0;
             if (need_serial != 0u) {
                 pending.CancelDraw(view_begin);
                 tex_needs_serial_[di] = need_serial;
@@ -3741,7 +4843,6 @@ void ParallelRecorder::RecordSecondaryChunk(Worker& w, uint32_t ci, uint32_t& lo
         pass_chunk_ready_[ci].store(2u, std::memory_order_release);
         return;
     }
-    VkFormat color_fmts[8]{};
     VkCommandBufferInheritanceRenderingInfo inh_rend{};
     inh_rend.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
     inh_rend.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -3758,53 +4859,15 @@ void ParallelRecorder::RecordSecondaryChunk(Worker& w, uint32_t ci, uint32_t& lo
 
     const auto& ch = pass_chunks_[ci];
     const uint32_t p = ch.pass_idx;
-    const bool depth_only = (!passes[p].HasAnyColorRt() && passes[p].zeta_va != 0);
-    const uint32_t att_cnt = depth_only
-                                 ? 0u
-                                 : ((passes[p].rt_count >= 1u && passes[p].rt_count <= 8u)
-                                        ? passes[p].rt_count : 1u);
-    uint32_t ri_layer_count = 1u;
-    if (!depth_only && passes[p].rt_depth >= 2u) {
-        for (uint32_t r = 0; r < att_cnt; ++r) {
-            const uint64_t rva = (r == 0 && passes[p].rt_vas[0] == 0) ? passes[p].rt_va : passes[p].rt_vas[r];
-            const auto vt = FindVolumeTarget(rva, passes[p], r);
-            if (vt.slot >= 0 && vt.layered && vol_pool_[vt.slot].layered_view != VK_NULL_HANDLE) {
-                const auto& vl = vol_pool_[vt.slot];
-                const uint32_t total_layers = (vl.tex_type == 2u) ? vl.depth : vl.array_layers;
-                const uint32_t want_layers = (passes[p].rt_depth >= 2u && passes[p].rt_depth <= total_layers)
-                                                 ? passes[p].rt_depth : total_layers;
-                if (want_layers > ri_layer_count) ri_layer_count = want_layers;
-            }
-        }
-    }
-    const VkFormat dfmt = ResolvePassDepthFormat(passes[p]);
-    int dslot = -1;
-    if (passes[p].zeta_va != 0) {
-        const uint32_t pzw = (passes[p].zeta_width >= 16u ? passes[p].zeta_width : passes[p].width) << passes[p].zeta_mip;
-        const uint32_t pzh = (passes[p].zeta_height >= 16u ? passes[p].zeta_height : passes[p].height) << passes[p].zeta_mip;
-        for (uint32_t ds = 0; ds < depth_pool_active_; ++ds) {
-            if (depth_pool_[ds].zeta_va == passes[p].zeta_va && depth_pool_[ds].image != VK_NULL_HANDLE) {
-                if (depth_pool_[ds].width == pzw && depth_pool_[ds].height == pzh &&
-                    (dfmt == VK_FORMAT_UNDEFINED || depth_pool_[ds].vk_fmt == dfmt)) {
-                    dslot = static_cast<int>(ds);
-                    break;
-                }
-                if (dslot < 0) dslot = static_cast<int>(ds);
-            }
-        }
-    }
-    const bool has_depth = !(ri_layer_count > 1u && (dslot < 0 || depth_pool_[dslot].layers < ri_layer_count));
-    const bool depth_has_stencil = (dslot < 0 || depth_pool_[dslot].vk_fmt != VK_FORMAT_D16_UNORM) &&
-                                   (dfmt != VK_FORMAT_D16_UNORM && dfmt != VK_FORMAT_D32_SFLOAT);
-    inh_rend.depthAttachmentFormat = has_depth ? dfmt : VK_FORMAT_UNDEFINED;
-    inh_rend.stencilAttachmentFormat = (has_depth && depth_has_stencil) ? dfmt : VK_FORMAT_UNDEFINED;
-    inh_rend.colorAttachmentCount = att_cnt;
-    inh_rend.pColorAttachmentFormats = (att_cnt > 0u) ? color_fmts : nullptr;
-    for (uint32_t r = 0; r < att_cnt; ++r) {
-        const uint64_t rva = (r == 0 && passes[p].rt_vas[0] == 0) ? passes[p].rt_va : passes[p].rt_vas[r];
-        color_fmts[r] = (rva == 0ull) ? VK_FORMAT_UNDEFINED
-                                      : ResolvePassRtFormat(passes[p], r, rva == swapchain_rt_va_);
-    }
+    const auto& pi = pass_inh_info_[p];
+    const uint8_t ps = (p < passes.size() &&
+                        (passes[p].msaa_samples == 2u || passes[p].msaa_samples == 4u || passes[p].msaa_samples == 8u))
+                           ? passes[p].msaa_samples : 1u;
+    inh_rend.rasterizationSamples = static_cast<VkSampleCountFlagBits>(ps);
+    inh_rend.depthAttachmentFormat = pi.depth_fmt;
+    inh_rend.stencilAttachmentFormat = pi.stencil_fmt;
+    inh_rend.colorAttachmentCount = pi.att_cnt;
+    inh_rend.pColorAttachmentFormats = (pi.att_cnt > 0u) ? pi.color_fmts : nullptr;
     if (local_cb >= w.sec_cb_allocated[fslot]) {
         const uint32_t cur_alloc = w.sec_cb_allocated[fslot];
         const uint32_t rem = (kMaxSecCbsPerWorker > cur_alloc) ? (kMaxSecCbsPerWorker - cur_alloc) : 0u;
@@ -3952,7 +5015,8 @@ void ParallelRecorder::WorkerLoop(Worker& w) {
                 if (ci >= total_chunks) break;
                 RecordSecondaryChunk(w, ci, local_cb, fslot, pool_ok, passes, draws, res_base);
             }
-            timeline::Worker(next_present_seq_, w.id, recording_start, platform::NowNs());
+            const uint64_t w_end_ns = platform::NowNs();
+            timeline::Worker(next_present_seq_, w.id, recording_start, w_end_ns);
             completed_workers_.Finish();
         }
     }

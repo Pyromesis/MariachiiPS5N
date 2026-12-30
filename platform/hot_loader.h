@@ -84,6 +84,7 @@ public:
     uint32_t ActiveGen(HotSlot /*slot*/) const noexcept { return 0u; }
     uint32_t PendingGen(HotSlot /*slot*/) const noexcept { return 0u; }
     bool HasPending(HotSlot /*slot*/) const noexcept { return false; }
+    bool HasAnyPending() const noexcept { return false; }
     uint64_t Invocations(HotSlot /*slot*/) const noexcept { return 0ull; }
     bool IsFaulted(HotSlot /*slot*/) const noexcept { return false; }
     uint32_t FaultCount(HotSlot /*slot*/) const noexcept { return 0u; }
@@ -275,6 +276,7 @@ public:
     uint32_t ActiveGen(HotSlot slot) const noexcept;
     uint32_t PendingGen(HotSlot slot) const noexcept;
     bool HasPending(HotSlot slot) const noexcept;
+    bool HasAnyPending() const noexcept;
     uint64_t Invocations(HotSlot slot) const noexcept;
     bool IsFaulted(HotSlot slot) const noexcept;
     uint32_t FaultCount(HotSlot slot) const noexcept;

@@ -1,0 +1,32 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) writeonly buffer BufA {
+    uint words[16];
+} buf_a;
+
+layout(std430, set = 0, binding = 1) writeonly buffer BufB {
+    uint words[64];
+} buf_b;
+
+layout(push_constant) uniform Sub1Push {
+    uint frame_idx;
+} pc;
+
+void main() {
+    uint f1 = pc.frame_idx + 1u;
+    uint fhash = (f1 * 0x9E3779B1u) ^ 0xA5A55A5Au;
+    buf_a.words[0] = 0x53504F52u;
+    buf_a.words[1] = f1;
+    buf_a.words[2] = fhash;
+    buf_a.words[3] = 0x53504F52u ^ f1 ^ fhash;
+    for (uint i = 4u; i < 16u; ++i) {
+        buf_a.words[i] = fhash ^ (i * 0x01010101u);
+    }
+
+    for (uint i = 0u; i < 64u; ++i) {
+        buf_b.words[i] = (f1 << 16u) | ((i * 17u + 3u) & 0xFFFFu);
+    }
+}

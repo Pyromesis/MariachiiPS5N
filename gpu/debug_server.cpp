@@ -9,6 +9,7 @@
 #include "kernel/sync_trace.h"
 #include "kernel/deadline_sched.h"
 #include "gpu/debug_server.h"
+#include "platform/mcrash.h"
 #include "platform/ps5/log.h"
 
 #include <arpa/inet.h>
@@ -32,8 +33,23 @@ extern "C" int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
 
 namespace mariachii::gpu {
 
+#ifndef MARIACHII_PUBLIC_BUILD
+namespace {
+std::atomic<uint32_t> g_mboot_arm_presents{0u};
+} // namespace
+
+uint32_t DebugServer::MbootArmPresents() {
+    return g_mboot_arm_presents.load(std::memory_order_acquire);
+}
+
+void DebugServer::SetMbootArmPresents(uint32_t presents) {
+    g_mboot_arm_presents.store(presents, std::memory_order_release);
+}
+#endif
+
 bool DebugServer::Start(uint16_t port) {
     if (started_) return true;
+    state_.capture_tcp_send_fn = &DebugServer::SendAll;
     port_ = port;
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd_ < 0) {
@@ -114,9 +130,12 @@ void DebugServer::RunLoop() {
         int one = 1;
         (void)::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
-        timeval snd_to{};
-        snd_to.tv_sec = 15;
-        (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_to, sizeof(snd_to));
+        timeval io_to{};
+        io_to.tv_sec = 15;
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &io_to, sizeof(io_to));
+        timeval rcv_to{};
+        rcv_to.tv_sec = 20;
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
         pthread_mutex_lock(&client_fd_mtx_);
         client_fd_ = cfd;
         pthread_mutex_unlock(&client_fd_mtx_);
@@ -176,19 +195,6 @@ bool DebugServer::RecvExact(int fd, uint8_t* dst, size_t len, const std::atomic<
         deadline = platform::NowNs() + kStallTimeoutNs;
     }
     return got == len;
-}
-
-bool DebugControlState::SendCaptureChunk(void* ctx, uint32_t request, const uint8_t* data, size_t n) {
-    auto& state = *static_cast<DebugControlState*>(ctx);
-    char hdr[64];
-    const int hn = std::snprintf(hdr, sizeof(hdr), "BIN %zu\n", n);
-    // Serialize against timeout, client close and request replacement.
-    pthread_mutex_lock(&state.mtx);
-    const bool ok = state.req_mframe.load(std::memory_order_acquire) == request && state.capture_fd >= 0 &&
-                    hn > 0 && DebugServer::SendAll(state.capture_fd, hdr, static_cast<size_t>(hn)) &&
-                    DebugServer::SendAll(state.capture_fd, data, n);
-    pthread_mutex_unlock(&state.mtx);
-    return ok;
 }
 
 void DebugServer::SendText(int fd, const std::string& text) {
@@ -389,20 +395,28 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         pthread_mutex_lock(&state_.mtx);
         const DebugStatusSnapshot s = state_.last_status;
         const uint32_t rc = state_.reject_count.load(std::memory_order_relaxed);
+        const uint32_t cf_cs = state_.compile_fail_cs_unique;
+        const uint32_t cf_gfx = state_.compile_fail_gfx_unique;
         pthread_mutex_unlock(&state_.mtx);
-        char buf[512];
+        char buf[640];
         std::snprintf(
             buf, sizeof(buf),
             "{\"present\":%llu,\"passes\":%u,\"draws\":%u,\"macros\":%u,\"clears\":%u,\"shaders\":%u,"
             "\"parse_ms\":%.2f,\"vb_ms\":%.2f,\"tex_ms\":%.2f,\"rec_ms\":%.2f,\"wait_ms\":%.2f,"
             "\"gpu_ms\":%.2f,\"dt_ms\":%.2f,\"p99_ms\":%.2f,\"vram_mib\":%u,\"dm_free_mib\":%u,"
-            "\"rejected\":%u,\"vtx_static\":%u,\"hle_dp_skip\":%u,\"sync_mode\":%u}\n",
+            "\"rejected\":%u,\"compile_fail_cs\":%u,\"compile_fail_gfx\":%u,"
+            "\"vtx_static\":%u,\"hle_dp_skip\":%u,\"sync_mode\":%u}\n",
             static_cast<unsigned long long>(s.present_num), s.passes, s.draws, s.macros, s.clears, s.shaders,
             s.parse_ms, s.vb_ms, s.tex_ms, s.rec_ms, s.wait_ms, s.gpu_ms, s.dt_ms, s.p99_ms, s.vram_mib, s.dm_free_mib,
-            rc, state_.flag_vtx_static.load(std::memory_order_relaxed),
+            rc, cf_cs, cf_gfx, state_.flag_vtx_static.load(std::memory_order_relaxed),
             state_.flag_hle_dp_skip.load(std::memory_order_relaxed),
             state_.flag_sync_mode.load(std::memory_order_relaxed));
         SendText(fd, buf);
+        return;
+    }
+
+    if (std::strcmp(cmd, "failed_shaders") == 0) {
+        SendText(fd, state_.FormatCompileFails());
         return;
     }
 
@@ -701,6 +715,14 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         state_.flag_hle_dp_skip.store(c.hle_dp_skip, std::memory_order_release);
         state_.flag_async_present.store(c.async_present, std::memory_order_release);
     };
+    auto wake_hot = [&]() {
+        if (state_.hot_wake_fn != nullptr) {
+            state_.hot_wake_fn(state_.hot_wake_user);
+        } else {
+            // Early boot before IpcHle is attached: no GPU/render threads exist yet.
+            (void)hot::GlobalHotConfig().CommitAtFrameBoundary(0ull);
+        }
+    };
 
     if (std::strcmp(cmd, "hot_status") == 0) {
         const std::string cfg_json = hot::GlobalHotConfig().FormatJson();
@@ -748,6 +770,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             else if (kv.first == "hle_dp_skip") state_.flag_hle_dp_skip.store(v, std::memory_order_release);
             else if (kv.first == "async_present") state_.flag_async_present.store(v, std::memory_order_release);
         }
+        wake_hot();
         const bool committed = wait_hot_gen(prev_gen);
         char buf[160];
         std::snprintf(buf, sizeof(buf),
@@ -762,6 +785,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
     if (std::strcmp(cmd, "hot_reset") == 0) {
         const uint64_t prev_gen = hot::GlobalHotConfig().Generation();
         hot::GlobalHotConfig().StageReset();
+        wake_hot();
         const bool committed = wait_hot_gen(prev_gen);
         mirror_hot_flags();
         char buf[160];
@@ -784,6 +808,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             SendErr(fd, resp_json.empty() ? "hot_unload failed" : resp_json.c_str());
             return;
         }
+        wake_hot();
         DebugControlState::HotSlotState st{};
         const bool committed = wait_slot_commit(arg1, /*check_gen=*/true, 0u, &st, 500);
         char buf[256];
@@ -814,6 +839,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             state_.remote_pads[pi].ry.store(0, std::memory_order_relaxed);
             state_.remote_pads[pi].until_ns.store(0ull, std::memory_order_release);
         }
+        wake_hot();
         const bool cfg_committed = wait_hot_gen(prev_gen, 500);
         DebugControlState::HotSlotState st{};
         const bool mod_committed = (state_.hot_slot_state_fn != nullptr)
@@ -865,6 +891,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             SendErr(fd, cfg_err.c_str());
             return;
         }
+        wake_hot();
         if (do_cfg && cfg_ok) {
             cfg_committed = wait_hot_gen(prev_gen, 500);
             mirror_hot_flags();
@@ -903,6 +930,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         const uint32_t scope = is_tier2 ? 1u : 2u;
         const uint64_t prev_cnt = hot::GlobalHotConfig().TelemetrySnapshot().jit_invalidate_count;
         state_.req_jit_invalidate.store(scope, std::memory_order_release);
+        wake_hot();
         bool executed = false;
         for (int i = 0; i < 120 && !stop_.load(std::memory_order_acquire); ++i) {
             if (hot::GlobalHotConfig().TelemetrySnapshot().jit_invalidate_count > prev_cnt) {
@@ -936,6 +964,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         }
         const uint64_t prev_cnt = hot::GlobalHotConfig().TelemetrySnapshot().shader_invalidate_count;
         state_.req_shader_invalidate_va.store(va, std::memory_order_release);
+        wake_hot();
         bool executed = false;
         for (int i = 0; i < 120 && !stop_.load(std::memory_order_acquire); ++i) {
             if (hot::GlobalHotConfig().TelemetrySnapshot().shader_invalidate_count > prev_cnt) {
@@ -981,6 +1010,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             SendErr(fd, resp_json.empty() ? "hot_load failed" : resp_json.c_str());
             return;
         }
+        wake_hot();
         uint32_t loaded_gen = 0u;
         const size_t gpos = resp_json.find("\"gen\":");
         if (gpos != std::string::npos) {
@@ -1034,9 +1064,17 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             return;
         }
         pthread_mutex_lock(&state_.mtx);
+        state_.CollectAbandonedPairLocked();
+        if (state_.paired_native_request || state_.native_request.load(std::memory_order_relaxed)) {
+            pthread_mutex_unlock(&state_.mtx);
+            SendErr(fd, "native capture already in progress");
+            return;
+        }
         state_.native_done = false;
         state_.native_result.reset();
-        const uint32_t request = (++state_.screenshot_generation << 5) | static_cast<uint32_t>(count);
+        state_.native_first_present.store(0, std::memory_order_relaxed);
+        const uint32_t request = (++state_.screenshot_generation << DebugControlState::kNativeCountBits) |
+                                 static_cast<uint32_t>(count);
         state_.native_request.store(request, std::memory_order_release);
         const bool ready = WaitCondTimeout(&state_.cv, &state_.mtx, &state_.native_done, stop_, 15);
         auto data = std::move(state_.native_result);
@@ -1046,7 +1084,7 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
             std::lock_guard<std::mutex> guard(data->lock);
             if (data->pixels) {
                 uint64_t desc[20] = {data->width, data->height, data->bgra, data->count};
-                std::memcpy(desc + 4, data->ids, sizeof(data->ids));
+                std::memcpy(desc + 4, data->ids, 16u * sizeof(uint64_t));
                 const size_t n = data->width * data->height * 4u * data->count;
                 char header[64];
                 const int hn = std::snprintf(header, sizeof(header), "BIN %zu\n", n + sizeof(desc));
@@ -1199,12 +1237,16 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
     }
 
     if (std::strcmp(cmd, "dump_threads") == 0) {
-        if (state_.dump_threads == nullptr) {
+        pthread_mutex_lock(&state_.mtx);
+        const auto dump = state_.dump_threads;
+        auto* const owner = state_.dump_threads_user;
+        pthread_mutex_unlock(&state_.mtx);
+        if (!dump) {
             SendErr(fd, "dump_threads unavailable");
             return;
         }
         const uint64_t seq0 = platform::CurrentLogSeq();
-        state_.dump_threads(state_.dump_threads_user);
+        dump(owner);
         std::string out;
         platform::CopyLogTail(seq0, &out, nullptr, 512, nullptr);
         SendText(fd, out);
@@ -1280,6 +1322,12 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         }
         if (!SendAll(fd, "STREAM\n", 7)) return;
         pthread_mutex_lock(&state_.mtx);
+        state_.CollectAbandonedPairLocked();
+        if (state_.capture_chunk_cb || state_.req_mframe.load(std::memory_order_relaxed)) {
+            pthread_mutex_unlock(&state_.mtx);
+            SendErr(fd, "frame capture already in progress");
+            return;
+        }
         state_.mframe_done = false;
         state_.capture_started = false;
         state_.capture_width = width;
@@ -1290,6 +1338,11 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         state_.capture_prev_passes = 0u;
         state_.capture_prev_passes_valid = false;
         state_.capture_stage1_wait = 0u;
+        state_.capture_flush_wait = 0u;
+        state_.capture_chunk_cb = nullptr;
+        state_.paired_frame_cb = nullptr;
+        state_.capture_writer.reset();
+        state_.capture_tcp_send_fn = &DebugServer::SendAll;
         state_.capture_fd = fd;
         if (++state_.capture_sequence == 0) ++state_.capture_sequence;
         state_.req_mframe.store(state_.capture_sequence, std::memory_order_release);
@@ -1315,13 +1368,19 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         if (nargs >= 2) {
             const int parsed = std::sscanf(line.c_str(), "%*63s %3u %2u %c", &frames, &trigger_delta, &extra);
             if ((nargs == 2 && parsed != 1) || (nargs == 3 && parsed != 2) || nargs > 3 ||
-                frames < 2u || frames > 8u || trigger_delta > 1u) {
-                SendErr(fd, "invalid capture_mseq args (expected: capture_mseq [frames=2..8] [trigger_pass_delta=0|1])");
+                frames < 2u || frames > 60u || trigger_delta > 1u) {
+                SendErr(fd, "invalid capture_mseq args (expected: capture_mseq [frames=2..60] [trigger_pass_delta=0|1])");
                 return;
             }
         }
         if (!SendAll(fd, "STREAM\n", 7)) return;
         pthread_mutex_lock(&state_.mtx);
+        state_.CollectAbandonedPairLocked();
+        if (state_.capture_chunk_cb || state_.req_mframe.load(std::memory_order_relaxed)) {
+            pthread_mutex_unlock(&state_.mtx);
+            SendErr(fd, "frame capture already in progress");
+            return;
+        }
         state_.mframe_done = false;
         state_.capture_started = false;
         state_.capture_width = 0u;
@@ -1332,6 +1391,11 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         state_.capture_prev_passes = 0u;
         state_.capture_prev_passes_valid = false;
         state_.capture_stage1_wait = 0u;
+        state_.capture_flush_wait = 0u;
+        state_.capture_chunk_cb = nullptr;
+        state_.paired_frame_cb = nullptr;
+        state_.capture_writer.reset();
+        state_.capture_tcp_send_fn = &DebugServer::SendAll;
         state_.capture_fd = fd;
         if (++state_.capture_sequence == 0) ++state_.capture_sequence;
         state_.req_mframe.store(state_.capture_sequence, std::memory_order_release);
@@ -1347,6 +1411,103 @@ void DebugServer::HandleCommand(int fd, const std::string& line) {
         if (ok) SendAll(fd, "END\n", 4);
         else if (!matched) SendErr(fd, "no pass count transition within 12 seconds");
         else SendErr(fd, "capture_mseq timed out or incomplete");
+        return;
+    }
+
+    if (std::strcmp(cmd, "mboot_arm") == 0) {
+#ifdef MARIACHII_PUBLIC_BUILD
+        SendErr(fd, "mboot_arm unavailable in public build");
+#else
+        unsigned max_presents = 180u;
+        if (nargs >= 2) {
+            char extra = 0;
+            if (std::sscanf(line.c_str(), "%*63s %5u %c", &max_presents, &extra) != 1 || max_presents > 2000u) {
+                SendErr(fd, "invalid mboot_arm presents (expected 0..2000)");
+                return;
+            }
+        }
+        SetMbootArmPresents(max_presents);
+        state_.mboot_arm_presents.store(max_presents, std::memory_order_release);
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "mboot_arm=%u\n", max_presents);
+        SendText(fd, msg);
+#endif
+        return;
+    }
+
+    if (std::strcmp(cmd, "mboot_status") == 0) {
+#ifdef MARIACHII_PUBLIC_BUILD
+        SendErr(fd, "mboot_status unavailable in public build");
+#else
+        std::string status_json;
+        const uint32_t armed = MbootArmPresents();
+        pthread_mutex_lock(&state_.mtx);
+        auto fn = state_.mboot_status_fn;
+        void* user = state_.mboot_user;
+        if (fn && user) status_json = fn(user, armed);
+        pthread_mutex_unlock(&state_.mtx);
+        if (status_json.empty()) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf),
+                          "{\"armed_presents\":%u,\"recording\":false,\"events\":0,\"presents\":0}\n",
+                          armed);
+            status_json = buf;
+        }
+        SendText(fd, status_json);
+#endif
+        return;
+    }
+
+    if (std::strcmp(cmd, "capture_mboot") == 0) {
+#ifdef MARIACHII_PUBLIC_BUILD
+        SendErr(fd, "capture_mboot unavailable in public build");
+#else
+        std::vector<uint8_t> blob;
+        std::string err;
+        bool ok = false;
+        pthread_mutex_lock(&state_.mtx);
+        auto fn = state_.mboot_export_fn;
+        void* user = state_.mboot_user;
+        if (fn && user) ok = fn(user, blob, &err);
+        else err = "mboot recorder not attached";
+        pthread_mutex_unlock(&state_.mtx);
+        if (!ok || blob.empty()) {
+            SendErr(fd, err.empty() ? "capture_mboot failed" : err.c_str());
+            return;
+        }
+        SendBin(fd, blob.data(), blob.size());
+#endif
+        return;
+    }
+
+    if (std::strcmp(cmd, "get_mcrash") == 0) {
+#ifdef MARIACHII_PUBLIC_BUILD
+        SendErr(fd, "get_mcrash unavailable in public build");
+#else
+        const char* mpath = platform::mcrash::OutputPath();
+        FILE* fp = (mpath && mpath[0]) ? std::fopen(mpath, "rb") : nullptr;
+        if (!fp) {
+            SendErr(fd, "no .mcrash bundle found");
+            return;
+        }
+        std::fseek(fp, 0, SEEK_END);
+        const long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        constexpr long kMaxMcrashBytes = 4L << 20;
+        if (sz <= 0 || sz > kMaxMcrashBytes) {
+            std::fclose(fp);
+            SendErr(fd, "invalid .mcrash bundle size");
+            return;
+        }
+        std::vector<uint8_t> buf(static_cast<size_t>(sz));
+        const size_t got = std::fread(buf.data(), 1, buf.size(), fp);
+        std::fclose(fp);
+        if (got != buf.size()) {
+            SendErr(fd, "short read on .mcrash bundle");
+            return;
+        }
+        SendBin(fd, buf.data(), buf.size());
+#endif
         return;
     }
 

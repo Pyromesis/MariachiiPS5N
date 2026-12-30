@@ -1,0 +1,73 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+name: Bug Report
+description: Report a reproducible crash, visual defect, flicker, or performance issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before filing:** Issues are for actionable bug reports only. Do **not** post pirated files, decryption keys, firmware dumps, commercial game downloads, private saves, or captures of protected content.
+        Want to submit code? **No human-written code accepted** — PRs are strictly LLM-only with mandatory model & reasoning effort disclosure. See [CONTRIBUTING.md](https://github.com/mihawk-99/PS5_Mariachii/blob/main/CONTRIBUTING.md).
+  - type: dropdown
+    id: console_model
+    attributes:
+      label: PS5 Console Model
+      options:
+        - PS5 Fat (CFI-10xx/11xx/12xx)
+        - PS5 Slim (CFI-20xx)
+        - PS5 Pro (CFI-70xx)
+        - Linux Host (mariachii-replay / mariachii-run-nro)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Mariachii Version / Commit
+      placeholder: e.g. Alpha 1.3 / commit abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      options:
+        - Crash / Freeze / Kernel Panic
+        - Graphics Defect / Visual Bug
+        - Flicker (60 Hz / Frame Alternating)
+        - Performance / FPS Drop / Stutter
+        - Audio / Controller / UI
+        - Build / Packaging
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Expected Behavior
+      description: Clearly describe what happened and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Exact Reproduction Steps
+      description: Step-by-step instructions to reproduce the issue consistently.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, Frame Times & Measurements
+      description: Optional clean logs, FPS/p50/p99 timings, or Direct Memory readings (omit private paths, keys, and captures).
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Rules Confirmation
+      options:
+        - label: This report contains zero pirated files, decryption keys, firmware dumps, or private personal data.
+          required: true
+        - label: I have read CONTRIBUTING.md.
+          required: true

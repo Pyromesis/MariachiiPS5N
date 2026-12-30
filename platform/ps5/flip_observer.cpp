@@ -25,13 +25,12 @@ namespace {
 // Never match by FIFO position: menu presents and failures have no guest seq.
 constexpr uint32_t kImages = 5;
 std::atomic<uint64_t> expected[kImages]{};
-struct Observation {
-    std::atomic<uint64_t> marker{}, seq{};
-};
-Observation submitted[16];
+std::atomic<uint64_t> expected_picture[kImages]{};
+FlipObservation submitted[16];
 std::atomic<int> output{-1};
 std::atomic<bool> running{};
 std::atomic<bool> observing{};
+std::atomic<uint64_t> last_shown_guest{0};
 std::atomic<uint64_t> last_hw_vblank_ns{0};
 std::atomic<uint64_t> hw_vblank_period_ns{0};
 pthread_t observer{};
@@ -84,6 +83,10 @@ void* Observe(void*) {
         }
         if (!observing.load(std::memory_order_acquire)) continue;
         const uint64_t marker = status[PS5_VIDEO_OUT_FLIP_STATUS_SHOWN_ARGUMENT];
+        // A shown marker establishes identity even if a missed observation
+        // invalidates timing. SubmitFlip may publish the mapping one tick later.
+        const auto [seq, picture] = submitted[marker % 16].Read(marker);
+        if (picture && picture == seq) last_shown_guest.store(picture, std::memory_order_release);
         if (!consecutive) {
             // The marker may already have shown during the gap. It cannot
             // anchor the next interval either, even if sampling has recovered.
@@ -93,10 +96,7 @@ void* Observe(void*) {
         }
         if (marker == previous_marker) continue;
         previous_marker = marker;
-        auto& slot = submitted[marker % 16];
-        if (!marker || slot.marker.load(std::memory_order_acquire) != marker) continue;
-        const uint64_t seq = slot.seq.load(std::memory_order_acquire);
-        if (!seq || slot.marker.load(std::memory_order_acquire) != marker) continue;
+        if (!seq) continue;
         timeline::Set(seq, timeline::RefreshMilliHz, refresh);
         timeline::Set(seq, timeline::FlipDivisor, safe_div);
         timeline::Set(seq, timeline::FlipEpoch, epoch);
@@ -130,10 +130,13 @@ void UpdateFlipDivisor(uint32_t vblanks) {
 }
 
 void StartFlipObserver() {
-    if (started || !refresh || live_divisor.load(std::memory_order_acquire) == 0u) return;
+    if (started) return;
+    last_shown_guest.store(0, std::memory_order_relaxed);
+    if (!refresh || live_divisor.load(std::memory_order_acquire) == 0u) return;
     output.store(-1);
     last_hw_vblank_ns.store(0, std::memory_order_relaxed);
     for (auto& seq : expected) seq.store(0);
+    for (auto& seq : expected_picture) seq.store(0);
     for (auto& slot : submitted) slot.marker.store(0);
     running.store(true, std::memory_order_release);
     observing.store(true, std::memory_order_release);
@@ -152,7 +155,12 @@ void StopFlipObserver() {
     running.store(false, std::memory_order_release);
     observing.store(false, std::memory_order_release);
     if (started) pthread_join(observer, nullptr);
+    last_shown_guest.store(0, std::memory_order_release);
     started = false;
+}
+
+uint64_t LastShownGuestFrame() {
+    return last_shown_guest.load(std::memory_order_acquire);
 }
 
 bool GetLastHardwareVblank(uint64_t* out_vblank_ns, uint64_t* out_period_ns) {
@@ -164,8 +172,9 @@ bool GetLastHardwareVblank(uint64_t* out_vblank_ns, uint64_t* out_period_ns) {
     return true;
 }
 
-void ExpectFlip(uint64_t seq, uint32_t image) {
+void ExpectFlip(uint64_t seq, uint32_t image, bool picture) {
     if (!seq || !observing.load(std::memory_order_acquire)) return;
+    if (image < kImages) expected_picture[image].store(picture ? seq : 0, std::memory_order_release);
     if (image >= kImages || expected[image].exchange(seq, std::memory_order_acq_rel) != 0)
         observing.store(false, std::memory_order_release);
 }
@@ -190,10 +199,8 @@ extern "C" int __wrap_sceVideoOutSubmitFlip(int32_t handle, int32_t buffer, uint
         const uint64_t marker = static_cast<uint64_t>(arg);
         timeline::Set(seq, timeline::FlipSubmitNs, NowNs());
         timeline::Set(seq, timeline::FlipMarker, marker);
-        auto& slot = submitted[marker % 16];
-        slot.marker.store(0, std::memory_order_release);
-        slot.seq.store(seq, std::memory_order_release);
-        slot.marker.store(marker, std::memory_order_release);
+        const bool picture = expected_picture[buffer].load(std::memory_order_acquire) == seq;
+        submitted[marker % 16].Publish(marker, seq, picture);
         output.store(handle, std::memory_order_release);
     }
     return rc;

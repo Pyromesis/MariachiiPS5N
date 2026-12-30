@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<!--
+SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+SPDX-License-Identifier: GPL-3.0-only
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#ffcc80" />
+  <title>Mariachii Tester Hub</title>
+  <link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgODAiIGZpbGw9Im5vbmUiPgogIDxkZWZzPgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJyZWQiIHgxPSIwIiB5MT0iMCIgeDI9Ii4yNSIgeTI9IjEiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmY5NzM2Ii8+PHN0b3Agb2Zmc2V0PSIuNTYiIHN0b3AtY29sb3I9IiNmZjU0NTIiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmNTIxNjQiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9InJpbSIgeDE9Ii45NSIgeTE9Ii4xNSIgeDI9Ii4xIiB5Mj0iLjgiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmY4NzNhIi8+PHN0b3Agb2Zmc2V0PSIuNTUiIHN0b3AtY29sb3I9IiNmZjQzNGMiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNmZDIyNmEiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgPC9kZWZzPgogIDxnIHRyYW5zZm9ybT0icm90YXRlKC0xMyA1MCA0MCkiPgogICAgPHBhdGggZD0iTTM1IDU3cTIgMTcgMTUgMTcgMTEgMCAxNS0xNyIgc3Ryb2tlPSIjZmZhZTU0IiBzdHJva2Utd2lkdGg9IjQuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CiAgICA8cGF0aCBkPSJNNDkgNzVsLTQgM200LTMgNCAzIiBzdHJva2U9IiNmZjY4NjAiIHN0cm9rZS13aWR0aD0iMy41IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICAgIDxwYXRoIGQ9Ik00IDQwQzQgMjkgOTYgMjkgOTYgNDBDOTYgNjEgNzEgNjQgNTAgNjRTNCA2MSA0IDQwWiIgZmlsbD0iIzkwMGQ0NSIvPgogICAgPHBhdGggZD0iTTI5IDQ0UTMzIDYgNTAgNlE2NiA2IDcxIDQzWiIgZmlsbD0idXJsKCNyZWQpIi8+CiAgICA8cGF0aCBkPSJNMzIgMzBMMzcgMjNMNDMgMzBMNTAgMjNMNTcgMzBMNjMgMjNMNjggMzAiIHN0cm9rZT0iI2ZmZWQ5MiIgc3Ryb2tlLXdpZHRoPSIzLjUiIHN0cm9rZS1saW5lam9pbj0icm91bmQiLz4KICAgIDxwYXRoIGQ9Ik00IDQwQzYgNTEgMjcgNDIgNDkgMzlTOTEgMzggOTYgNDBDOTUgNTkgNzggNjQgNDkgNjRDMjQgNjQgNSA2MCA0IDQwWiIgZmlsbD0idXJsKCNyaW0pIi8+CiAgICA8cGF0aCBkPSJNNCA0MEM2IDUxIDI3IDQyIDQ5IDM5UzkxIDM4IDk2IDQwIiBzdHJva2U9IiNmZmFlNjgiIHN0cm9rZS13aWR0aD0iMy44IiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICAgIDxwYXRoIGQ9Ik0xMCA1MUwxNiA1NkwyMiA1MEwyOSA1NkwzNyA0OEw0NSA1NEw1MyA0NUw2MSA1Mkw2OSA0NEw3NyA1MUw4NCA0NEw5MCA0OSIgc3Ryb2tlPSIjZmZmIiBzdHJva2Utd2lkdGg9IjMiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogICAgPHBhdGggZD0iTTQ1IDEyUTQwIDE0IDM5IDE4IiBzdHJva2U9IiNmZmRlOTciIHN0cm9rZS13aWR0aD0iMyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CiAgPC9nPgo8L3N2Zz4K" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body class="locked">
+  <svg class="sol-library" width="0" height="0" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <!-- Mariachii Sol artwork shared with the performance overlay. -->
+    <linearGradient id="mp-emerald" x1=".25" y1=".05" x2=".85" y2="1">
+      <stop stop-color="#98ed96"/><stop offset=".32" stop-color="#22deb0"/><stop offset="1" stop-color="#006679"/>
+    </linearGradient>
+    <linearGradient id="mp-sage" x2=".6" y2="1">
+      <stop stop-color="#e0ed65"/><stop offset=".5" stop-color="#6fc557"/><stop offset="1" stop-color="#007671"/>
+    </linearGradient>
+    <linearGradient id="mp-redpetal" x2=".25" y2="1">
+      <stop stop-color="#ff9e77"/><stop offset=".28" stop-color="#ff4977"/><stop offset=".66" stop-color="#eb146a"/><stop offset="1" stop-color="#951157"/>
+    </linearGradient>
+    <linearGradient id="mp-rose" x2=".27" y2="1">
+      <stop stop-color="#ff7dbe"/><stop offset=".4" stop-color="#ef3595"/><stop offset="1" stop-color="#921361"/>
+    </linearGradient>
+    <linearGradient id="mp-orange" x2=".15" y2="1">
+      <stop stop-color="#ffec88"/><stop offset=".35" stop-color="#ffc128"/><stop offset=".7" stop-color="#fe8314"/><stop offset="1" stop-color="#e5441c"/>
+    </linearGradient>
+    <g id="mp-leaf">
+      <path d="M0 0Q-26-18 0-58Q19-26 0 0" fill="url(#mp-emerald)" stroke="#063444" stroke-width="2.1" stroke-linejoin="round"/>
+      <path d="M0-1Q-4-23 0-55Q15-30 0-1" fill="#00797d" fill-opacity=".65"/>
+      <path d="M0-2Q-3-24-1-48M-2-17L-9-26M-2-28L-7-35M-2-22L6-33" fill="none" stroke="#b9ffe0" stroke-opacity=".8" stroke-linecap="round" stroke-width="1.2"/>
+    </g>
+    <g id="mp-plume">
+      <path d="M0 0Q-26-30 1-71Q18-39 0 0" fill="url(#mp-sage)" stroke="#06434a" stroke-width="2.2" stroke-linejoin="round"/>
+      <path d="M-1-4Q-5-38 1-66Q15-35-1-4" fill="#008e78" opacity=".57"/>
+      <path d="M-1-4Q-4-31 0-58" fill="none" stroke="#d0ff82" stroke-linecap="round" stroke-width="1.7"/>
+    </g>
+    <g id="mp-sprig">
+      <path d="M0 0Q-10-34 6-73" fill="none" stroke="#e0b954" stroke-width="1.7" stroke-linecap="round"/>
+      <path d="M-3-15Q-20-22-15-35Q-4-31-3-15M-4-31Q-20-41-13-53Q-4-48-4-31M-1-50Q-15-61-8-70Q-1-65-1-50M3-63Q0-79 11-84Q13-72 3-63M-4-19Q-3-35 10-41Q12-28-4-19M-2-39Q4-56 16-56Q14-42-2-39M3-56Q6-69 19-68Q14-58 3-56" fill="url(#mp-emerald)"/>
+      <circle cx="18" cy="-81" r="3" fill="#ffae21"/>
+      <circle cx="-17" cy="-61" r="2.3" fill="#fff197"/>
+    </g>
+    <g id="mp-petal">
+      <path d="M0 2C-4-4-21-15-16-27Q-12-35-5-33Q0-38 5-33Q17-36 17-23Q18-11 0 2" stroke="#8f194e" stroke-width=".9" fill="url(#mp-redpetal)"/>
+      <path d="M-11-20Q-10-13 0-3Q-5-17 0-26Q3-12 1-3Q8-12 12-19" stroke="#ff9c85" stroke-width="1.3" fill="none" stroke-linecap="round" opacity=".87"/>
+      <path d="M-11-30Q-6-33-3-30" stroke="#ffdeb0" stroke-width="2.5" fill="none" stroke-linecap="round"/>
+    </g>
+    <g id="mp-petals">
+      <use href="#mp-petal"/><use href="#mp-petal" transform="rotate(60)"/>
+      <use href="#mp-petal" transform="rotate(120)"/><use href="#mp-petal" transform="rotate(180)"/>
+      <use href="#mp-petal" transform="rotate(240)"/><use href="#mp-petal" transform="rotate(300)"/>
+    </g>
+    <g id="mp-disc">
+      <circle r="13" fill="#7e1b4a"/><circle r="11.2" fill="#ff8317"/>
+      <circle r="8.9" fill="#bb3331" stroke="#ffda42" stroke-dasharray=".7 4" stroke-linecap="round" stroke-width="3.35"/>
+      <circle r="5.7" fill="#ffdc39"/><circle cx="-1.8" cy="-2" r="2.2" fill="#fff7a4"/>
+    </g>
+    <g id="mp-hibiscus">
+      <use href="#mp-petals" transform="scale(1.03) rotate(25)"/>
+      <use href="#mp-petals" transform="scale(.75) rotate(-5)"/>
+      <use href="#mp-disc"/>
+    </g>
+    <g id="mp-maripetal">
+      <path d="M0 0Q-17-25-9-31Q-4-35 0-32Q8-37 11-29Q14-23 0 0" fill="url(#mp-orange)" stroke="#e86417" stroke-width=".8"/>
+      <path d="M0-12Q-3-23 0-27M-8-25L-5-18" fill="none" stroke="#ffef75" stroke-width="1.7" stroke-linecap="round"/>
+    </g>
+    <g id="mp-maripair">
+      <use href="#mp-maripetal"/><use href="#mp-maripetal" transform="rotate(36)"/>
+    </g>
+    <g id="mp-mariring">
+      <use href="#mp-maripair"/><use href="#mp-maripair" transform="rotate(72)"/>
+      <use href="#mp-maripair" transform="rotate(144)"/><use href="#mp-maripair" transform="rotate(216)"/>
+      <use href="#mp-maripair" transform="rotate(288)"/>
+    </g>
+    <g id="mp-marigold">
+      <use href="#mp-mariring"/><use href="#mp-mariring" transform="rotate(18) scale(.72)"/>
+      <use href="#mp-mariring" transform="scale(.45)"/>
+      <use href="#mp-disc" transform="scale(.61)"/>
+    </g>
+    <g id="mp-white">
+      <g fill="#fff6d9">
+        <ellipse cy="-6" rx="3.5" ry="6"/>
+        <ellipse cy="-6" rx="3.5" ry="6" transform="rotate(72)"/>
+        <ellipse cy="-6" rx="3.5" ry="6" transform="rotate(144)"/>
+        <ellipse cy="-6" rx="3.5" ry="6" transform="rotate(216)"/>
+        <ellipse cy="-6" rx="3.5" ry="6" transform="rotate(288)"/>
+      </g>
+      <circle r="3.6" fill="#ef7f18"/><circle cy="-1" r="2.4" fill="#ffd84e"/>
+    </g>
+    <g id="mp-bud">
+      <path d="M0 1Q-14-5-11-21L-5-18Q-4-27 2-29Q8-25 7-19L13-23Q15-7 0 1" fill="url(#mp-rose)" stroke="#8e2853" stroke-width="1"/>
+      <path d="M-5-15Q1-6 0-2Q5-6 7-16" fill="none" stroke="#ffaca5" stroke-width="1.45" stroke-linecap="round"/>
+      <path d="M-8-6L0 0L8-7L4 1L0 3Z" fill="#9dea8e"/>
+    </g>
+    <g id="mp-bouquet">
+      <g fill="none" stroke="#ffcd63" stroke-width="1.6" stroke-linecap="round">
+        <path d="M36 108C42 62 8 52 19 17Q23 6 31 9Q39 13 32 17Q26 19 27 14"/>
+        <path d="M62 101C96 101 114 83 157 94C180 100 176 116 164 114C154 112 162 102 166 109"/>
+      </g>
+      <use href="#mp-sprig" transform="translate(46 102) rotate(-11) scale(.92)"/>
+      <use href="#mp-sprig" transform="translate(102 116) rotate(73) scale(.76)"/>
+      <g fill="#ffdc75">
+        <circle cx="19" cy="64" r="2.6"/><circle cx="33" cy="17" r="2.3"/>
+        <circle cx="154" cy="119" r="2.6"/><circle cx="157" cy="88" r="2.6"/>
+      </g>
+      <use href="#mp-plume" transform="translate(40 89) rotate(-35) scale(.84)"/>
+      <use href="#mp-leaf" transform="translate(47 78) rotate(15) scale(.86)"/>
+      <use href="#mp-leaf" transform="translate(46 111) rotate(-67) scale(.85)"/>
+      <use href="#mp-leaf" transform="translate(90 120) rotate(75) scale(1.12 .97)"/>
+      <use href="#mp-leaf" transform="translate(84 117) rotate(107) scale(1 .96)"/>
+      <use href="#mp-plume" transform="translate(81 111) rotate(44) scale(.61)"/>
+      <use href="#mp-leaf" transform="translate(43 100) rotate(171) scale(.59 .84)"/>
+      <use href="#mp-bud" transform="translate(47 59) rotate(-11) scale(.72)"/>
+      <use href="#mp-bud" transform="translate(118 102) rotate(70) scale(.69)"/>
+      <use href="#mp-bud" transform="translate(33 111) rotate(-123) scale(.83)"/>
+      <use href="#mp-marigold" transform="translate(87 111) rotate(-13) scale(.73)"/>
+      <use href="#mp-hibiscus" transform="translate(46 95) rotate(11) scale(.96)"/>
+      <use href="#mp-white" transform="translate(31 58) rotate(12) scale(.8)"/>
+      <use href="#mp-white" transform="translate(66 124) rotate(15) scale(.9)"/>
+      <use href="#mp-white" transform="translate(121 120) rotate(22) scale(.61)"/>
+      <use href="#mp-white" transform="translate(17 106) scale(.54)"/>
+      <use href="#mp-white" transform="translate(75 88) scale(.54)"/>
+    </g>
+    <g id="mp-crown">
+      <path d="M10 30Q45-7 112 23" stroke="#ffbc67" stroke-width="1.4" fill="none"/>
+      <use href="#mp-sprig" transform="translate(49 29) rotate(77) scale(.86)"/>
+      <use href="#mp-plume" transform="translate(48 23) rotate(55) scale(.55 .65)"/>
+      <use href="#mp-leaf" transform="translate(44 23) rotate(-55) scale(.52)"/>
+      <use href="#mp-leaf" transform="translate(70 28) rotate(99) scale(.62)"/>
+      <use href="#mp-bud" transform="translate(87 23) rotate(66) scale(.53)"/>
+      <use href="#mp-marigold" transform="translate(34 20) scale(.53)"/>
+      <use href="#mp-hibiscus" transform="translate(61 25) rotate(30) scale(.57)"/>
+      <use href="#mp-white" transform="translate(16 30) scale(.7)"/>
+      <use href="#mp-white" transform="translate(84 15) scale(.54)"/>
+    </g>
+    <path id="mp-star" d="M0-11Q.7-1 8 0Q.7 1 0 11Q-.7 1-8 0Q-.7-1 0-11" fill="currentColor"/>
+    <linearGradient id="mp-fire" x1=".05" y1=".25" x2=".96" y2=".79">
+      <stop stop-color="#ed2e47"/><stop offset=".42" stop-color="#fc5923"/><stop offset=".78" stop-color="#ffac18"/><stop offset="1" stop-color="#ffe47d"/>
+    </linearGradient>
+    <linearGradient id="mp-honey" x1=".1" y1=".9" x2=".92" y2=".13">
+      <stop stop-color="#dc1457"/><stop offset=".45" stop-color="#ff6930"/><stop offset=".89" stop-color="#ffc430"/><stop offset="1" stop-color="#ffeb96"/>
+    </linearGradient>
+    <g id="mp-mwing">
+      <path d="M113 103C74 79 36 83 29 128Q26 144 39 151Q37 166 52 170Q55 184 70 181Q77 191 92 181Q103 171 106 158L113 185C119 157 119 126 113 103Z" fill="#231734" stroke="#ffe094" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M110 109Q72 88 49 122Q42 135 52 142Q54 153 65 155Q71 165 81 162Q94 171 101 145Z" stroke="#301530" stroke-width="2.5" fill="url(#mp-honey)"/>
+      <path d="M111 110Q84 135 51 143M108 114Q88 129 66 157M108 115Q95 131 82 163M108 118Q98 137 95 157M85 125Q66 129 65 103" fill="none" stroke="#321631" stroke-width="2.4"/>
+      <path d="M88 122Q74 143 61 137Q61 128 88 122M95 128Q91 149 80 151Q77 139 95 128" fill="#ffe174"/>
+      <path d="M112 109Q106 73 84 53C67 37 37 23 13 26C-1 27 1 47 7 62L19 93Q23 107 36 111Q40 120 54 120Q76 120 90 115Q103 113 112 109Z" fill="#24172e" stroke="#ffe699" stroke-width="1.9"/>
+      <path d="M110 106C94 60 53 38 29 41C28 57 26 72 38 90C52 112 85 113 110 106Z" fill="url(#mp-fire)"/>
+      <path d="M110 107Q74 66 39 59L29 50M110 107Q61 85 42 75L38 58M110 107Q74 104 51 95L43 77M110 107Q92 85 83 65L57 44M110 107Q87 90 65 87M49 62L43 45M69 72L62 50M64 87L55 65M49 97L35 96" fill="none" stroke="#29142d" stroke-linecap="round" stroke-width="2.5"/>
+      <path d="M66 82Q54 80 47 69Q60 71 66 82M79 73Q68 69 67 58Q79 63 79 73M84 100Q65 100 58 92Q76 94 84 100" fill="#ffdf4d"/>
+      <path d="M85 62Q56 41 30 39Q17 38 13 32Q32 27 57 41Q79 54 85 62Z" fill="#ffb326"/>
+      <g fill="#ffedc4">
+        <ellipse cx="17" cy="47" rx="5.1" ry="3.8" transform="rotate(42 17 47)"/>
+        <ellipse cx="22" cy="59" rx="4" ry="5" transform="rotate(-18 22 59)"/>
+        <ellipse cx="25" cy="72" rx="3.8" ry="5.2" transform="rotate(-24 25 72)"/>
+        <ellipse cx="31" cy="85" rx="4.4" ry="5.4" transform="rotate(-27 31 85)"/>
+        <circle cx="39.5" cy="98" r="3.8"/><circle cx="52" cy="108" r="3"/>
+        <circle cx="64" cy="113" r="2.6"/><circle cx="77" cy="113" r="2"/>
+        <circle cx="11" cy="37" r="2.1"/><circle cx="11" cy="55" r="1.7"/>
+        <circle cx="37" cy="129" r="2.3"/><circle cx="40" cy="140" r="3.2"/>
+        <circle cx="48" cy="154" r="2.3"/><circle cx="60" cy="164" r="3.8"/>
+        <circle cx="73" cy="171" r="3.1"/><circle cx="87" cy="175" r="2.2"/>
+      </g>
+      <g fill="#43cebf"><circle cx="23" cy="90" r="2"/><circle cx="32" cy="103" r="2.8"/><circle cx="45" cy="113" r="2.1"/>
+        <path d="M81 171Q90 165 96 165Q93 172 81 171M43 147Q50 138 54 155Q44 155 43 147Z"/>
+      </g>
+    </g>
+
+  <g id="mp-butterfly">
+  <g color="#ef962f" class="mp-scintilla">
+    <use href="#mp-star" transform="translate(39 39) scale(1.01)"/>
+    <use href="#mp-star" transform="translate(54 25) scale(.57)"/>
+    <use href="#mp-star" transform="translate(201 163) scale(.88)"/>
+    <use href="#mp-star" transform="translate(109 25) scale(.68)"/>
+    <use href="#mp-star" transform="translate(45 151) scale(.52)"/>
+    <circle cx="25" cy="47" r="2.4" fill="#ef7752"/><circle cx="209" cy="143" r="2.8" fill="#ffc968"/>
+  </g>
+  <g transform="translate(10 2) rotate(-20 117 103) scale(.96 .93)">
+    <g class="mp-bird">
+      <g class="mp-flutter"><use href="#mp-mwing"/></g>
+      <g transform="translate(234 0) scale(-1 1)"><g class="mp-flutter"><use href="#mp-mwing"/></g></g>
+      <path d="M117 83Q110 55 89 48M117 85Q124 54 140 47" fill="none" stroke="#352338" stroke-width="2.9" stroke-linecap="round"/>
+      <circle cx="89" cy="48" r="3.7" fill="#352338"/><circle cx="140" cy="47" r="3.7" fill="#352338"/>
+      <path d="M111 85Q110 74 117 74Q124 74 123 85Q128 94 123 111Q123 139 117 154Q111 141 111 111Q106 93 111 85" fill="#271327"/>
+      <path d="M113 89Q115 83 121 88M113 112L117 115L121 112M114 120L117 123L120 120M115 129L117 131L119 129" fill="none" stroke="#ffe4a1" stroke-width="2" stroke-linecap="round"/>
+      <path d="M117 93Q112 99 117 108Q122 99 117 93" fill="#42c6b5"/>
+    </g>
+  </g>
+  </g>
+    <symbol id="sombrero" viewBox="0 0 100 80" fill="none">
+  <defs>
+    <linearGradient id="red" x1="0" y1="0" x2=".25" y2="1">
+      <stop stop-color="#ff9736"/><stop offset=".56" stop-color="#ff5452"/><stop offset="1" stop-color="#f52164"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".95" y1=".15" x2=".1" y2=".8">
+      <stop stop-color="#ff873a"/><stop offset=".55" stop-color="#ff434c"/><stop offset="1" stop-color="#fd226a"/>
+    </linearGradient>
+  </defs>
+  <g transform="rotate(-13 50 40)">
+    <path d="M35 57q2 17 15 17 11 0 15-17" stroke="#ffae54" stroke-width="4.8" stroke-linecap="round"/>
+    <path d="M49 75l-4 3m4-3 4 3" stroke="#ff6860" stroke-width="3.5" stroke-linecap="round"/>
+    <path d="M4 40C4 29 96 29 96 40C96 61 71 64 50 64S4 61 4 40Z" fill="#900d45"/>
+    <path d="M29 44Q33 6 50 6Q66 6 71 43Z" fill="url(#red)"/>
+    <path d="M32 30L37 23L43 30L50 23L57 30L63 23L68 30" stroke="#ffed92" stroke-width="3.5" stroke-linejoin="round"/>
+    <path d="M4 40C6 51 27 42 49 39S91 38 96 40C95 59 78 64 49 64C24 64 5 60 4 40Z" fill="url(#rim)"/>
+    <path d="M4 40C6 51 27 42 49 39S91 38 96 40" stroke="#ffae68" stroke-width="3.8" stroke-linecap="round"/>
+    <path d="M10 51L16 56L22 50L29 56L37 48L45 54L53 45L61 52L69 44L77 51L84 44L90 49" stroke="#fff" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M45 12Q40 14 39 18" stroke="#ffde97" stroke-width="3" stroke-linecap="round"/>
+  </g>
+    </symbol>
+    <!-- Reusable line icons. All dashboard art is local. -->
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+    <symbol id="spark" viewBox="0 0 24 24"><path d="M10 4q1 8 8 9-7 1-8 9-1-8-8-9 7-1 8-9ZM18 2v6m-3-3h6m-1 12v4m-2-2h4"/></symbol>
+    <symbol id="people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.7"/><path d="M2 20v-1c0-3.1 2.8-5 7-5s7 1.9 7 5v1M16 5a3.5 3.5 0 0 1 0 6.6M18 14.6q4 .8 4 5.4"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M10.7 10.3a5.8 5.8 0 1 1 3 3L11 16H8v3H5v2H2v-3z"/><circle cx="16.8" cy="7.3" r=".8"/></symbol>
+    <symbol id="eye" viewBox="0 0 24 24"><path d="M1.8 12s3.4-7 10.2-7 10.2 7 10.2 7-3.4 7-10.2 7S1.8 12 1.8 12Z"/><circle cx="12" cy="12" r="3.4"/></symbol>
+    <symbol id="eye-off" viewBox="0 0 24 24"><path d="M3 3l18 18M9 5.4q7-2 13 6.6c-.5 1-1.4 2.3-2.9 3.7M5.4 7Q3 9 2 12q6 9 14.6 6M9.2 10.1a3.4 3.4 0 0 0 4.7 4.7"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6m10-4a8.3 8.3 0 0 0-15.6-2M4 14a8.3 8.3 0 0 0 15.6 2"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.4"/><path d="m16 16 5 5"/></symbol>
+    <symbol id="branch" viewBox="0 0 24 24"><circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 15V3m0 12c0-4 12-1 12-6"/></symbol>
+    <symbol id="file" viewBox="0 0 24 24"><path d="M13 3H6q-2 0-2 2v14q0 2 2 2h12q2 0 2-2V10ZM13 3v5q0 2 2 2h5M8.5 13h7m-7 4h5"/></symbol>
+    <symbol id="crash" viewBox="0 0 24 24"><path d="M10 4.5a2.3 2.3 0 0 1 4 0l8 13.1c.8 1.6-.3 3.4-2 3.4H4c-1.7 0-2.8-1.8-2-3.4zM12 9v4m0 3.6v.1"/></symbol>
+    <symbol id="timer" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="inbox" viewBox="0 0 24 24"><path d="m2 13 3.6-8q.5-1 1.7-1h9.4q1.2 0 1.7 1l3.6 8v5q0 2-2 2H4q-2 0-2-2ZM2 13h5l2 3h6l2-3h5"/></symbol>
+    <symbol id="signout" viewBox="0 0 24 24"><path d="M10 4H5a2 2 0 0 0-2 2v12q0 2 2 2h5m-1-8h12m-5-5 5 5-5 5"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15.5 5V4q0-1.5-2-1.5h-8q-2 0-2 2v9q0 2 2 2h.3"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M3 15v4q0 2 2 2h14q2 0 2-2v-4"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.2 12.2 2.5 2.5 5.1-5.4"/></symbol>
+    <symbol id="archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1.5"/><path d="M5 8v10q0 2 2 2h10q2 0 2-2V8m-9 4h4"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M4 12h16M12 4v16"/></symbol>
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m2 8 10-5 10 5-10 5-10-5Zm0 4 10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <!-- Sol valley. The sky scales independently of the plants and the buildings. -->
+    <g id="tree">
+      <path d="M0 7V-53" stroke="#9f4253" stroke-width="4"/>
+      <path fill="currentColor" d="M0-93C6-92 12-42 10-21 8 4-10 5-11-21-12-41-5-89 0-93Z"/>
+      <path d="M-2-77Q-6-52-4-31L-1-40Q-4-22-1-11" fill="none" stroke="#ffb868" stroke-opacity=".36" stroke-width="2"/>
+    </g>
+    <g id="cottage">
+      <path fill="#c55246" d="M-2 9 18-4h37L70 9v32H0Z"/>
+      <path fill="#ffcc79" d="M0 10 18-3l17 13v29H0Z"/>
+      <path fill="#e98750" d="M35 10h33v29H35z"/>
+      <path fill="#af4549" d="m-5 10 22-16h39l18 17H36L17-1 2 13Z"/>
+      <path fill="#f06b38" d="M17-6h40L69 6H33z"/>
+      <path fill="#ad4946" d="M11 39V25a6 6 0 0 1 12 0v14ZM43 19h6v9h-6zm13 0h6v9h-6z"/>
+      <path fill="#ffea9f" d="M43 19h4v7h-4zm13 0h4v7h-4z"/>
+    </g>
+    <g id="village">
+      <g color="#c85245">
+        <use href="#tree" transform="translate(145 111) scale(.7)"/>
+        <use href="#tree" transform="translate(115 103) scale(.55)"/>
+        <use href="#tree" transform="translate(181 86) scale(.66)"/>
+        <use href="#cottage" transform="translate(52 98) scale(.72)"/>
+        <use href="#cottage" transform="translate(86 83) scale(.83)"/>
+        <use href="#cottage" transform="translate(134 73) scale(.9)"/>
+        <use href="#cottage" transform="translate(285 43) scale(.88)"/>
+        <use href="#tree" transform="translate(341 65) scale(.87)"/>
+        <use href="#tree" transform="translate(324 66) scale(.61)"/>
+      </g>
+      <path fill="#cb6041" d="M212 42h48v50h-48zM184 53h111v36H184z"/>
+      <path fill="#ffe09a" d="M182 54h25q6-19 25-25 16 6 24 25h28v38H182Z"/>
+      <path d="M207 53q6-19 25-25 16 6 24 25" stroke="#a54149" stroke-width="5" fill="none"/>
+      <path fill="#b94246" d="M222 91V73a10 10 0 0 1 20 0v18z"/>
+      <path fill="#fbb057" d="M222 91V73q0-8 9-10-5 6-4 12v16Z"/>
+      <circle cx="232" cy="49" r="6" fill="#b74c48" stroke="#f69d43" stroke-width="3"/>
+      <g id="tower">
+        <path fill="#e48647" d="M181 19h35v68h-35z"/>
+        <path fill="#ffe19d" d="M181 18h24v70h-24z"/>
+        <path fill="#da6439" d="M183 17V6q1-11 11-16 13 3 14 15v12Z"/>
+        <path fill="#ffa038" d="M183 17V6q0-8 11-16-7 9-5 27Z"/>
+        <path d="M194-9v-5" stroke="#c84c40" stroke-width="3" stroke-linecap="round"/>
+        <path d="M179 18h39m-40 22h40" fill="none" stroke="#c35343" stroke-width="4"/>
+        <path fill="#a0434b" d="M188 35v-7a5 5 0 0 1 10 0v7Zm3 24v-7a3 3 0 0 1 6 0v7Z"/>
+      </g>
+      <use href="#tower" x="79"/>
+      <g color="#ac4447">
+        <use href="#tree" transform="translate(83 127) scale(.6)"/>
+        <use href="#tree" transform="translate(68 137) scale(.4)"/>
+        <use href="#tree" transform="translate(164 117) scale(.85)"/>
+        <use href="#tree" transform="translate(317 92) scale(.86)"/>
+        <use href="#cottage" transform="translate(255 67) scale(.8)"/>
+        <use href="#cottage" transform="translate(177 90) scale(.76)"/>
+        <use href="#cottage" transform="translate(113 105) scale(.68)"/>
+      </g>
+      <path fill="#b94e49" d="M0 149Q132 101 203 96T360 43V190H0Z"/>
+      <path fill="#da633a" d="M18 147Q101 115 190 103Q120 125 90 143Z"/>
+    </g>
+    <g id="agave">
+      <path fill="currentColor" d="M-13 8Q-59-38-103-42-72-49-40-31-73-73-84-81-49-75-22-45-42-98-34-123-8-85-4-62 3-123 30-138 15-97 16-56 42-100 77-105 52-85 33-38 64-66 103-68 65-41 47-16 85-37 113-23 54-19 18 9Z"/>
+      <path fill="#ffb567" opacity=".28" d="M-24-14-84-81Q-49-75-22-45ZM-12-18-34-123Q-8-85-4-62ZM5-20Q5-93 30-138 15-97 16-51ZM17-11Q44-57 99-68 68-46 46-16Z"/>
+    </g>
+    <g id="cloud" fill="#fff9dc">
+      <path d="M0 53Q20 45 36 45C42 31 60 29 73 34 75 13 103-8 128 11 147 27 136 41 133 42 154 31 177 33 188 46Q219 46 244 52Z"/>
+      <rect x="38" y="59" width="85" height="3.4" rx="2"/>
+      <rect x="132" y="59" width="23" height="3.4" rx="2"/>
+    </g>
+    <g id="garden">
+      <use href="#agave" transform="translate(38 282) scale(1.68)" color="#531c41"/>
+      <use href="#agave" transform="translate(224 356) scale(1.13)" color="#421f43"/>
+      <use href="#mp-sprig" transform="translate(171 334) rotate(65) scale(2.15)"/>
+      <use href="#mp-plume" transform="translate(33 308) rotate(42) scale(2.76)"/>
+      <use href="#mp-leaf" transform="translate(66 306) rotate(4) scale(2.89)"/>
+      <use href="#mp-plume" transform="translate(146 347) rotate(70) scale(2.16)"/>
+      <use href="#mp-sprig" transform="translate(39 220) rotate(-14) scale(1.89)"/>
+      <use href="#mp-marigold" transform="translate(18 197) scale(1.52)"/>
+      <use href="#mp-hibiscus" transform="translate(81 268) rotate(26) scale(2.07)"/>
+      <use href="#mp-plume" transform="translate(141 302) rotate(26) scale(1.42)"/>
+      <use href="#mp-marigold" transform="translate(179 302) scale(1.42)"/>
+      <use href="#mp-hibiscus" transform="translate(249 333) rotate(-18) scale(1.29)"/>
+      <use href="#mp-white" transform="translate(141 256) scale(1.37)"/>
+      <use href="#mp-white" transform="translate(219 283) scale(.88)"/>
+      <use href="#mp-white" transform="translate(6 263) scale(1.86)"/>
+      <use href="#mp-star" transform="translate(164 196) scale(1.1)" color="#ffe19a"/>
+      <use href="#mp-star" transform="translate(247 253) scale(.81)" color="#ffe19a"/>
+    </g>
+    <symbol id="filigree" viewBox="0 0 180 180">
+      <g fill="none" stroke="currentColor" stroke-width="1.25">
+        <path d="M182 171C150 149 158 82 104 78 5 71 29 6 49 22 66 36 41 74 3 69M104 78Q158 53 180-5M150 122Q125 121 113 152M64 66Q46 82 34 110C16 154-6 114 14 110Q25 108 25 119"/>
+        <path d="M107 78Q69 51 83 19 116 43 107 78ZM138 55Q112 24 137 0 155 29 138 55ZM138 55Q159 25 181 45 165 64 138 55ZM149 117Q124 85 99 104 122 123 149 117ZM154 128Q155 92 180 84 181 111 154 128ZM112 151Q112 124 88 123 87 149 112 151ZM112 151Q135 132 147 145 137 168 112 151Z"/>
+      </g>
+    </symbol>
+    <linearGradient id="mail-fold" x1="0" y1="0" x2=".36" y2="1">
+      <stop stop-color="#ffdc70"/><stop offset=".88" stop-color="#ff9a31"/><stop offset="1" stop-color="#f47527"/>
+    </linearGradient>
+    <linearGradient id="mail-front" x1="0" y1="0" x2=".2" y2="1">
+      <stop stop-color="#fff4a0"/><stop offset="1" stop-color="#ffb33a"/>
+    </linearGradient>
+    <symbol id="letter" viewBox="0 0 356 246">
+      <ellipse cx="171" cy="217" rx="130" ry="7" fill="#c36321" opacity=".12"/>
+      <use href="#mp-star" x="75" y="62" color="#ffa022"/><use href="#mp-star" x="294" y="138" color="#ffa022"/>
+      <use href="#mp-star" transform="translate(116 26) scale(.6)" color="#e55f35"/>
+      <circle cx="52" cy="87" r="3" fill="#ffba37"/><circle cx="307" cy="104" r="2" fill="#ffb325"/>
+      <use href="#mp-plume" transform="translate(105 203) rotate(-47) scale(1.34)"/>
+      <use href="#mp-sprig" transform="translate(96 164) rotate(-23) scale(.81)"/>
+      <use href="#mp-leaf" transform="translate(244 203) rotate(55) scale(1.38)"/>
+      <use href="#mp-sprig" transform="translate(251 202) rotate(33) scale(.82)"/>
+      <g stroke="#ca4c21" stroke-width="2" stroke-linejoin="round">
+        <path fill="#f88532" d="M89 117 168 50Q177 42 186 50L265 117V202Q265 213 254 213H100Q89 213 89 202Z"/>
+        <rect fill="#fffcdf" stroke="#e39245" x="105" y="72" width="144" height="116" rx="8" transform="rotate(-6 177 128)"/>
+        <path fill="none" d="m148 113 16-2 5-12 9 24 5-15 16-2" stroke="#f03e56" stroke-linecap="round" stroke-width="4.5"/>
+        <path d="m124 139 106-11m-105 24 78-8" stroke="#efcb99" stroke-width="5" stroke-linecap="round"/>
+        <path fill="url(#mail-fold)" d="M89 117 177 170 265 117V202Q265 213 254 213H100Q89 213 89 202Z"/>
+        <path fill="url(#mail-front)" d="m91 208 78-49q8-5 16 0l78 49q-2 6-12 6H102Q93 214 91 208Z"/>
+        <path d="m96 130 65 39m94-36-61 36" stroke="#fff5ac" fill="none" stroke-linecap="round"/>
+      </g>
+      <use href="#mp-bouquet" transform="translate(28 144) scale(.55)"/>
+      <use href="#mp-marigold" transform="translate(269 197) scale(.62)"/>
+      <use href="#mp-white" transform="translate(291 205) scale(.82)"/>
+      <use href="#mp-butterfly" transform="translate(221 2) scale(.46)"/>
+    </symbol>
+  </defs>
+  </svg>
+
+  <div class="scenery" aria-hidden="true">
+    <div class="sunlight"></div>
+    <svg class="sky" viewBox="0 0 1440 830" preserveAspectRatio="none">
+      <g opacity=".60">
+        <use href="#cloud" transform="translate(-72 216) scale(1.4)"/>
+        <use href="#cloud" transform="translate(300 139) scale(.58)"/>
+        <use href="#cloud" transform="translate(1022 228) scale(.98)"/>
+        <use href="#cloud" transform="translate(1282 110) scale(.99)"/>
+        <use href="#cloud" transform="translate(1251 296) scale(1.65)"/>
+        <use href="#cloud" transform="translate(25 432) scale(.7)"/>
+      </g>
+      <g class="glints" color="#fffdf1">
+        <use href="#mp-star" x="102" y="81"/><use href="#mp-star" x="412" y="339"/>
+        <use href="#mp-star" x="933" y="66"/><use href="#mp-star" x="1287" y="325"/>
+        <use href="#mp-star" x="1123" y="590"/><use href="#mp-star" x="65" y="536"/>
+        <use href="#mp-star" transform="translate(1360 82) scale(.64)"/>
+        <use href="#mp-star" transform="translate(402 121) scale(.66)"/>
+        <use href="#mp-star" transform="translate(214 374) scale(.73)"/>
+        <use href="#mp-star" transform="translate(1135 119) scale(.78)"/>
+        <use href="#mp-star" transform="translate(245 95) scale(.45)"/>
+        <circle cx="123" cy="99" r="2" fill="white"/><circle cx="1355" cy="484" r="3" fill="white"/>
+        <circle cx="318" cy="220" r="3" fill="white"/><circle cx="1307" cy="300" r="3" fill="white"/>
+      </g>
+      <g color="#f39135">
+        <use href="#mp-star" x="296" y="284"/><use href="#mp-star" x="1075" y="363"/>
+        <use href="#mp-star" x="663" y="115"/><use href="#mp-star" x="1172" y="185"/>
+        <use href="#mp-star" transform="translate(701 79) scale(.58)"/>
+        <use href="#mp-star" transform="translate(467 211) scale(.6)"/>
+      </g>
+    </svg>
+    <div class="sun"></div>
+    <svg class="valley" viewBox="0 0 1440 400" preserveAspectRatio="none">
+      <path fill="#ffb35e" d="M0 92Q72 66 121 91T198 103Q225 100 266 122T345 126L444 98 605 135 897 135 1027 112 1133 133 1271 94 1320 103 1440 59V400H0Z"/>
+      <path fill="#fa8a4b" d="M0 63Q82 78 197 146T392 146Q535 100 679 144T907 152Q997 115 1065 136C1193 184 1337 49 1440 41V400H0Z"/>
+      <path fill="#e46947" d="M0 79Q46 91 104 142C179 210 287 174 393 211S517 226 669 196Q827 165 919 184T1072 184Q1284 140 1440 163V400H0Z"/>
+      <path fill="#d45145" d="M0 155Q103 165 204 222T483 242Q629 201 776 241T1096 220Q1296 156 1440 131V400H0Z"/>
+      <use href="#village" transform="translate(1080 92)"/>
+      <g color="#ba4945">
+        <use href="#tree" transform="translate(38 213) scale(1.27)"/><use href="#tree" transform="translate(68 219) scale(.89)"/>
+        <use href="#tree" transform="translate(108 232) scale(.67)"/>
+        <use href="#cottage" transform="translate(153 207) scale(.86)"/><use href="#cottage" transform="translate(200 220) scale(.65)"/>
+        <use href="#tree" transform="translate(229 247) scale(.57)"/>
+        <use href="#tree" transform="translate(296 258) scale(.56)"/>
+      </g>
+      <path fill="#b43f48" d="M0 185C148 200 256 268 373 264Q545 250 666 277T1034 258Q1297 126 1440 157V400H0Z"/>
+      <path fill="#8f304a" d="M0 213C165 253 277 317 454 317Q669 317 900 298T1243 234Q1359 199 1440 200V400H0Z"/>
+      <path fill="#6f2545" d="M0 261C207 287 277 370 485 358S775 324 988 343Q1165 359 1440 258V400H0Z"/>
+      <g color="#7b2544">
+        <use href="#agave" transform="translate(281 348) scale(.84)"/>
+        <use href="#agave" transform="translate(1190 360) scale(.83)"/>
+      </g>
+      <path fill="#521d40" d="M0 279Q163 319 287 343T657 380Q952 367 1075 376T1440 286V400H0Z"/>
+    </svg>
+    <svg class="corner west" viewBox="0 0 420 320"><use href="#garden"/></svg>
+    <svg class="corner east" viewBox="0 0 420 320"><use href="#garden"/></svg>
+    <div class="flight">
+      <svg viewBox="0 0 300 240">
+        <path d="M-8 198C76 135 138 239 158 167 177 97 67 147 139 166Q191 180 235 80" fill="none" stroke="#ad492e" stroke-width="2" stroke-dasharray="4 9" stroke-linecap="round" opacity=".54"/>
+        <use href="#mp-butterfly" transform="translate(279 15) scale(-.45 .45)"/>
+      </svg>
+    </div>
+    <svg class="wanderer" viewBox="0 0 236 228"><use href="#mp-butterfly"/></svg>
+  </div>
+
+  <div id="app-shell" class="app-shell">
+    <header class="topbar">
+      <h1 class="brand">
+        <svg aria-hidden="true" class="hat"><use href="#sombrero"/></svg>
+        <span>Mariachii <span class="brand-sub">Tester Hub</span></span>
+      </h1>
+      <nav class="nav-tabs" aria-label="Primary sections">
+        <button class="nav-tab active" data-tab="feed" aria-controls="tab-feed" aria-pressed="true"><svg aria-hidden="true" class="ico"><use href="#pulse"/></svg> Live feed</button>
+        <button class="nav-tab" data-tab="ai-queue" aria-controls="tab-ai-queue" aria-pressed="false"><svg aria-hidden="true" class="ico"><use href="#spark"/></svg> <span>AI <span class="wide-text">fix </span>queue</span> <span id="badge-ai-count" class="pill-count">0</span></button>
+        <button class="nav-tab" data-tab="processed" aria-controls="tab-processed" aria-pressed="false"><svg aria-hidden="true" class="ico"><use href="#check-circle"/></svg> <span>Processed</span> <span id="badge-processed-count" class="pill-count">0</span></button>
+        <button class="nav-tab" data-tab="statistics" aria-controls="tab-statistics" aria-pressed="false"><svg aria-hidden="true" class="ico" viewBox="0 0 24 24"><path d="M4 20V12M12 20V4M20 20V8"/></svg> Statistics</button>
+        <button class="nav-tab" data-tab="testers" aria-controls="tab-testers" aria-pressed="false"><svg aria-hidden="true" class="ico"><use href="#people"/></svg> <span>Testers<span class="wide-text"> &amp; builds</span></span></button>
+      </nav>
+      <div class="topbar-status">
+        <div id="ws-pill" class="ws-pill connecting" role="status" title="Live updates">
+          <span class="ws-dot"></span>
+          <span id="ws-text">Connecting</span>
+        </div>
+        <button id="btn-logout" type="button" class="icon-btn hidden" aria-label="Sign out" title="Sign out"><svg aria-hidden="true" class="ico"><use href="#signout"/></svg></button>
+      </div>
+    </header>
+
+    <section class="overview paper" aria-label="Hub overview">
+      <svg aria-hidden="true" class="butterfly" viewBox="0 0 236 228"><use href="#mp-butterfly"/></svg>
+      <div class="summary">
+        <button id="top-online-chip" class="stat-chip teal" type="button" title="See tester activity">
+          <span class="disc"><svg aria-hidden="true" class="ico"><use href="#people"/></svg></span>
+          <span class="stat-label">Online</span>
+          <span id="top-online-count" class="stat-val">0</span>
+        </button>
+        <div class="stat-chip blue">
+          <span class="disc"><svg aria-hidden="true" class="ico"><use href="#file"/></svg></span>
+          <span class="stat-label">Reports</span>
+          <span id="top-reports" class="stat-val">0</span>
+        </div>
+        <div class="stat-chip red">
+          <span class="disc"><svg aria-hidden="true" class="ico"><use href="#crash"/></svg></span>
+          <span class="stat-label">Crashes</span>
+          <span id="top-crashes" class="stat-val">0</span>
+        </div>
+        <div class="stat-chip amber">
+          <span class="disc"><svg aria-hidden="true" class="ico"><use href="#timer"/></svg></span>
+          <span class="stat-label">In triage</span>
+          <span id="top-triage-pending" class="stat-val">0</span>
+        </div>
+        <div class="stat-chip purple" title="Minimum required build revision (this build or newer)">
+          <span class="disc"><svg aria-hidden="true" class="ico"><use href="#branch"/></svg></span>
+          <span class="stat-label">Build gate</span>
+          <code id="top-min-rev" class="stat-val">any</code>
+        </div>
+      </div>
+      <section id="presence-bar" class="presence-bar" aria-label="Connected testers">
+        <div class="presence-bar-head">
+          <span class="live-dot-sm"></span>
+          <span class="presence-title">Connected testers</span>
+          <span id="presence-count-label" class="muted">0 online</span>
+        </div>
+        <div id="presence-cards" class="presence-cards">
+          <span class="muted presence-empty">No testers connected right now.</span>
+        </div>
+      </section>
+    </section>
+
+    <main id="tab-feed" class="tab-panel active">
+      <div class="workspace-split">
+        <aside class="feed-pane paper">
+          <div class="pane-head">
+            <h2><svg aria-hidden="true" class="ico"><use href="#inbox"/></svg> Inbox <span id="feed-count" class="count">0</span></h2>
+            <button id="btn-refresh-feed" class="icon-btn" aria-label="Refresh feed" title="Refresh feed"><svg aria-hidden="true" class="ico"><use href="#refresh"/></svg></button>
+          </div>
+          <div class="filter-bar">
+            <label class="field search-field">
+              <svg aria-hidden="true" class="ico"><use href="#search"/></svg>
+              <input id="filter-search" type="search" aria-label="Search reports and crashes" placeholder="Search title, tester, revision…" />
+            </label>
+            <select id="filter-category" aria-label="Category">
+              <option value="">Category</option>
+              <option value="graphics">Graphics</option>
+              <option value="flicker">Flicker</option>
+              <option value="performance">Performance</option>
+              <option value="audio">Audio</option>
+              <option value="input">Input</option>
+              <option value="softlock">Softlock</option>
+              <option value="audio_input_softlock">Audio / Input / Softlock</option>
+              <option value="crash">Crash / Freeze</option>
+            </select>
+            <select id="filter-model" aria-label="Hardware">
+              <option value="">Hardware</option>
+              <option value="PS5 Fat/Slim">PS5 Fat/Slim</option>
+              <option value="PS5 Pro">PS5 Pro</option>
+              <option value="Host">Host</option>
+            </select>
+            <select id="filter-vet" aria-label="Status">
+              <option value="">Status</option>
+              <option value="open">Open</option>
+              <option value="vetted">Vetted</option>
+              <option value="golden">Golden Bank</option>
+              <option value="merged">Merged</option>
+              <option value="dismissed">Dismissed</option>
+            </select>
+          </div>
+          <div id="feed-list" class="feed-list"></div>
+          <button type="button" id="clear-filters" class="btn secondary small hidden">Clear filters</button>
+        </aside>
+
+        <section class="inspector-pane paper" aria-label="Report inspector">
+          <svg aria-hidden="true" class="crown" viewBox="0 0 128 50"><use href="#mp-crown"/></svg>
+          <div id="inspector-empty" class="empty-state">
+            <svg class="letter" aria-hidden="true"><use href="#letter"/></svg>
+            <h2>Report inspector</h2>
+            <p>Select a report or crash from the inbox to compare captures, read logs and queue a fix.</p>
+          </div>
+          <div id="inspector-content" class="inspector-content hidden" tabindex="-1">
+            <div class="vet-bar" role="group" aria-label="Report actions">
+              <div class="vet-actions">
+                <button id="btn-vet-dismiss" class="btn danger">Dismiss</button>
+                <div class="merge-wrap">
+                  <button id="btn-vet-merge" class="btn secondary">Merge</button>
+                  <input id="merge-target-input" type="text" aria-label="Merge target ID" placeholder="Target ID" />
+                </div>
+                <button id="btn-vet-golden" class="btn accent" aria-label="Copy to Golden Bank"><svg aria-hidden="true" class="ico"><use href="#layers"/></svg><span><span class="action-extra">Copy to </span>Golden Bank</span></button>
+                <button id="btn-vet-ai" class="btn primary" aria-label="Vet and queue for AI"><svg aria-hidden="true" class="ico"><use href="#spark"/></svg><span>Vet &amp; queue<span class="action-extra"> for AI</span></span></button>
+              </div>
+              <input id="vet-hint-input" type="text" aria-label="Developer hint" placeholder="Optional developer hint" />
+            </div>
+
+            <div class="inspector-header">
+              <div class="inspector-title-row">
+                <div id="insp-badges" class="badge-row"></div>
+                <h2 id="insp-title">Report</h2>
+              </div>
+              <div id="insp-meta-line" class="meta-line"></div>
+              <div class="disk-line">
+                <button id="disk-copy" class="disk-path" title="Copy location">
+                  <svg aria-hidden="true" class="ico"><use href="#copy"/></svg>
+                  <span id="disk-label">On disk</span><bdi id="disk-path" class="mono"></bdi>
+                </button>
+                <button id="disk-triage" class="disk-path hidden">Copy replay path</button>
+                <button id="disk-delete" class="btn small danger" aria-haspopup="dialog">Delete report</button>
+              </div>
+            </div>
+
+            <div id="audio-panel" class="audio-panel hidden" role="group" aria-label="Reported audio">
+              <span id="audio-label">No audio clip</span>
+              <div id="audio-controls" class="audio-controls hidden">
+                <button type="button" id="audio-play" class="btn small secondary">Play audio</button>
+                <input id="audio-seek" type="range" min="0" max="1" value="0" step="1" aria-label="Audio position" />
+                <span id="audio-time" class="mono"></span>
+              </div>
+            </div>
+
+            <div class="detail-tabs" role="group" aria-label="Report views">
+              <button id="capture-tab" class="detail-tab hidden" aria-pressed="false" data-detail="capture">Capture</button>
+              <button class="detail-tab active" aria-pressed="true" data-detail="logs">Logs &amp; notes</button>
+              <button class="detail-tab" aria-pressed="false" data-detail="profiler">Profiler &amp; DM</button>
+              <button class="detail-tab" aria-pressed="false" data-detail="vuid">VUID / NaN / Replay</button>
+              <button class="detail-tab" aria-pressed="false" data-detail="crash">Crash clusters</button>
+            </div>
+
+            <!-- Visual Compare Area (for Reports with images) -->
+            <div id="visual-section" class="visual-section hidden">
+              <div id="visual-toolbar" class="visual-toolbar">
+                <div id="view-switch" class="mode-switch" role="group" aria-label="Comparison view mode">
+                  <button class="mode-btn active" aria-pressed="true" data-view="wipe">Wipe slider</button>
+                  <button class="mode-btn" aria-pressed="false" data-view="side">Side by side</button>
+                  <button class="mode-btn" aria-pressed="false" data-view="diff">Diff heatmap</button>
+                </div>
+                <div id="seq-controls" class="seq-controls hidden">
+                  <button id="seq-play-btn" class="btn small secondary">Play</button>
+                  <input id="seq-scrubber" aria-label="Sequence frame" type="range" min="0" max="5" value="0" />
+                  <span id="seq-frame-label" class="mono">f00 / f05</span>
+                  <select id="seq-source-select" aria-label="Sequence frame source">
+                    <option value="both">Split 50/50</option>
+                    <option value="ps5">PS5 Burst</option>
+                    <option value="replay">Linux Replay</option>
+                  </select>
+                </div>
+              </div>
+
+              <!-- Wipe View -->
+              <div id="view-wipe" class="wipe-stage">
+                <div class="wipe-labels">
+                  <span class="wipe-tag left">PS5 Capture</span>
+                  <span class="wipe-tag right">Linux GPU-1 Replay</span>
+                </div>
+                <div class="wipe-frame" id="wipe-frame">
+                  <img id="wipe-img-base" alt="Linux GPU-1 replay output" />
+                  <div id="wipe-overlay" class="wipe-overlay">
+                    <img id="wipe-img-top" alt="PS5 screenshot" />
+                  </div>
+                  <div id="wipe-divider" class="wipe-divider"><span class="wipe-knob">&#8596;</span></div>
+                </div>
+                <input id="wipe-range" class="wipe-range" type="range" min="0" max="100" value="50" aria-label="Before after comparison slider" />
+              </div>
+
+              <!-- Side by Side View -->
+              <div id="view-side" class="side-stage hidden">
+                <div class="side-card">
+                  <div class="side-label">PS5 capture</div>
+                  <img id="side-img-ps5" alt="PS5 capture" />
+                </div>
+                <div class="side-card">
+                  <div class="side-label">Linux GPU-1 Replay</div>
+                  <img id="side-img-replay" alt="Linux replay" />
+                </div>
+              </div>
+
+              <!-- Diff heatmap View -->
+              <div id="view-diff" class="diff-stage hidden">
+                <div class="side-card">
+                  <div class="side-label diff-label">
+                    <span id="diff-caption" role="status">Pixel difference · 4×</span>
+                    <button id="diff-context" type="button" aria-pressed="false">Exact 4×</button>
+                  </div>
+                  <div class="diff-frame">
+                    <img id="diff-img" alt="Exact RGB difference heatmap" />
+                    <canvas id="diff-overlay" class="hidden" role="img" aria-labelledby="diff-caption"></canvas>
+                  </div>
+                </div>
+              </div>
+
+              <div id="metrics-strip" class="metrics-strip"></div>
+            </div>
+
+            <div id="detail-search-row" class="detail-search-row">
+              <input id="detail-filter" type="search" aria-label="Filter detail lines" placeholder="Filter lines…" />
+            </div>
+            <pre id="detail-output" class="detail-output" tabindex="0" aria-label="Report details"></pre>
+
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main id="tab-ai-queue" class="tab-panel">
+      <div class="workspace-split">
+        <section class="feed-pane paper">
+          <div class="pane-head">
+            <h2><svg aria-hidden="true" class="ico"><use href="#spark"/></svg> AI fix queue</h2>
+            <button id="btn-refresh-ai" class="icon-btn" aria-label="Refresh queue" title="Refresh queue"><svg aria-hidden="true" class="ico"><use href="#refresh"/></svg></button>
+          </div>
+          <p class="muted">Sorted by severity and cluster frequency.</p>
+          <select id="ai-status-filter" aria-label="Ticket status">
+            <option value="">All tickets</option>
+            <option value="queued" selected>Queued</option>
+            <option value="in_progress">In progress</option>
+            <option value="fixed">Fixed</option>
+            <option value="dismissed">Dismissed</option>
+          </select>
+          <div id="ai-ticket-list" class="feed-list"></div>
+        </section>
+        <section class="inspector-pane paper" aria-label="Ticket preview">
+          <svg aria-hidden="true" class="crown" viewBox="0 0 128 50"><use href="#mp-crown"/></svg>
+          <div id="ai-preview-empty" class="empty-state">
+            <svg class="letter" aria-hidden="true"><use href="#letter"/></svg>
+            <h2>Ticket preview</h2>
+            <p>Select a ticket to review the prompt, copy its contents or record the build that fixed it.</p>
+          </div>
+          <div id="ai-preview-body" tabindex="-1" class="inspector-content hidden">
+            <div class="ai-preview-toolbar">
+              <h2 id="ai-preview-title">Ticket</h2>
+              <div class="row-actions">
+                <button id="btn-copy-ai-md" class="btn primary small"><svg aria-hidden="true" class="ico"><use href="#copy"/></svg> Copy Markdown</button>
+                <button id="btn-copy-ai-json" class="btn secondary small"><svg aria-hidden="true" class="ico"><use href="#copy"/></svg> Copy JSON</button>
+                <div class="merge-wrap">
+                  <input id="ai-fixed-rev" type="text" aria-label="Git revision with the fix" placeholder="Fixed in revision" />
+                  <button id="btn-mark-ai-fixed" class="btn accent small"><svg aria-hidden="true" class="ico"><use href="#check"/></svg> Mark fixed</button>
+                </div>
+              </div>
+            </div>
+            <pre id="ai-preview-text" class="detail-output tall"></pre>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main id="tab-processed" class="tab-panel">
+      <div class="workspace-split">
+        <aside class="feed-pane paper">
+          <div class="pane-head">
+            <h2><svg aria-hidden="true" class="ico"><use href="#check-circle"/></svg> Processed <span id="processed-count" class="count">0</span></h2>
+            <button id="btn-refresh-processed" type="button" class="icon-btn" aria-label="Refresh processed tickets" title="Refresh processed tickets"><svg aria-hidden="true" class="ico"><use href="#refresh"/></svg></button>
+          </div>
+          <p class="muted">Re-replay fixed tickets on Linux GPU 1 and promote visually clean captures to the Golden Bank.</p>
+          <select id="processed-filter" aria-label="Processed ticket filter">
+            <option value="unbanked" selected>Unbanked</option>
+            <option value="verified">Verified</option>
+            <option value="banked">Banked</option>
+            <option value="archived">Archived</option>
+            <option value="all">All</option>
+          </select>
+          <div id="processed-list" class="feed-list"></div>
+        </aside>
+
+        <section class="inspector-pane paper" aria-label="Processed ticket verification">
+          <svg aria-hidden="true" class="crown" viewBox="0 0 128 50"><use href="#mp-crown"/></svg>
+          <div id="processed-empty" class="empty-state">
+            <svg class="letter" aria-hidden="true"><use href="#letter"/></svg>
+            <h2>Processed verification</h2>
+            <p>Select a fixed ticket to re-replay on Linux GPU 1, compare before vs after pixels, and promote clean verified captures to the Golden Bank.</p>
+          </div>
+
+          <div id="processed-content" class="inspector-content hidden" tabindex="-1">
+            <div class="proc-action-bar" role="group" aria-label="Processed ticket actions">
+              <div class="proc-action-buttons">
+                <button id="btn-proc-reverify" type="button" class="btn primary small"><svg aria-hidden="true" class="ico"><use href="#refresh"/></svg> <span>Re-run replay</span></button>
+                <button id="btn-proc-promote" type="button" class="btn accent small" disabled aria-haspopup="dialog"><svg aria-hidden="true" class="ico"><use href="#layers"/></svg> <span>Promote to Golden Bank</span></button>
+                <button id="btn-proc-archive" type="button" class="btn secondary small" aria-haspopup="dialog"><svg aria-hidden="true" class="ico"><use href="#archive"/></svg> <span>Archive as fixed</span></button>
+              </div>
+              <span id="proc-reverify-status" class="proc-live-status muted" role="status"></span>
+              <div id="proc-banked-banner" class="proc-state-banner banked hidden"></div>
+              <div id="proc-archived-banner" class="proc-state-banner archived hidden"></div>
+            </div>
+
+            <div class="inspector-header">
+              <div class="inspector-title-row">
+                <div id="proc-badges" class="badge-row"></div>
+                <h2 id="proc-title">Ticket</h2>
+              </div>
+              <div id="proc-meta-line" class="meta-line"></div>
+            </div>
+
+            <div id="proc-error-banner" class="proc-error-banner hidden" role="alert"></div>
+            <div id="proc-metrics-bar" class="metrics-strip proc-metrics-bar" aria-label="Before and after verification metrics"></div>
+
+            <div id="proc-visual-section" class="visual-section hidden">
+              <div class="visual-toolbar proc-visual-toolbar">
+                <div id="proc-pair-switch" class="mode-switch" role="group" aria-label="Comparison pair">
+                  <button type="button" class="proc-pair-btn active" aria-pressed="true" data-proc-pair="ps5-new">PS5 vs New replay</button>
+                  <button type="button" class="proc-pair-btn" aria-pressed="false" data-proc-pair="ps5-old">PS5 vs Old replay</button>
+                  <button type="button" class="proc-pair-btn" aria-pressed="false" data-proc-pair="old-new">Old vs New replay</button>
+                </div>
+                <div id="proc-view-switch" class="mode-switch" role="group" aria-label="Verification view mode">
+                  <button type="button" class="proc-mode-btn active" aria-pressed="true" data-proc-view="wipe">Wipe slider</button>
+                  <button type="button" class="proc-mode-btn" aria-pressed="false" data-proc-view="side">Side by side</button>
+                  <button type="button" class="proc-mode-btn" aria-pressed="false" data-proc-view="diff">Diff heatmap</button>
+                </div>
+                <div id="proc-seq-controls" class="seq-controls hidden">
+                  <button id="proc-seq-play-btn" type="button" class="btn small secondary">Play</button>
+                  <input id="proc-seq-scrubber" aria-label="Verification sequence frame" type="range" min="0" max="0" value="0" />
+                  <span id="proc-seq-frame-label" class="mono">1 / 1</span>
+                </div>
+              </div>
+
+              <div id="proc-visual-hint" class="proc-visual-hint hidden" role="status"></div>
+
+              <div id="proc-view-wipe" class="wipe-stage">
+                <div class="wipe-labels">
+                  <span id="proc-wipe-label-left" class="wipe-tag left">PS5 Capture</span>
+                  <span id="proc-wipe-label-right" class="wipe-tag right">New GPU-1 Replay</span>
+                </div>
+                <div class="wipe-frame" id="proc-wipe-frame">
+                  <img id="proc-wipe-img-base" alt="Right comparison image" />
+                  <div id="proc-wipe-overlay" class="wipe-overlay">
+                    <img id="proc-wipe-img-top" alt="Left comparison image" />
+                  </div>
+                  <div id="proc-wipe-divider" class="wipe-divider"><span class="wipe-knob">&#8596;</span></div>
+                </div>
+                <input id="proc-wipe-range" class="wipe-range" type="range" min="0" max="100" value="50" aria-label="Before after verification slider" />
+              </div>
+
+              <div id="proc-view-side" class="side-stage hidden">
+                <div id="proc-side-card-left" class="side-card">
+                  <div id="proc-side-label-left" class="side-label">PS5 Capture</div>
+                  <img id="proc-side-img-left" alt="Left comparison image" />
+                </div>
+                <div id="proc-side-card-right" class="side-card">
+                  <div id="proc-side-label-right" class="side-label">New GPU-1 Replay</div>
+                  <img id="proc-side-img-right" alt="Right comparison image" />
+                </div>
+              </div>
+
+              <div id="proc-view-diff" class="diff-stage hidden">
+                <div class="side-card">
+                  <div class="side-label diff-label">
+                    <span id="proc-diff-caption" role="status">Pixel difference · 4×</span>
+                  </div>
+                  <div class="diff-frame">
+                    <img id="proc-diff-img" alt="Verification pixel difference heatmap" />
+                  </div>
+                </div>
+              </div>
+
+              <div id="proc-frame-metrics-strip" class="metrics-strip"></div>
+            </div>
+
+            <pre id="proc-detail-output" class="detail-output compact" tabindex="0" aria-label="Processed ticket details"></pre>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <main id="tab-statistics" class="tab-panel">
+      <section class="studio-card paper stats-card" aria-labelledby="stats-title">
+        <div class="pane-head">
+          <h2 id="stats-title"><svg aria-hidden="true" class="ico"><use href="#timer"/></svg> Tester activity <span id="stats-count" class="count">0</span></h2>
+          <button id="stats-refresh" class="icon-btn" aria-label="Refresh statistics" title="Refresh statistics"><svg aria-hidden="true" class="ico"><use href="#refresh"/></svg></button>
+        </div>
+        <div class="stats-totals">
+          <div><span>Game time</span><strong id="stats-hours">—</strong></div>
+          <div><span>Manual reports</span><strong id="stats-reports">—</strong></div>
+          <div><span>Reports per hour</span><strong id="stats-rate">—</strong></div>
+          <div><span>Automatic crashes</span><strong id="stats-crashes">—</strong></div>
+        </div>
+        <div class="stats-filters">
+          <label class="field"><svg aria-hidden="true" class="ico"><use href="#search"/></svg>
+            <input id="stats-search" type="search" aria-label="Find a tester" placeholder="Find a tester" autocomplete="off" />
+          </label>
+          <select id="stats-filter" aria-label="Filter testers">
+            <option value="all">All testers</option><option value="active">Active accounts</option>
+            <option value="played">With game time</option><option value="none">Played without reporting</option>
+            <option value="waiting">No time data</option><option value="revoked">Revoked accounts</option>
+          </select>
+          <select id="stats-sort" aria-label="Sort statistics">
+            <option value="duration">Most time played</option><option value="reports">Most reports</option>
+            <option value="lowest">Lowest reports per hour</option><option value="highest">Highest reports per hour</option>
+            <option value="name">Tester name</option>
+          </select>
+        </div>
+        <p id="stats-status" class="muted" role="status">Loading statistics…</p>
+        <div class="stats-scroll">
+          <table class="studio-table stats-table" aria-label="Playtime and reports by tester" aria-describedby="stats-status stats-caption">
+            <thead><tr><th>Tester</th><th>Time played</th><th>Reports</th><th>Reports / hr</th><th>Time / report</th><th>Crashes</th><th>Interrupted</th></tr></thead>
+            <tbody id="stats-body"></tbody>
+          </table>
+          <div id="stats-empty" class="list-empty hidden">No matching testers.</div>
+        </div>
+        <p class="muted" id="stats-caption">Rates use manual reports received since each tester’s game clock started. Crashes and interrupted sessions are counted separately.</p>
+      </section>
+    </main>
+
+    <main id="tab-testers" class="tab-panel">
+      <div class="gate-grid">
+        <section class="studio-card paper">
+          <h2><span class="disc purple"><svg aria-hidden="true" class="ico"><use href="#branch"/></svg></span> Build gate</h2>
+          <p class="muted">Require this Git revision or newer at startup. Leave blank to allow all builds.</p>
+          <form id="gate-form" class="inline-form">
+            <input id="gate-min-rev-input" maxlength="64" type="text" aria-label="Minimum required Git revision" placeholder="Minimum Git revision" spellcheck="false" />
+            <button id="btn-save-gate" class="btn primary">Update gate</button>
+          </form>
+        </section>
+        <section class="studio-card paper">
+          <svg aria-hidden="true" class="crown" viewBox="0 0 128 50"><use href="#mp-crown"/></svg>
+          <h2><span class="disc teal"><svg aria-hidden="true" class="ico"><use href="#key"/></svg></span> Mint tester key</h2>
+          <p class="muted">Generate a key and download <code>tester.ini</code> for <code>/data/mariachii/</code>.</p>
+          <form id="mint-form" class="inline-form">
+            <input id="mint-tester-name" type="text" aria-label="Tester name" placeholder="Tester name" required />
+            <button id="btn-mint-tester" class="btn accent"><svg aria-hidden="true" class="ico"><use href="#plus"/></svg> Mint key</button>
+          </form>
+          <div id="minted-result" class="minted-result hidden">
+            <details>
+              <summary>Show new key</summary>
+              <pre id="minted-ini-preview" class="detail-output compact"></pre>
+            </details>
+            <button id="btn-download-minted-ini" class="btn secondary small"><svg aria-hidden="true" class="ico"><use href="#download"/></svg> Download tester.ini</button>
+          </div>
+        </section>
+      </div>
+      <section class="studio-card paper roster">
+        <div class="pane-head">
+          <h2><svg aria-hidden="true" class="ico"><use href="#people"/></svg> Testers <span id="tester-count" class="count">0</span></h2>
+          <button id="btn-refresh-testers" class="icon-btn" aria-label="Refresh testers" title="Refresh testers"><svg aria-hidden="true" class="ico"><use href="#refresh"/></svg></button>
+        </div>
+        <div class="table-wrap">
+          <table class="studio-table" aria-label="Active and revoked testers">
+            <thead>
+              <tr>
+                <th>Tester</th>
+                <th>Activity</th>
+                <th>Key prefix</th>
+                <th>Status</th>
+                <th>Revision</th>
+                <th>Hardware</th>
+                <th>Last seen</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="testers-tbody"></tbody>
+          </table>
+          <div class="list-empty hidden" id="testers-empty">
+            <svg aria-hidden="true" class="ico"><use href="#key"/></svg>
+            <h3>No tester keys yet</h3>
+            <p>Mint a key above to invite your first tester.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="remove-dialog" class="paper" aria-labelledby="remove-heading" aria-describedby="remove-message">
+    <h2 id="remove-heading">Delete report?</h2>
+    <strong id="remove-title"></strong>
+    <p id="remove-path" class="mono"></p>
+    <p id="remove-message" role="status"></p>
+    <div class="remove-actions">
+      <button type="button" id="remove-cancel" class="btn secondary" autofocus>Cancel</button>
+      <button type="button" id="remove-confirm" class="btn primary" disabled>Delete permanently</button>
+    </div>
+  </dialog>
+
+  <dialog id="promote-golden-dialog" class="paper proc-dialog" aria-labelledby="promote-heading" aria-describedby="promote-warning">
+    <h2 id="promote-heading">Promote to Golden Bank</h2>
+    <p id="promote-ticket-summary" class="mono muted"></p>
+    <div id="promote-warning" class="proc-dialog-warning">
+      Only promote captures whose original PS5 reference screenshot is completely clean (zero PS5 visual defects) and whose verified Linux GPU-1 replay passed with 0 VUIDs and 0 NaNs. If the original PS5 screenshot itself was broken, use <strong>Archive as fixed</strong> instead.
+    </div>
+    <form id="promote-golden-form" class="proc-dialog-form">
+      <label class="proc-field-label" for="promote-golden-id">Target Golden ID</label>
+      <input id="promote-golden-id" type="text" maxlength="64" required spellcheck="false" autocomplete="off" placeholder="ticket_ai_0001_abcd1234" />
+      <label class="proc-field-label" for="promote-tags">Optional tags (comma-separated)</label>
+      <input id="promote-tags" type="text" maxlength="256" spellcheck="false" autocomplete="off" placeholder="regression, flicker" />
+      <label class="proc-check-row">
+        <input id="promote-confirm-check" type="checkbox" />
+        <span>I visually verified both the PS5 reference screenshot and the new Linux GPU-1 replay are clean.</span>
+      </label>
+      <div id="promote-error" class="auth-error hidden" role="alert"></div>
+      <div class="remove-actions">
+        <button type="button" id="promote-cancel" class="btn secondary">Cancel</button>
+        <button type="submit" id="promote-confirm" class="btn accent" disabled>Promote to Golden Bank</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="archive-processed-dialog" class="paper proc-dialog" aria-labelledby="archive-heading" aria-describedby="archive-desc">
+    <h2 id="archive-heading">Archive ticket as fixed</h2>
+    <p id="archive-ticket-summary" class="mono muted"></p>
+    <p id="archive-desc">Archive this fixed ticket without adding it to the Golden Bank. Use this for crash-only fixes or tickets whose original PS5 capture was broken.</p>
+    <form id="archive-processed-form" class="proc-dialog-form">
+      <label class="proc-field-label" for="archive-note-input">Optional note</label>
+      <input id="archive-note-input" type="text" maxlength="1024" placeholder="e.g. Broken PS5 capture / crash-only ticket" />
+      <div id="archive-error" class="auth-error hidden" role="alert"></div>
+      <div class="remove-actions">
+        <button type="button" id="archive-cancel" class="btn secondary">Cancel</button>
+        <button type="submit" id="archive-confirm" class="btn primary">Archive as fixed</button>
+      </div>
+    </form>
+  </dialog>
+  <main id="auth-modal" class="modal-backdrop hidden" aria-labelledby="auth-heading">
+    <div class="modal-card paper">
+      <svg aria-hidden="true" class="tracery"><use href="#filigree"/></svg>
+      <svg aria-hidden="true" class="butterfly" viewBox="0 0 236 228"><use href="#mp-butterfly"/></svg>
+      <svg aria-hidden="true" class="bouquet" viewBox="0 0 196 152"><use href="#mp-bouquet"/></svg>
+      <div class="wordmark">
+        <svg aria-hidden="true" class="hat"><use href="#sombrero"/></svg>
+        Mariachii
+      </div>
+      <h1 id="auth-heading">Tester Hub</h1>
+      <p class="muted">Manage closed builds and tester reports.</p>
+      <form id="auth-form" class="auth-form">
+        <label for="auth-token-input">Admin token</label>
+        <div class="field token-field">
+          <svg aria-hidden="true" class="ico"><use href="#key"/></svg>
+          <input id="auth-token-input" type="password" placeholder="Enter your admin token" autocomplete="current-password" required aria-describedby="auth-error" spellcheck="false" autocapitalize="none" />
+          <button id="toggle-token" type="button" class="icon-btn" aria-label="Show token" title="Show token"><svg aria-hidden="true" class="ico"><use href="#eye"/></svg></button>
+        </div>
+        <div id="auth-error" class="auth-error hidden" role="alert"></div>
+        <button type="submit" class="btn primary">Unlock dashboard <svg aria-hidden="true" class="ico"><use href="#arrow"/></svg></button>
+      </form>
+      <div class="auth-star" aria-hidden="true"><svg viewBox="-10 -12 20 24"><use href="#mp-star"/></svg></div>
+    </div>
+  </main>
+
+  <div id="toast-container" class="toast-container" role="status"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

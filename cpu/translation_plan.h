@@ -58,6 +58,18 @@ public:
         return false;
     }
 
+    size_t MaxDecodeInsnsFrom(uint64_t pc, size_t cap) const {
+        if ((pc & 3u) || pc < base_ || pc - base_ >= size_) return 0;
+        for (size_t i = 0; i < num_ranges_; ++i) {
+            const auto& t = ranges_[i];
+            if (pc >= t.va && pc - t.va < t.bytes) {
+                const size_t avail = (t.bytes - static_cast<size_t>(pc - t.va)) >> 2;
+                return avail < cap ? avail : cap;
+            }
+        }
+        return 0;
+    }
+
     void Note(uint64_t pc) {
         if (observed_ && count_ < kMaxEntries && Eligible(pc))
             observed_[count_++] = static_cast<uint32_t>(pc - base_);

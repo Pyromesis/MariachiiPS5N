@@ -14,6 +14,11 @@ from unittest.mock import call, patch
 import debug_client as client
 
 
+def setUpModule():
+    tmp = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch.object(client.ps5_lock, "LOCK_PATH", Path(tmp) / "ps5.lock"))
+
+
 class Reply:
     def __init__(self, data, error=None):
         self.input = io.BytesIO(data)
@@ -174,7 +179,8 @@ class Motion(unittest.TestCase):
 
             def ack(_host, _port, cmd, _timeout):
                 sent.append(cmd)
-                return pad_ack(cmd, len(sent) * 3_000_000_000)
+                kind, line = pad_ack(cmd, len(sent) * 3_000_000_000)
+                return kind, line.replace("pad btn", "pad p1 btn") if route == "orbit" else line
 
             with self.subTest(route=route), patch.object(client, "send_cmd", side_effect=ack), \
                     patch.object(client.time, "sleep") as sleep, contextlib.redirect_stdout(io.StringIO()) as out:
@@ -182,7 +188,8 @@ class Motion(unittest.TestCase):
                 self.assertEqual(sleep.call_args_list, [call(2.0)] * 8)
                 self.assertTrue(all(cmd.startswith("pad NONE ") for cmd in sent))
                 self.assertEqual(sent[-1], "pad NONE 0")
-                self.assertEqual(out.getvalue().count("pad btn=0x0"), 9)
+                reply = "pad p1 btn=0x0" if route == "orbit" else "pad btn=0x0"
+                self.assertEqual(out.getvalue().count(reply), 9)
                 self.assertIn("ns=3000000000", out.getvalue())
                 self.assertIn("expired_ms=", out.getvalue())
 

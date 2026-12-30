@@ -149,40 +149,56 @@ void VerifyBlankZlib(const std::vector<uint8_t>& blob, size_t off, size_t comp_l
 }
 
 void TestModelArchive() {
-    auto fs = mariachii::loader::SynthesizeSystemArchive(0x0400000000000802ull);
-    Check(fs != nullptr && fs->IsMounted(), "model archive 0x04...0802 mounts");
-    if (!fs) return;
-    Check(fs->FileCount() == 6u, "model archive has 6 files");
+    for (uint64_t tid : {0x0400000000000802ull, 0x0400000000000849ull}) {
+        auto fs = mariachii::loader::SynthesizeSystemArchive(tid);
+        Check(fs != nullptr && fs->IsMounted(), "model archive mounts");
+        if (!fs) return;
+        Check(fs->FileCount() == 12u, "model archive has 12 files (NX + Ounce + Shape)");
 
-    std::map<std::string, std::vector<uint8_t>> files;
-    Check(ParseRomFs(*fs, files), "model archive RomFS parses cleanly");
-    Check(files.size() == 6u, "parsed 6 files from model archive");
+        std::map<std::string, std::vector<uint8_t>> files;
+        Check(ParseRomFs(*fs, files), "model archive RomFS parses cleanly");
+        Check(files.size() == 12u, "parsed 12 files from model archive");
 
-    for (const char* name : {"NXTextureLowLinear.dat", "NXTextureLowSRGB.dat",
-                             "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat"}) {
-        auto it = files.find(name);
-        Check(it != files.end(), name);
-        if (it == files.end()) continue;
-        Check(it->second.size() == 0x2430u + 0x200u + 11u, "NFTR size matches");
-        Check(std::memcmp(it->second.data(), "NFTR", 4u) == 0, "NFTR magic");
-        VerifyBlankZlib(it->second, 0x2430u, 0x200u + 11u, 0x200u, "NFTR zlib block");
+        for (const char* name : {"NXTextureLowLinear.dat", "NXTextureLowSRGB.dat",
+                                 "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat",
+                                 "OunceTextureLowLinear.dat", "OunceTextureLowSRGB.dat",
+                                 "OunceTextureMidLinear.dat", "OunceTextureMidSRGB.dat",
+                                 "OunceTextureHighLinear.dat", "OunceTextureHighSRGB.dat"}) {
+            auto it = files.find(name);
+            Check(it != files.end(), name);
+            if (it == files.end()) continue;
+            Check(it->second.size() == 0x2430u + 0x200u + 11u, "NFTR size matches");
+            Check(std::memcmp(it->second.data(), "NFTR", 4u) == 0, "NFTR magic");
+            for (size_t idx = 0; idx < 327u; ++idx) {
+                const size_t e = 0x64u + idx * 0x1Cu;
+                const uint16_t w = static_cast<uint16_t>(it->second[e + 0x14u]) |
+                                   (static_cast<uint16_t>(it->second[e + 0x15u]) << 8);
+                const uint16_t h = static_cast<uint16_t>(it->second[e + 0x16u]) |
+                                   (static_cast<uint16_t>(it->second[e + 0x17u]) << 8);
+                Check(w == 8u && h == 8u, "NFTR entry dimensions are 8x8");
+                Check(it->second[e + 0x18u] == 2u, "NFTR entry format is R8_G8_B8_A8 (2)");
+                Check(it->second[e + 0x19u] == 1u, "NFTR entry mip_count is 1");
+                Check(it->second[e + 0x1au] == 0u, "NFTR entry tile_mode is block-linear (0)");
+            }
+            VerifyBlankZlib(it->second, 0x2430u, 0x200u + 11u, 0x200u, "NFTR zlib block");
+        }
+
+        for (const char* name : {"ShapeHigh.dat", "ShapeMid.dat"}) {
+            auto it = files.find(name);
+            Check(it != files.end(), name);
+            if (it == files.end()) continue;
+            Check(it->second.size() == 0x14DE0u + 0x20u + 11u, "NFSR size matches");
+            Check(std::memcmp(it->second.data(), "NFSR", 4u) == 0, "NFSR magic");
+            VerifyBlankZlib(it->second, 0x14DE0u, 0x20u + 11u, 0x20u, "NFSR zlib block");
+        }
+
+        // Exercise small unaligned reads (VirtualRomFs readahead path) as well as full header reads.
+        RomFsHeader hdr{};
+        Check(ReadAll(*fs, 0, &hdr, sizeof(hdr)), "read header for readahead check");
+        uint8_t magic[4]{};
+        Check(fs->Read(hdr.file_partition_ofs, magic, 4u) == 4u, "small read at file start");
+        Check(std::memcmp(magic, "NFTR", 4u) == 0, "small read returns NFTR");
     }
-
-    for (const char* name : {"ShapeHigh.dat", "ShapeMid.dat"}) {
-        auto it = files.find(name);
-        Check(it != files.end(), name);
-        if (it == files.end()) continue;
-        Check(it->second.size() == 0x14DE0u + 0x20u + 11u, "NFSR size matches");
-        Check(std::memcmp(it->second.data(), "NFSR", 4u) == 0, "NFSR magic");
-        VerifyBlankZlib(it->second, 0x14DE0u, 0x20u + 11u, 0x20u, "NFSR zlib block");
-    }
-
-    // Exercise small unaligned reads (VirtualRomFs readahead path) as well as full header reads.
-    RomFsHeader hdr{};
-    Check(ReadAll(*fs, 0, &hdr, sizeof(hdr)), "read header for readahead check");
-    uint8_t magic[4]{};
-    Check(fs->Read(hdr.file_partition_ofs, magic, 4u) == 4u, "small read at file start");
-    Check(std::memcmp(magic, "NFTR", 4u) == 0, "small read returns NFTR");
 }
 
 void TestWordFilterAndFallbackArchives() {
@@ -208,8 +224,8 @@ void TestWordFilterAndFallbackArchives() {
               "word filter v2 expected filenames present");
     }
 
-    auto unknown_nx2 = mariachii::loader::SynthesizeSystemArchive(0x0400000000000849ull);
-    Check(unknown_nx2 != nullptr && unknown_nx2->IsMounted(), "unknown 0x04...0849 returns empty mounted RomFS");
+    auto unknown_nx2 = mariachii::loader::SynthesizeSystemArchive(0x04000000000008FEull);
+    Check(unknown_nx2 != nullptr && unknown_nx2->IsMounted(), "unknown 0x04...08FE returns empty mounted RomFS");
     if (unknown_nx2) {
         Check(unknown_nx2->FileCount() == 0u, "empty RomFS file count is 0");
         std::map<std::string, std::vector<uint8_t>> files;
@@ -284,6 +300,18 @@ void TestDualStreamAudioMix() {
     Check(ao.AuxBufferedFrames() == 0u, "ClearAux resets aux ring");
     Check(ao.BufferedFrames() == 2u, "ClearAux preserves main ring");
 
+    ao.SetPlayback(0);
+    ao.MenuSound(aux_sat, 2u);
+    Check(ao.PopMixedGrain(out_sat, 2) == 2 && out_sat[0] == 20000 && out_sat[2] == 500,
+          "Sol sounds use a separate channel");
+    Check(ao.PopMixedGrain(out_sat, 2) == 0 && ao.BufferedFrames() == 2, "pause preserves guest audio");
+    ao.SetPlayback(1);
+    Check(ao.PopMixedGrain(out_sat, 1) == 1 && out_sat[0] == 25000, "resume keeps next guest sample");
+    ao.PushStereoS16(main_sat, 2u);
+    ao.PushAuxStereoS16(aux_sat, 2u);
+    ao.SetPlayback(3);
+    Check(ao.PopMixedGrain(out_sat, 1) == 1 && !out_sat[0] && !out_sat[1] &&
+          !ao.BufferedFrames() && !ao.AuxBufferedFrames(), "accelerated audio advances silently");
     ao.Shutdown();
 }
 

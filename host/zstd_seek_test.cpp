@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
+#include "loader/nso_loader.h"
 #include "loader/nup_archive.h"
+#include "loader/zbic_decompress.h"
 #include "loader/zstd_seek.h"
 
 #include <zstd.h>
@@ -328,7 +330,7 @@ void TestNupSingleflightAndPrewarmAlignment() {
     CHECK(nup.Open(nup_path, cache_dir));
     CHECK(nup.PrewarmLargeZstd());
     struct stat st{};
-    CHECK(::stat(zidx_expected, &st) == 0 && st.st_size >= 64);
+    CHECK(::stat(zidx_expected, &st) != 0); // RAM-first: zero disk writes during boot/gameplay.
 
     const uint32_t pw_idx = nup.FindChildFile(nup.Selected().base_romfs_dir, "mid_archive.bin");
     CHECK(pw_idx != UINT32_MAX);
@@ -338,6 +340,7 @@ void TestNupSingleflightAndPrewarmAlignment() {
     CHECK(std::memcmp(sample.data(), pw_plain.data() + sample_off, sample.size()) == 0);
 
     nup.Close();
+    CHECK(::stat(zidx_expected, &st) == 0 && st.st_size >= 64); // Persisted on Close().
     ::unlink(zidx_expected);
     ::rmdir(cache_dir);
     ::unlink(nup_path);
@@ -426,12 +429,298 @@ void TestZstdSeekV2CompressedAndSharedLru() {
     ::unlink(src_path);
 }
 
+void TestZstdSeekTitleBudgetAndFastSingleCp() {
+    std::printf("[zstd_seek_test] per-title stride budget + exact single-frame fast path...\n");
+    using mariachii::loader::ZstdSeekIndex;
+
+    // 1. Single-archive defaults preserve tight strides and honor the 256 MiB per-archive cap.
+    const uint64_t s_small = ZstdSeekIndex::ComputeAdaptiveStride(
+        26ull << 20, 1ull << 20, ZstdSeekIndex::kDefaultTargetIndexBytes);
+    CHECK(s_small == (2ull << 20));
+
+    const uint64_t raw_5g = 5ull << 30;
+    const uint64_t win_2m = 2ull << 20;
+    const uint64_t s_5g = ZstdSeekIndex::ComputeAdaptiveStride(
+        raw_5g, win_2m, ZstdSeekIndex::kDefaultTargetIndexBytes);
+    const uint64_t cps_5g = (raw_5g - 1ull) / s_5g;
+    CHECK(cps_5g * win_2m <= ZstdSeekIndex::kDefaultTargetIndexBytes);
+
+    // 2. Multi-hundred-archive title (~9 GiB across 151 medium archives, 2 MiB window):
+    // proportional share of kTitleTargetIndexBytes keeps worst-case total SSD writes well
+    // inside PS5 UFS's fast-write burst while keeping every archive's stride <= 32 MiB.
+    struct Bucket {
+        size_t count;
+        uint64_t size_mib;
+    };
+    const Bucket buckets[] = {
+        {42u, 28u}, {42u, 40u}, {26u, 56u}, {20u, 76u}, {8u, 111u}, {13u, 170u},
+    };
+    uint64_t title_total = 0;
+    for (const auto& b : buckets) {
+        title_total += static_cast<uint64_t>(b.count) * (b.size_mib << 20);
+    }
+    uint64_t worst_total_idx_bytes = 0;
+    uint64_t max_stride_seen = 0;
+    size_t fast_single_cp_files = 0;
+    for (const auto& b : buckets) {
+        const uint64_t fsz = b.size_mib << 20;
+        const unsigned __int128 scaled =
+            (static_cast<unsigned __int128>(ZstdSeekIndex::kTitleTargetIndexBytes) * fsz) / title_total;
+        const uint64_t share = (scaled == 0u) ? 1ull : static_cast<uint64_t>(scaled);
+        const uint64_t budget = std::min<uint64_t>(ZstdSeekIndex::kDefaultTargetIndexBytes, share);
+        const uint64_t stride = ZstdSeekIndex::ComputeAdaptiveStride(fsz, win_2m, budget);
+        max_stride_seen = std::max(max_stride_seen, stride);
+        const uint64_t non_zero_cps = (fsz > 0u) ? ((fsz - 1ull) / stride) : 0u;
+        if (non_zero_cps == 0u) {
+            fast_single_cp_files += b.count;
+        }
+        worst_total_idx_bytes += static_cast<uint64_t>(b.count) * non_zero_cps * win_2m;
+    }
+    CHECK(max_stride_seen <= (32ull << 20));
+    CHECK(worst_total_idx_bytes <= ZstdSeekIndex::kTitleTargetIndexBytes);
+    CHECK(worst_total_idx_bytes < (450ull << 20));
+    CHECK(fast_single_cp_files == 42u);
+
+    // 3. Exact single-frame fast path when proportional budget yields stride >= raw_size:
+    // commits a 1-checkpoint (<256 B) .zidx immediately and serves bit-exact reads across
+    // the entire archive (both immediately and after OpenExisting).
+    const size_t raw_sz = (26u * 1024u * 1024u) + 1234u;
+    const auto plain = MakeSyntheticPayload(raw_sz, 0x13579BDF2468ACE0ull);
+    const auto comp = CompressZstd(plain, 21, 1); // 2 MiB window, exact frameContentSize
+    CHECK(!comp.empty());
+
+    const char* src_path = "/tmp/mariachii_zseek_fast_src.bin";
+    const char* zidx_path = "/tmp/mariachii_zseek_fast.zidx";
+    ::unlink(src_path);
+    ::unlink(zidx_path);
+    {
+        FILE* fp = std::fopen(src_path, "wb");
+        CHECK(fp != nullptr);
+        if (!fp) return;
+        std::fwrite(comp.data(), 1, comp.size(), fp);
+        std::fclose(fp);
+    }
+
+    const int fd = ::open(src_path, O_RDONLY);
+    CHECK(fd >= 0);
+
+    uint64_t probed_win = 0;
+    bool single_exact = false;
+    CHECK(ZstdSeekIndex::ProbeIndexable(fd, 0ull, comp.size(), raw_sz, &probed_win, &single_exact));
+    CHECK(probed_win == win_2m);
+    CHECK(single_exact);
+
+    std::atomic<uint64_t> done_bytes{0};
+    ZstdSeekIndex zidx;
+    CHECK(zidx.BuildAndOpen(zidx_path, "unit_fast_26m.bin", fd, 0ull, comp.size(), raw_sz,
+                            &done_bytes, 0u, 1ull << 20));
+    CHECK(zidx.CheckpointCount() == 1u);
+    CHECK(done_bytes.load() == raw_sz);
+
+    struct stat st{};
+    CHECK(::stat(zidx_path, &st) == 0 && st.st_size > 0 && st.st_size < 256);
+
+    const uint64_t test_offs[] = {
+        0ull,
+        (3u * 1024u * 1024u) + 77u,
+        (17u * 1024u * 1024u) + 4093u,
+        raw_sz - 4096u,
+        (9u * 1024u * 1024u) + 13u, // backward seek
+    };
+    std::vector<uint8_t> buf(4096u, 0u);
+    for (uint64_t off : test_offs) {
+        CHECK(zidx.ReadRange(off, buf.data(), buf.size()) == buf.size());
+        CHECK(std::memcmp(buf.data(), plain.data() + off, buf.size()) == 0);
+    }
+    zidx.Close();
+
+    // Reopen from disk via OpenExisting and re-verify bit-exact reads.
+    CHECK(zidx.OpenExisting(zidx_path, fd, 0ull, comp.size(), raw_sz));
+    CHECK(zidx.CheckpointCount() == 1u);
+    for (uint64_t off : test_offs) {
+        CHECK(zidx.ReadRange(off, buf.data(), buf.size()) == buf.size());
+        CHECK(std::memcmp(buf.data(), plain.data() + off, buf.size()) == 0);
+    }
+    zidx.Close();
+
+    ::close(fd);
+    ::unlink(zidx_path);
+    ::unlink(src_path);
+}
+
+void TestZbicDecompression() {
+    std::printf("[zstd_seek_test] ZBIC decompression round-trip + error handling...\n");
+    using mariachii::loader::CompressZbicBlock;
+    using mariachii::loader::DecompressZbicBlock;
+    using mariachii::loader::IsZbicFrame;
+    using mariachii::loader::NsoLoader;
+    using mariachii::loader::ZbicCompressBound;
+
+    // 1. Multi-block payload exercising FSE + BIC normalized count tables.
+    const size_t plain_sz = (256u * 1024u) + 777u;
+    const auto plain = MakeSyntheticPayload(plain_sz, 0x9E3779B97F4A7C15ull);
+    std::vector<uint8_t> zbic_comp(ZbicCompressBound(plain_sz), 0u);
+    size_t comp_sz = 0;
+    CHECK(CompressZbicBlock(plain.data(), plain.size(), zbic_comp.data(), zbic_comp.size(), &comp_sz, 3));
+    CHECK(comp_sz >= 4u && comp_sz <= zbic_comp.size());
+    zbic_comp.resize(comp_sz);
+
+    CHECK(IsZbicFrame(zbic_comp.data(), zbic_comp.size()));
+    CHECK(zbic_comp[0] == 'Z' && zbic_comp[1] == 'B' && zbic_comp[2] == 'I' && zbic_comp[3] == 'C');
+
+    std::vector<uint8_t> out(plain_sz, 0u);
+    CHECK(DecompressZbicBlock(zbic_comp.data(), zbic_comp.size(), out.data(), out.size()));
+    CHECK(std::memcmp(out.data(), plain.data(), plain_sz) == 0);
+
+    std::fill(out.begin(), out.end(), 0u);
+    CHECK(NsoLoader::DecompressZbicBlock(zbic_comp.data(), zbic_comp.size(), out.data(), out.size()));
+    CHECK(std::memcmp(out.data(), plain.data(), plain_sz) == 0);
+
+    // 2. Small payload round-trip.
+    const uint8_t small_plain[] = "Clean-room ZBIC NSO0 segment verification payload!";
+    std::vector<uint8_t> small_comp(ZbicCompressBound(sizeof(small_plain)), 0u);
+    size_t small_csz = 0;
+    CHECK(CompressZbicBlock(small_plain, sizeof(small_plain), small_comp.data(), small_comp.size(), &small_csz, 1));
+    small_comp.resize(small_csz);
+    CHECK(IsZbicFrame(small_comp.data(), small_comp.size()));
+    uint8_t small_out[sizeof(small_plain)]{};
+    CHECK(DecompressZbicBlock(small_comp.data(), small_comp.size(), small_out, sizeof(small_out)));
+    CHECK(std::memcmp(small_out, small_plain, sizeof(small_plain)) == 0);
+
+    // 3. Reject standard Zstd frame magic (0xFD2FB528) and arbitrary bad magics.
+    const auto std_zstd = CompressZstd(plain, 20, 3);
+    CHECK(!std_zstd.empty());
+    CHECK(!IsZbicFrame(std_zstd.data(), std_zstd.size()));
+    CHECK(!DecompressZbicBlock(std_zstd.data(), std_zstd.size(), out.data(), out.size()));
+    CHECK(!NsoLoader::DecompressZbicBlock(std_zstd.data(), std_zstd.size(), out.data(), out.size()));
+    const uint8_t bad_magic[16] = {'N', 'S', 'O', '0', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(!IsZbicFrame(bad_magic, sizeof(bad_magic)));
+    CHECK(!DecompressZbicBlock(bad_magic, sizeof(bad_magic), out.data(), 4));
+
+    // 4. Reject truncated inputs.
+    for (size_t trunc : {size_t{0}, size_t{3}, size_t{4}, size_t{8}, zbic_comp.size() - 1u}) {
+        CHECK(!DecompressZbicBlock(zbic_comp.data(), trunc, out.data(), out.size()));
+    }
+
+    // 5. Reject corrupted header and corrupted compressed bitstream.
+    {
+        std::vector<uint8_t> corrupt_hdr = zbic_comp;
+        corrupt_hdr[4] ^= 0xFFu;
+        CHECK(!DecompressZbicBlock(corrupt_hdr.data(), corrupt_hdr.size(), out.data(), out.size()));
+
+        std::vector<uint8_t> fse_plain(65536u);
+        for (size_t i = 0; i < fse_plain.size(); ++i) {
+            fse_plain[i] = static_cast<uint8_t>(((i * 7u) ^ (i >> 4)) & 0x3Fu);
+        }
+        std::vector<uint8_t> fse_comp(ZbicCompressBound(fse_plain.size()), 0u);
+        size_t fse_csz = 0;
+        CHECK(CompressZbicBlock(fse_plain.data(), fse_plain.size(), fse_comp.data(), fse_comp.size(), &fse_csz, 3));
+        fse_comp.resize(fse_csz);
+        std::vector<uint8_t> fse_out(fse_plain.size(), 0u);
+        CHECK(DecompressZbicBlock(fse_comp.data(), fse_comp.size(), fse_out.data(), fse_out.size()));
+        CHECK(std::memcmp(fse_out.data(), fse_plain.data(), fse_plain.size()) == 0);
+
+        std::vector<uint8_t> corrupt_body = fse_comp;
+        corrupt_body[8] ^= 0xFFu;
+        corrupt_body[corrupt_body.size() / 2u] ^= 0xFFu;
+        CHECK(!DecompressZbicBlock(corrupt_body.data(), corrupt_body.size(), fse_out.data(), fse_out.size()));
+    }
+
+    // 6. Reject oversized/undersized destination mismatches and null/zero arguments.
+    std::vector<uint8_t> oversized(plain_sz + 1u, 0u);
+    CHECK(!DecompressZbicBlock(zbic_comp.data(), zbic_comp.size(), out.data(), plain_sz - 1u));
+    CHECK(!DecompressZbicBlock(zbic_comp.data(), zbic_comp.size(), oversized.data(), oversized.size()));
+    CHECK(!DecompressZbicBlock(nullptr, zbic_comp.size(), out.data(), out.size()));
+    CHECK(!DecompressZbicBlock(zbic_comp.data(), zbic_comp.size(), nullptr, out.size()));
+    CHECK(!DecompressZbicBlock(zbic_comp.data(), zbic_comp.size(), out.data(), 0u));
+}
+
 } // namespace
+
+void TestZstdSeekRamFirstAndLargeStride() {
+    std::printf("[zstd_seek_test] RAM-first BuildInMemory + FlushToDisk + 14.4 GiB stride...\n");
+    using mariachii::loader::ZstdSeekIndex;
+
+    // 1. Large single archive (14.4 GiB, 2 MiB window, 256 MiB budget):
+    // stride must exceed old 64 MiB clamp and keep worst-case index size <= 256 MiB.
+    const uint64_t raw_14g = (144ull << 30) / 10ull;
+    const uint64_t win_2m = 2ull << 20;
+    const uint64_t s_14g = ZstdSeekIndex::ComputeAdaptiveStride(
+        raw_14g, win_2m, ZstdSeekIndex::kDefaultTargetIndexBytes);
+    CHECK(s_14g > (64ull << 20));
+    CHECK(s_14g <= ZstdSeekIndex::kMaxStride);
+    const uint64_t cps_14g = (raw_14g - 1ull) / s_14g;
+    CHECK(cps_14g * (win_2m + 26624ull) <= ZstdSeekIndex::kDefaultTargetIndexBytes);
+
+    // 2. BuildInMemory produces ZERO disk file during build, serves concurrent bit-exact reads,
+    // and round-trips cleanly via FlushToDisk() -> Close() -> OpenExisting().
+    const size_t raw_sz = (28u * 1024u * 1024u) + 777u;
+    const auto plain = MakeSyntheticPayload(raw_sz, 0xCAFEBABE12345678ull);
+    const auto comp = CompressZstd(plain, 20, 1); // 1 MiB window
+    CHECK(!comp.empty());
+
+    char src_path[] = "/tmp/mariachii_zidx_ram_src_XXXXXX";
+    const int sfd = ::mkstemp(src_path);
+    CHECK(sfd >= 0);
+    CHECK(::write(sfd, comp.data(), comp.size()) == static_cast<ssize_t>(comp.size()));
+    char zidx_path[128]{};
+    std::snprintf(zidx_path, sizeof(zidx_path), "%s.zidx", src_path);
+    ::unlink(zidx_path);
+
+    ZstdSeekIndex zidx;
+    std::atomic<uint64_t> done{0u};
+    CHECK(zidx.BuildInMemory(zidx_path, "unit_ram_28m.bin", sfd, 0ull, comp.size(), raw_sz,
+                             &done, 4ull << 20, ZstdSeekIndex::kDefaultTargetIndexBytes));
+    CHECK(zidx.IsOpen());
+    CHECK(zidx.HasPendingPersist());
+    CHECK(zidx.RamBytes() > 0u);
+    CHECK(done.load() == raw_sz);
+    struct stat st{};
+    CHECK(::stat(zidx_path, &st) != 0); // Must NOT write to disk during BuildInMemory!
+
+    std::atomic<int> errs{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([&, t]() {
+            std::vector<uint8_t> buf(32768u);
+            for (int i = 0; i < 16; ++i) {
+                const uint64_t off = (static_cast<uint64_t>(t * 17 + i * 29) * 524288ull) % (raw_sz - buf.size());
+                const size_t got = zidx.ReadRange(off, buf.data(), buf.size());
+                if (got != buf.size() || std::memcmp(buf.data(), plain.data() + off, buf.size()) != 0) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(errs.load() == 0);
+    CHECK(zidx.CheckpointCacheHits() > 0u);
+
+    CHECK(zidx.FlushToDisk());
+    CHECK(!zidx.HasPendingPersist());
+    CHECK(::stat(zidx_path, &st) == 0 && st.st_size > 0);
+    zidx.Close();
+    CHECK(!zidx.IsOpen());
+
+    CHECK(zidx.OpenExisting(zidx_path, sfd, 0ull, comp.size(), raw_sz));
+    std::vector<uint8_t> verify(65536u);
+    const uint64_t check_off = raw_sz - verify.size() - 123u;
+    CHECK(zidx.ReadRange(check_off, verify.data(), verify.size()) == verify.size());
+    CHECK(std::memcmp(verify.data(), plain.data() + check_off, verify.size()) == 0);
+    zidx.Close();
+
+    ::close(sfd);
+    ::unlink(zidx_path);
+    ::unlink(src_path);
+}
 
 int main() {
     TestZstdSeekAdaptiveStrideAndCheckpointLru();
     TestZstdSeekV2CompressedAndSharedLru();
+    TestZstdSeekTitleBudgetAndFastSingleCp();
+    TestZstdSeekRamFirstAndLargeStride();
     TestNupSingleflightAndPrewarmAlignment();
+    TestZbicDecompression();
     if (g_failures == 0) {
         std::printf("[zstd_seek_test] PASS\n");
         return 0;

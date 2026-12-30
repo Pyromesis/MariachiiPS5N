@@ -1,0 +1,47 @@
+#version 450
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+// SPDX-License-Identifier: GPL-3.0-only
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BufB {
+    uint words[64];
+} buf_b;
+
+layout(std430, set = 0, binding = 1) buffer BufC {
+    uint words[64];
+} buf_c;
+
+layout(push_constant) uniform Sub2Push {
+    uint frame_idx;
+} pc;
+
+uint pack_rgba(uint r, uint g, uint b) {
+    return r | (g << 8u) | (b << 16u) | (0xFFu << 24u);
+}
+
+void main() {
+    uint f1 = pc.frame_idx + 1u;
+    bool sentinel_ok = true;
+    for (uint i = 0u; i < 16u; ++i) {
+        if (buf_c.words[i] != 0xDEADBEEFu) {
+            sentinel_ok = false;
+        }
+    }
+
+    bool b_ok = true;
+    for (uint i = 0u; i < 64u; ++i) {
+        uint expect_b = (f1 << 16u) | ((i * 17u + 3u) & 0xFFFFu);
+        if (buf_b.words[i] != expect_b) {
+            b_ok = false;
+        }
+    }
+
+    buf_c.words[0] = (sentinel_ok && b_ok) ? 0xCAFEBABEu : 0xBAD00001u;
+    buf_c.words[1] = f1;
+    buf_c.words[2] = f1 * 31u + 0x1357u;
+    buf_c.words[3] = (sentinel_ok ? 1u : 0u) | (b_ok ? 2u : 0u);
+    buf_c.words[4] = pack_rgba(228u, 36u, 44u);
+    buf_c.words[5] = pack_rgba(32u, 220u, 64u);
+    buf_c.words[6] = pack_rgba(36u, 84u, 232u);
+    buf_c.words[7] = pack_rgba(236u, 196u, 28u);
+}

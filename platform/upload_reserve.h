@@ -67,17 +67,27 @@ public:
             if (attempt.owner.load(std::memory_order_relaxed) != caller || attempt.bytes != bytes) continue;
             attempt.bytes = 0;
             const size_t n = bytes / kUnit;
-            for (size_t i = 0; i + n <= kPages; ++i) {
+            for (size_t i = 0; i + n <= kPages;) {
+                const uint16_t cur_len = lengths_[i].load(std::memory_order_relaxed);
+                if (cur_len != 0u) {
+                    i += (cur_len < kBusy) ? static_cast<size_t>(cur_len) : 1u;
+                    continue;
+                }
                 const int64_t addr = base + static_cast<int64_t>(i * kUnit);
-                if (addr < lo || addr + static_cast<int64_t>(bytes) > hi || addr % align) continue;
+                if (addr < lo || addr + static_cast<int64_t>(bytes) > hi || addr % align) {
+                    ++i;
+                    continue;
+                }
                 size_t claimed = 0;
                 for (; claimed < n; ++claimed) {
                     uint16_t free = 0;
                     if (!lengths_[i + claimed].compare_exchange_strong(free, kBusy, std::memory_order_acquire)) break;
                 }
                 if (claimed != n) {
+                    const uint16_t fail_len = lengths_[i + claimed].load(std::memory_order_relaxed);
                     GiveBack(i, claimed);
-                    i += claimed; // Skip the occupied page, without waiting on its owner.
+                    // Skip the entire occupied run (or 1 page if transitioning/busy) without waiting on its owner.
+                    i += claimed + ((fail_len > 0u && fail_len < kBusy) ? static_cast<size_t>(fail_len) : 1u);
                     continue;
                 }
                 lengths_[i].store(static_cast<uint16_t>(n), std::memory_order_release);

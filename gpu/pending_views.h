@@ -17,6 +17,8 @@ struct PendingView {
     uint16_t swizzle;
     uint8_t format;
     uint8_t component;
+    uint8_t base_mip = 0u;
+    uint8_t mip_count = 0u;
     bool array;
     VkFormat want_vk_fmt = VK_FORMAT_UNDEFINED;
 };

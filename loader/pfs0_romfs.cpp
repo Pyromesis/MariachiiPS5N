@@ -51,6 +51,12 @@ struct RomFsFileMetaRaw {
 };
 static_assert(sizeof(RomFsFileMetaRaw) == 32);
 
+inline bool SafeAlignUp(size_t v, size_t a, size_t* out) {
+    if (v > SIZE_MAX - (a - 1u)) return false;
+    *out = (v + a - 1u) & ~(a - 1u);
+    return true;
+}
+
 inline size_t AlignUp(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
 }
@@ -67,18 +73,24 @@ bool Pfs0Archive::Parse(const uint8_t* data, size_t size) {
     std::memcpy(&hdr, data, sizeof(hdr));
     if (std::memcmp(hdr.magic, "PFS0", 4) != 0 || hdr.file_count > 4096) return false;
 
-    const size_t entries_off = sizeof(Pfs0HeaderRaw);
-    const size_t strtab_off = entries_off + static_cast<size_t>(hdr.file_count) * sizeof(Pfs0EntryRaw);
-    data_offset_ = strtab_off + hdr.string_table_size;
-    if (data_offset_ > size) return false;
+    const uint64_t entries_off = sizeof(Pfs0HeaderRaw);
+    const uint64_t entries_bytes = static_cast<uint64_t>(hdr.file_count) * sizeof(Pfs0EntryRaw);
+    const uint64_t strtab_off = entries_off + entries_bytes;
+    const uint64_t total_hdr = strtab_off + static_cast<uint64_t>(hdr.string_table_size);
+    if (total_hdr > static_cast<uint64_t>(size)) return false;
+    data_offset_ = static_cast<size_t>(total_hdr);
+    const uint64_t data_area = static_cast<uint64_t>(size - data_offset_);
 
     for (uint32_t i = 0; i < hdr.file_count; ++i) {
         Pfs0EntryRaw er{};
-        std::memcpy(&er, data + entries_off + i * sizeof(Pfs0EntryRaw), sizeof(er));
-        if (er.string_offset >= hdr.string_table_size) return false;
-        if (data_offset_ + er.offset + er.size > size) return false;
+        std::memcpy(&er, data + static_cast<size_t>(entries_off) + i * sizeof(Pfs0EntryRaw), sizeof(er));
+        if (er.string_offset >= hdr.string_table_size ||
+            er.offset > data_area || er.size > data_area - er.offset) {
+            files_.clear();
+            return false;
+        }
 
-        const char* s = reinterpret_cast<const char*>(data + strtab_off + er.string_offset);
+        const char* s = reinterpret_cast<const char*>(data + static_cast<size_t>(strtab_off) + er.string_offset);
         const size_t max_len = hdr.string_table_size - er.string_offset;
         size_t slen = 0;
         while (slen < max_len && s[slen] != '\0') ++slen;
@@ -140,20 +152,32 @@ bool RomFsView::Parse(const uint8_t* data, size_t size) {
     RomFsHeaderRaw hdr{};
     std::memcpy(&hdr, data, sizeof(hdr));
     if (hdr.header_size != sizeof(RomFsHeaderRaw)) return false;
-    if (hdr.file_meta_off + hdr.file_meta_size > size || hdr.file_data_off > size) return false;
+    if (hdr.file_meta_off > size || hdr.file_meta_size > size - hdr.file_meta_off ||
+        hdr.file_data_off > size) {
+        return false;
+    }
     file_data_offset_ = hdr.file_data_off;
+    const uint64_t data_area = static_cast<uint64_t>(size) - file_data_offset_;
 
     size_t pos = 0;
     while (pos + sizeof(RomFsFileMetaRaw) <= hdr.file_meta_size) {
         RomFsFileMetaRaw fm{};
         std::memcpy(&fm, data + hdr.file_meta_off + pos, sizeof(fm));
         const size_t name_off = pos + sizeof(RomFsFileMetaRaw);
-        if (name_off + fm.name_size > hdr.file_meta_size) break;
-        if (file_data_offset_ + fm.data_offset + fm.data_size > size) break;
+        if (fm.name_size > hdr.file_meta_size - name_off ||
+            fm.data_offset > data_area || fm.data_size > data_area - fm.data_offset) {
+            files_.clear();
+            return false;
+        }
 
         std::string name(reinterpret_cast<const char*>(data + hdr.file_meta_off + name_off), fm.name_size);
         files_.push_back({std::move(name), fm.data_offset, fm.data_size});
-        pos = AlignUp(name_off + fm.name_size, 4);
+        size_t next_pos = 0;
+        if (!SafeAlignUp(name_off + static_cast<size_t>(fm.name_size), 4u, &next_pos)) {
+            files_.clear();
+            return false;
+        }
+        pos = next_pos;
     }
     return !files_.empty();
 }

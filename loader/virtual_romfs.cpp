@@ -85,6 +85,12 @@ uint64_t AlignUp(uint64_t v, uint64_t a) {
     return (v + a - 1) & ~(a - 1);
 }
 
+bool SafeAlignUp64(uint64_t v, uint64_t a, uint64_t* out) {
+    if (v > UINT64_MAX - (a - 1ull)) return false;
+    *out = (v + a - 1ull) & ~(a - 1ull);
+    return true;
+}
+
 struct DirNode {
     std::string name;
     uint32_t parent_idx = 0;
@@ -223,6 +229,7 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
 
     const uint64_t t0 = platform::NowNs();
 
+#ifndef MARIACHII_HOST_BUILD
     // Fast path: load cached RomFS index from PS5 SSD (/data/mariachii/romfs_cache_<dirhash>.idx)
     constexpr uint32_t kCacheMagic = 0x58444952u; // "RIDX"
     // One index per RomFS directory so switching titles does not rebuild/overwrite another title's index.
@@ -261,12 +268,16 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
                             std::memcpy(&d_cnt, p, 8); p += 8;
                             std::memcpy(&m_sz, p, 8); p += 8;
                             std::memcpy(&s_cnt, p, 8); p += 8;
-                            if (p + m_sz <= end) {
+                            if (m_ofs >= kFilePartitionOfs && m_ofs <= t_sz &&
+                                m_sz == t_sz - m_ofs &&
+                                m_sz <= static_cast<uint64_t>(end - p) &&
+                                s_cnt <= (static_cast<uint64_t>(end - p) - m_sz) / 20ull) {
                                 metadata_.assign(p, p + m_sz);
                                 p += m_sz;
                                 spans_.reserve(static_cast<size_t>(s_cnt));
                                 host_paths_.reserve(static_cast<size_t>(s_cnt));
                                 bool ok = true;
+                                const uint64_t part_size = m_ofs - kFilePartitionOfs;
                                 for (uint64_t i = 0; i < s_cnt; ++i) {
                                     if (p + 20 > end) { ok = false; break; }
                                     FileSpan sp{};
@@ -274,7 +285,12 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
                                     std::memcpy(&sp.romfs_offset, p, 8); p += 8;
                                     std::memcpy(&sp.size, p, 8); p += 8;
                                     std::memcpy(&plen, p, 4); p += 4;
-                                    if (p + plen > end) { ok = false; break; }
+                                    if (p + plen > end ||
+                                        sp.romfs_offset > part_size ||
+                                        sp.size > part_size - sp.romfs_offset) {
+                                        ok = false;
+                                        break;
+                                    }
                                     sp.host_path_idx = static_cast<uint32_t>(host_paths_.size());
                                     host_paths_.emplace_back(reinterpret_cast<const char*>(p), plen);
                                     p += plen;
@@ -301,6 +317,7 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
         }
     }
 
+#endif
     std::vector<DirNode> dirs;
     std::vector<FileNode> files;
     dirs.reserve(1024);
@@ -329,7 +346,10 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
     for (auto& fn : files) {
         fn.entry_ofs = file_table_size;
         file_table_size += static_cast<uint32_t>(sizeof(RomFsFileEntry) + AlignUp(fn.name.size(), 4));
-        cur_data_ofs = AlignUp(cur_data_ofs, 16);
+        if (!SafeAlignUp64(cur_data_ofs, 16ull, &cur_data_ofs) || fn.size > UINT64_MAX - cur_data_ofs) {
+            Unmount();
+            return false;
+        }
         fn.data_ofs = cur_data_ofs;
         const uint32_t hp_idx = static_cast<uint32_t>(host_paths_.size());
         host_paths_.push_back(std::move(fn.host_path));
@@ -425,6 +445,7 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
                   static_cast<double>(cur_data_ofs) / (1024.0 * 1024.0 * 1024.0),
                   static_cast<double>(meta_total) / (1024.0 * 1024.0));
 
+#ifndef MARIACHII_HOST_BUILD
     // Persist index cache to /data/mariachii/romfs_cache_<dirhash>.idx for instant subsequent boots
     mkdir("/data/mariachii", 0777);
     const int ofd = open(cache_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
@@ -466,6 +487,7 @@ bool VirtualRomFs::MountDirectory(const char* romfs_dir) {
         close(ofd);
         platform::Log("romfs: saved index cache (%zu MiB) to %s", out.size() / (1024 * 1024), cache_path);
     }
+#endif
     return true;
 }
 
@@ -500,7 +522,7 @@ bool VirtualRomFs::MountNupLayers(const NupArchive* nup, const std::vector<uint3
     dirs.push_back(std::move(root));
 
     // Recursively build sorted directory tree from NUP (supporting optional base+overlay merge
-    // and Lichii-compatible damaged-.zs stand-in substitution).
+    // and damaged-.zs stand-in substitution).
     ZSTD_DCtx* probe_dctx = ZSTD_createDCtx();
     size_t standin_count = 0;
     auto ends_with = [](std::string_view s, const char* suf, size_t suf_len) -> bool {
@@ -634,7 +656,10 @@ bool VirtualRomFs::MountNupLayers(const NupArchive* nup, const std::vector<uint3
     for (auto& fn : files) {
         fn.entry_ofs = file_table_size;
         file_table_size += static_cast<uint32_t>(sizeof(RomFsFileEntry) + AlignUp(fn.name.size(), 4));
-        cur_data_ofs = AlignUp(cur_data_ofs, 16);
+        if (!SafeAlignUp64(cur_data_ofs, 16ull, &cur_data_ofs) || fn.size > UINT64_MAX - cur_data_ofs) {
+            Unmount();
+            return false;
+        }
         fn.data_ofs = cur_data_ofs;
         spans_.push_back({fn.data_ofs, fn.size, fn.nup_file_idx, UINT32_MAX});
         cur_data_ofs += fn.size;
@@ -843,7 +868,10 @@ bool VirtualRomFs::MountMemoryFiles(const std::vector<std::pair<std::string, std
     for (auto& fn : mfiles) {
         fn.entry_ofs = file_table_size;
         file_table_size += static_cast<uint32_t>(sizeof(RomFsFileEntry) + AlignUp(fn.name.size(), 4));
-        cur_data_ofs = AlignUp(cur_data_ofs, 16);
+        if (!SafeAlignUp64(cur_data_ofs, 16ull, &cur_data_ofs) || fn.size > UINT64_MAX - cur_data_ofs) {
+            Unmount();
+            return false;
+        }
         fn.data_ofs = cur_data_ofs;
         spans_.push_back({fn.data_ofs, fn.size, UINT32_MAX, UINT32_MAX, fn.mem_file_idx});
         cur_data_ofs += fn.size;
@@ -1037,6 +1065,7 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
         if (rel >= span_end) {
             auto next = it + 1;
             const uint64_t next_ofs = (next != spans_.end()) ? next->romfs_offset : (metadata_ofs_ - kFilePartitionOfs);
+            if (next_ofs <= rel) return done;
             const size_t n = static_cast<size_t>(std::min<uint64_t>(rem, next_ofs - rel));
             std::memset(dst + done, 0, n);
             done += n;
@@ -1058,24 +1087,23 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
                 continue;
             }
             const size_t fetch = static_cast<size_t>(std::min<uint64_t>(ra_bytes, span_end - rel));
-            if (ra_buf_.size() < fetch) {
-                ra_buf_.resize(fetch);
-            }
+            pthread_mutex_unlock(&ra_mtx_);
+            std::vector<uint8_t> tmp_ra(fetch);
             size_t got_ra = 0;
             if (it->mem_file_idx != UINT32_MAX && it->mem_file_idx < mem_files_.size()) {
                 const auto& mf = mem_files_[it->mem_file_idx];
                 if (file_off < mf.size()) {
                     got_ra = std::min<size_t>(fetch, mf.size() - static_cast<size_t>(file_off));
-                    std::memcpy(ra_buf_.data(), mf.data() + static_cast<size_t>(file_off), got_ra);
+                    std::memcpy(tmp_ra.data(), mf.data() + static_cast<size_t>(file_off), got_ra);
                 }
             } else if (nup_ != nullptr && it->nup_file_idx != UINT32_MAX) {
-                got_ra = nup_->ReadFileRange(it->nup_file_idx, file_off, ra_buf_.data(), fetch);
+                got_ra = nup_->ReadFileRange(it->nup_file_idx, file_off, tmp_ra.data(), fetch);
             } else {
                 size_t lease;
                 const int fd = AcquireFd(static_cast<size_t>(span_idx), &lease);
                 if (fd >= 0) {
                     while (got_ra < fetch) {
-                        const ssize_t r = pread(fd, ra_buf_.data() + got_ra, fetch - got_ra,
+                        const ssize_t r = pread(fd, tmp_ra.data() + got_ra, fetch - got_ra,
                                                 static_cast<off_t>(file_off + got_ra));
                         if (r > 0) {
                             got_ra += static_cast<size_t>(r);
@@ -1088,13 +1116,15 @@ size_t VirtualRomFs::Read(uint64_t offset, uint8_t* dst, size_t size) const {
                     ReleaseFd(fd, lease);
                 }
             }
+            const size_t copy_n = std::min(take, got_ra);
+            if (copy_n > 0u) {
+                std::memcpy(dst + done, tmp_ra.data(), copy_n);
+            }
+            pthread_mutex_lock(&ra_mtx_);
+            ra_buf_.swap(tmp_ra);
             ra_file_idx_ = span_idx;
             ra_file_off_ = file_off;
             ra_len_ = got_ra;
-            const size_t copy_n = std::min(take, got_ra);
-            if (copy_n > 0u) {
-                std::memcpy(dst + done, ra_buf_.data(), copy_n);
-            }
             pthread_mutex_unlock(&ra_mtx_);
             hot::GlobalHotConfig().RecordFsReadahead(false);
             if (copy_n != take) return done + copy_n;

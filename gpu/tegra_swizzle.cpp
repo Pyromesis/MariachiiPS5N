@@ -721,7 +721,7 @@ void ComputeTegraMipLayout(uint32_t width, uint32_t height, uint32_t depth,
         if (tile_width_spacing > 0u) {
             *out_layer_stride = AlignUpLog2Sz(offset, 9u + tile_width_spacing + bh_shift0 + bd_shift0);
         } else {
-            // Exact Lichii AlignLayerSize (util.cpp:309): aligned_height is in TEXELS (AlignUp(height, tile_h))!
+            // Tegra AlignLayerSize: aligned_height is in TEXELS (AlignUp(height, tile_h))!
             const uint32_t aligned_h = AlignUpU32(height, tile_h);
             uint32_t bh = bh_shift0;
             uint32_t bd = bd_shift0;

@@ -83,6 +83,8 @@ typedef struct {
     VkDescriptorSet ds[MAX_SCENE_TEX];
     VkDescriptorSet ui_ds;
     GpuTex ui_tex;
+    uint32_t checkpoint_frame;
+    bool pause_marker;
 
     VkBuffer stage_buf;
     VkDeviceMemory stage_mem;
@@ -759,11 +761,13 @@ static void render_3d_scene_frame(App *a, uint32_t tex_cnt, float r, float g, fl
 
     const VkClearValue clr = {{{0.0f, 0.0f, 0.0f, 1.0f}}};
     // 8 offscreen passes x 32 draws = 256 draws (+ 1 swapchain pass/draw = 9 passes, 257 draws)
+    const bool seed = a->checkpoint_frame == 2u;
+    const bool sample = a->checkpoint_frame > 2u;
     for (uint32_t p = 0; p < 8; ++p) {
         const VkRenderPassBeginInfo rpbi = {
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
             .renderPass = a->mini_rp,
-            .framebuffer = a->mini_fb[p & 1u],
+            .framebuffer = a->mini_fb[sample ? 1u : (p & 1u)],
             .renderArea = {{0, 0}, {MINI_RT_DIM, MINI_RT_DIM}},
             .clearValueCount = 1,
             .pClearValues = &clr,
@@ -775,14 +779,32 @@ static void render_3d_scene_frame(App *a, uint32_t tex_cnt, float r, float g, fl
             vkCmdBindDescriptorSets(a->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, a->pl, 0, 1,
                                     &a->ds[ti], 0, NULL);
             const float pc[4] = {r, g, b, 0.0f};
+            const float sentinel[4] = {128.0f / 255.0f, 1.f, 1.f, 1.f};
             vkCmdPushConstants(a->cmd, a->pl,
                                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16,
-                               pc);
+                               seed && p == 6u ? sentinel : pc);
             vkCmdDraw(a->cmd, 3, 1, 0, 0);
         }
         vkCmdEndRenderPass(a->cmd);
     }
 
+    if (seed) {
+        // The four later frames sample this exact render target. Losing the
+        // pre-checkpoint write changes the red channel after the restart.
+        const VkImageMemoryBarrier history = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = a->mini_rt[0].img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        vkCmdPipelineBarrier(a->cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &history);
+    }
     const VkRenderPassBeginInfo sw_rpbi = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
         .renderPass = a->swap_rp,
@@ -794,11 +816,27 @@ static void render_3d_scene_frame(App *a, uint32_t tex_cnt, float r, float g, fl
     vkCmdBeginRenderPass(a->cmd, &sw_rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(a->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, a->swap_pipe);
     vkCmdBindDescriptorSets(a->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, a->pl, 0, 1,
-                            &a->ds[active_cnt - 1u], 0, NULL);
+                            &a->ds[sample ? 1u : active_cnt - 1u], 0, NULL);
     const float pc_full[4] = {r, g, b, 1.0f};
     vkCmdPushConstants(a->cmd, a->pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                        16, pc_full);
     vkCmdDraw(a->cmd, 3, 1, 0, 0);
+    if (a->pause_marker) {
+        // Light and dark edges exercise the menu fade against both extremes.
+        const uint32_t strip = a->swap_ext.width / 4;
+        for (uint32_t i = 0; i < 2; ++i) {
+            const float v = i ? 1.0f : 0.0f;
+            const VkClearAttachment clear = {
+                .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                .clearValue.color.float32 = {v, v, v, 1.0f},
+            };
+            const VkClearRect rect = {
+                .rect = {{i ? (int32_t)(a->swap_ext.width - strip) : 0, 0}, {strip, a->swap_ext.height}},
+                .layerCount = 1,
+            };
+            vkCmdClearAttachments(a->cmd, 1, &clear, 1, &rect);
+        }
+    }
     vkCmdEndRenderPass(a->cmd);
 
     check_vk(vkEndCommandBuffer(a->cmd), "vkEndCommandBuffer");
@@ -985,13 +1023,78 @@ static int page_probe(void) {
     return fclose(fp) != 0;
 }
 
+// Exercise HID through libounce itself. Never let a physical menu press
+// stand in for the three selected directions and guest A.
+static bool frame_inputs_match(PadState *pad, bool active) {
+    padUpdate(pad);
+    const HidAnalogStickState ls = padGetStickPos(pad, 0);
+    const HidAnalogStickState rs = padGetStickPos(pad, 1);
+    const uint32_t expected = active ? (1u << 14) | 1u : 0u;
+    const int32_t x = active ? 32767 : 0;
+    return (padGetButtons(pad) & 0xffffu) == expected &&
+           ls.x == x && rs.x == x && ls.y == 0 && rs.y == 0;
+}
+
+// Opposite-polarity stereo triangles mark guest sound, including through
+// the device mute. There is no music or captured game data in this test.
+static bool frame_sound(unsigned ordinal) {
+    static _Alignas(4096) int16_t pcm[60][2048];
+    static AudioOutBuffer packets[60];
+    if (ordinal == 0 && (R_FAILED(audoutInitialize()) || R_FAILED(audoutStartAudioOut()))) return false;
+    for (unsigned i = 0; i < 800; ++i) {
+        const int p = (int)(i % 100u);
+        const int16_t s = (int16_t)((p < 50 ? p - 25 : 75 - p) * 128);
+        pcm[ordinal][2*i] = s;
+        pcm[ordinal][2*i+1] = (int16_t)-s;
+    }
+    // Headless rendering can outrun real-time audio. Use guest buffer
+    // completions to pace the producer, retaining at most three packets.
+    static unsigned released = 0;
+    for (unsigned attempt = 0; ordinal - released >= 3u; ++attempt) {
+        AudioOutBuffer *done = NULL;
+        u32 count = 0;
+        if (attempt >= 500 || R_FAILED(audoutGetReleasedAudioOutBuffer(&done, &count))) return false;
+        if (!count) {
+            svcSleepThread(1000000ULL);
+        } else {
+            if (count != 1 || done != &packets[released]) return false;
+            ++released;
+        }
+    }
+    packets[ordinal].buffer = pcm[ordinal];
+    packets[ordinal].buffer_size = sizeof(pcm[ordinal]);
+    packets[ordinal].data_size = 800u * 2u * sizeof(int16_t);
+    return R_SUCCEEDED(audoutAppendAudioOutBuffer(&packets[ordinal]));
+}
+
 int main(int argc, char *argv[]) {
     bool ctest_mode = false;
+    bool report_frames = false, sol_frames = false, menu_frames = false;
+    bool menu_hitch = false, menu_stall = false, menu_fast = false;
+    bool menu_audio = false, menu_controls = false, menu_step = false;
     bool ui_load_mode = false;
     bool heavy_frag_mode = false;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--page-probe") == 0) {
             return page_probe();
+        } else if (strcmp(argv[i], "--report-frames") == 0) {
+            report_frames = true;
+        } else if (strcmp(argv[i], "--menu-audio") == 0) {
+            report_frames = menu_frames = menu_audio = menu_controls = true;
+        } else if (strcmp(argv[i], "--menu-step") == 0) {
+            report_frames = menu_frames = menu_controls = menu_step = true;
+        } else if (strcmp(argv[i], "--menu-controls") == 0) {
+            report_frames = menu_frames = menu_controls = true;
+        } else if (strcmp(argv[i], "--menu-frames") == 0) {
+            report_frames = menu_frames = true;
+        } else if (strcmp(argv[i], "--menu-hitch") == 0) {
+            report_frames = menu_frames = menu_hitch = true;
+        } else if (strcmp(argv[i], "--menu-stall") == 0) {
+            report_frames = menu_frames = menu_stall = true;
+        } else if (strcmp(argv[i], "--menu-quick") == 0) {
+            report_frames = menu_frames = menu_fast = true;
+        } else if (strcmp(argv[i], "--sol-frames") == 0) {
+            report_frames = sol_frames = true;
         } else if (strcmp(argv[i], "--ctest") == 0) {
             ctest_mode = true;
         } else if (strcmp(argv[i], "--ui-load") == 0) {
@@ -1008,6 +1111,69 @@ int main(int argc, char *argv[]) {
     App app;
     memset(&app, 0, sizeof(app));
     init_app(&app);
+
+    if (report_frames) {
+        // Alternating luma exposes phase errors. A unique green component
+        // identifies the exact guest frame even after a two-frame shift.
+        app.ds[0] = app.ui_ds;
+        if (sol_frames) {
+            const VkDescriptorImageInfo image = {
+                .sampler = app.sampler,
+                .imageView = app.mini_rt[0].view,
+                .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            };
+            const VkWriteDescriptorSet write = {
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = app.ds[1],
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                .pImageInfo = &image,
+            };
+            vkUpdateDescriptorSets(app.dev, 1, &write, 0, NULL);
+        }
+        if (menu_frames) {
+            if (menu_hitch) {
+                // A real producer-side delay between two ordinary presents.
+                render_3d_scene_frame(&app, 1, 0.3f, 0.2f, 0.3f);
+                svcSleepThread(180000000ULL);
+                render_3d_scene_frame(&app, 1, 0.4f, 0.2f, 0.4f);
+                svcSleepThread(30000000ULL);
+            }
+            // A distinct pause target. The six diagnostic frames must begin
+            // after resuming and carry their original, nonzero-based IDs.
+            app.pause_marker = true;
+            render_3d_scene_frame(&app, 1, 108.0f / 255, 94.0f / 255, 108.0f / 255);
+            app.pause_marker = false;
+            svcSleepThread(menu_stall ? 2500000000ULL : menu_audio ? 80000000ULL :
+                           menu_fast ? 180000000ULL : 550000000ULL);
+        }
+        const uint32_t picture_count = menu_audio ? 60u : menu_step ? 1u : 6u;
+        for (uint32_t f = 0; f < picture_count && appletMainLoop(); ++f) {
+            if (menu_controls && !frame_inputs_match(&pad, true)) {
+                printf("menu inputs did not match at frame %u\n", f);
+                return 1;
+            }
+            if (menu_audio && !frame_sound(f)) return 2;
+            app.checkpoint_frame = sol_frames ? f + 1 : 0;
+            const float value = (f & 1u ? 224.0f : 32.0f) / 255.0f;
+            render_3d_scene_frame(&app, 1, value, (17.0f + 31.0f * f) / 255.0f, value);
+            // Leave the same quiescent intervals at A and B in every run.
+            if (sol_frames && (f == 1u || f == 3u)) svcSleepThread(350000000ULL);
+        }
+        if (menu_controls) {
+            // This extra picture must happen only after an explicit Resume.
+            svcSleepThread(35000000ULL);
+            if (!frame_inputs_match(&pad, false)) return 3;
+            render_3d_scene_frame(&app, 1, 0.2f, 0.1f, 0.2f);
+        }
+        if (menu_audio) {
+            audoutStopAudioOut();
+            audoutExit();
+        }
+        shutdown_app(&app);
+        return 0;
+    }
 
     uint8_t *frag_raw = NULL;
     uint8_t *frag_heap = NULL;

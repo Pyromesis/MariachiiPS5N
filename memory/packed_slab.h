@@ -19,11 +19,13 @@ public:
     static constexpr uint32_t kChunk = 1024;
     static constexpr uint32_t kMetadata = 8u << 10;
     static constexpr uint32_t kCapacity = (kBytes - kMetadata) / kChunk;
+    static constexpr size_t kGroupUnits = 256;
 
     void Init(uint8_t* base) {
         *this = {};
         base_ = base;
         links_ = ::new (base) Table;
+        std::memset(links_->groups, 0, sizeof(links_->groups));
         for (uint16_t i = 0; i < kCapacity; ++i)
             links_->entries[i] = {static_cast<uint16_t>(i + 1), kFree};
         links_->entries[kCapacity - 1].next = kEnd;
@@ -36,7 +38,15 @@ public:
     uint32_t Fragmented() const { return fragmented_; }
     bool Empty() const { return free_ == kCapacity; }
 
-    uint8_t* Store(const uint8_t* src, uint32_t size) {
+    // The packer can skip whole runs of unrelated units during compaction.
+    // Collisions and released entries only cause extra scans. Never clear
+    // a bit while another payload in this slab could share it.
+    bool MayContain(size_t unit) const {
+        const auto group = Group(unit);
+        return links_ && (links_->groups[group >> 3] & (1u << (group & 7)));
+    }
+
+    uint8_t* Store(const uint8_t* src, uint32_t size, size_t unit = SIZE_MAX) {
         if (!src || !size || size > kMaxPayload || size > FreeBytes()) return nullptr;
         const auto n = Chunks(size);
         Chain chain;
@@ -52,6 +62,12 @@ public:
         head_ = next;
         free_ -= n;
         payload_ += size;
+        if (unit == SIZE_MAX) {
+            std::memset(links_->groups, 0xff, sizeof(links_->groups));
+        } else {
+            const auto group = Group(unit);
+            links_->groups[group >> 3] |= static_cast<uint8_t>(1u << (group & 7));
+        }
         links_->entries[first].owner = static_cast<uint16_t>(size);
         for (uint32_t i = 1; i < n; ++i)
             links_->entries[chain[i]].owner = kMember | first;
@@ -108,8 +124,10 @@ private:
     static constexpr uint16_t kLinear = 0xfffe, kEnd = 0xffff;
     static_assert(kCapacity < 0xfff && kMaxPayload < kMember);
     struct Entry { uint16_t next, owner; };
-    struct Table { Entry entries[kCapacity]; };
+    // Occupy the otherwise unused 32 bytes at the end of the existing table.
+    struct Table { Entry entries[kCapacity]; uint8_t groups[32]; };
     static_assert(sizeof(Table) <= kMetadata);
+    static constexpr uint8_t Group(size_t unit) { return static_cast<uint8_t>(unit / kGroupUnits); }
     using Chain = uint16_t[kMaxPayload / kChunk];
     static uint32_t Chunks(uint32_t size) { return (size + kChunk - 1) / kChunk; }
     uint8_t* Address(uint16_t i) const { return base_ + kMetadata + i * kChunk; }

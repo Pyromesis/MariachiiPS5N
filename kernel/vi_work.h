@@ -13,6 +13,7 @@ struct FlushedWork {
     uint64_t first = 0, last = 0, draws = 0, passes = 0, computes = 0, macros = 0;
     uint64_t uploads = 0, evictions = 0, reuploads = 0, failures = 0, unsupported = 0, missing = 0;
     uint64_t elapsed_ns = 0;
+    double gpu_busy_ms = 0.0;
     bool contiguous = true;
 
     void Record(uint64_t submission, bool ok) {

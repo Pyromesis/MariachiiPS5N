@@ -3,6 +3,7 @@
 
 """Exercise capture, corruption detection, cold and restored rendering against one present."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,10 +73,19 @@ def main():
             seq_out = path / "seq.png"
             seq_s1 = path / "seq_s1.png"
             nonblack_flag = [] if history else ["--expect-nonblack"]
-            subprocess.run([replay, seq_file, "--seq", *nonblack_flag,
-                            "--expect-reference", "--out", seq_out], check=True)
-            subprocess.run([replay, seq_file, "--seq", "--from-stage1", *nonblack_flag,
-                            "--expect-reference", "--out", seq_s1], check=True)
+            for stage, target in (([], seq_out), (["--from-stage1"], seq_s1)):
+                run = subprocess.run([replay, seq_file, "--seq", *stage, *nonblack_flag,
+                                      "--repeat-live", "3", "--expect-reference", "--out", target],
+                                     text=True, stdout=subprocess.PIPE)
+                print(run.stdout, end="")
+                run.check_returncode()
+                frames = re.findall(r"replay: mseq frame (\d+)/(\d+) f(\d+) ", run.stdout)
+                checks = re.findall(r"replay: repeat_live frame=(\d+) ", run.stdout)
+                count = int(seq_frames)
+                if (len(frames) != 3 * count or frames != frames[:count] * 3 or
+                        [row[:2] for row in frames[:count]] != [(str(i + 1), seq_frames) for i in range(count)] or
+                        checks != list(map(str, range(count, 3 * count))) or f"(runs={3 * count}," not in run.stdout):
+                    sys.exit("Incomplete live sequence replay")
             if history and (seq_out.read_bytes() != live.read_bytes() or seq_s1.read_bytes() != live.read_bytes()):
                 sys.exit(".mseq or .mseq --from-stage1 final frame PNG differs from live PNG")
             bad_seq = path / "bad.mseq"

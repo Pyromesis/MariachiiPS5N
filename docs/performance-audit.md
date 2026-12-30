@@ -1,5 +1,7 @@
 # PS5 Pro gameplay audit · 2026-12-12
 
+> **Historical Snapshot:** This document preserves the dated **2026-12-12** hardware audit measurements and Direct Memory snapshots. For subsequent engineering updates and current resource sizing (such as the `288 MiB` 3-slice demand-sparse `ubo_ring_` and `4,096`-slot `rt_pool_`), see [engineering-progress.md](engineering-progress.md) and [gpu-architecture.md](gpu-architecture.md).
+
 **The two gameplay targets remain open.** The earlier Workload B demonstration selected a lighter mode. To reproduce Main Game, select A and then A for Continue. Confirm the cave and roughly 8,500 draws before timing. For Workload C, use System → Load between the two existing saves. Avoid capture traffic in timed intervals.
 
 ## Follow-up on reproduction and active gameplay

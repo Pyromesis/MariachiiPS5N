@@ -2,325 +2,272 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "video/host1x_video.h"
-#include "platform/ps5/log.h"
 
-#include <deque>
-#include <time.h>
-#include <vector>
-
-#ifndef MARIACHII_HOST_BUILD
-extern "C" {
-int scePthreadSetaffinity(pthread_t thread, uint64_t mask);
-int scePthreadSetprio(pthread_t thread, int prio);
-}
-#endif
+#include <atomic>
+#include <cstring>
+#include <utility>
 
 namespace mariachii::video {
 
-struct Host1xEngine::ChannelWorker {
-    Host1xEngine* engine = nullptr;
-    uint32_t ch_id = 0;
-    Host1xChannelKind kind = Host1xChannelKind::NvDec;
-    uint32_t syncpt_id = 0;
+struct Host1xEngine::Device {
+    struct Batch {
+        std::vector<uint32_t> words;
+        uint64_t ticket, epoch;
+    };
 
-    pthread_t thread{};
-    bool thread_started = false;
-    pthread_mutex_t mtx{};
-    pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-    pthread_cond_t done_cv = PTHREAD_COND_INITIALIZER;
-    std::atomic<bool> stop{false};
-    bool busy = false;
-    std::deque<std::vector<uint32_t>> queue;
+    // Each channel owns its register file and command order. A compositor
+    // blocked on a frame never holds the decoder or the address table lock.
+    struct Channel {
+        Device& bus;
+        Host1xChannelKind kind;
+        uint32_t id, syncpoint;
+        Host1xCdmaParser parser;
+        std::unique_ptr<NvdecUnit> decoder;
+        std::unique_ptr<VicUnit> compositor;
+        std::deque<Batch> todo;
+        uint64_t emitted{}, retired{}, epoch{};
+        size_t queued{};
+        pthread_t thread{};
+        bool running{}, stop{}, stopped_at_wait{};
 
-    Host1xCdmaParser parser;
-    std::unique_ptr<Host1xNvdec> nvdec;
-    std::unique_ptr<Host1xVic> vic;
+        Channel(Device& b, Host1xChannelKind k, uint32_t index, uint32_t sp)
+            : bus(b), kind(k), id(index), syncpoint(sp),
+              parser(k == Host1xChannelKind::Vic ? Host1xClassId::GraphicsVic : Host1xClassId::NvDec) {}
 
-    ChannelWorker(Host1xEngine* eng, uint32_t id, Host1xChannelKind k, uint32_t sp)
-        : engine(eng),
-          ch_id(id),
-          kind(k),
-          syncpt_id(sp),
-          parser(k == Host1xChannelKind::NvDec ? Host1xClassId::NvDec : Host1xClassId::GraphicsVic) {
-        InitPrioInheritMutex(&mtx);
-    }
+        Host1xIovaTable::Access Access() const {
+            return {bus.table, bus.fastmem, epoch};
+        }
+        void Wait(uint32_t index, uint32_t target) {
+            VideoLock lk(bus.mutex);
+            if (index >= bus.values.size()) {
+                stopped_at_wait = true;
+                return;
+            }
+            while (int32_t(bus.values[index] - target) < 0) {
+                if (stop || !bus.online) {
+                    stopped_at_wait = true;
+                    return;
+                }
+                pthread_cond_wait(&bus.progress, &bus.mutex.value);
+            }
+        }
+        void Signal(uint32_t index) {
+            if (index >= bus.values.size()) return;
+            const auto& cb = bus.callbacks;
+            if (cb.on_inc_syncpt) cb.on_inc_syncpt(index, 1, cb.user);
+            VideoLock lk(bus.mutex);
+            ++bus.values[index];
+            pthread_cond_broadcast(&bus.progress);
+        }
+        void Dispatch(uint32_t m, uint32_t a) {
+            const bool vic = parser.CurrentClass() == Host1xClassId::GraphicsVic;
+            if (vic != (kind == Host1xChannelKind::Vic)) {
+                ++bus.faults;
+                return;
+            }
+            if (vic) {
+                if (!compositor) compositor = std::make_unique<VicUnit>();
+                const auto action = compositor->Write(m, a, Access(), bus.frames, bus.callbacks);
+                if (action == VicUnit::Action::Composed) ++bus.delivered;
+                if (action == VicUnit::Action::Rejected) ++bus.faults;
+            } else {
+                if (!decoder) decoder = std::make_unique<NvdecUnit>();
+                if (!decoder->Write(m, a, Access(), id, bus.frames)) ++bus.faults;
+            }
+        }
 
-    ~ChannelWorker() {
-        pthread_cond_destroy(&done_cv);
-        pthread_cond_destroy(&cv);
-        pthread_mutex_destroy(&mtx);
-    }
+        static void* Run(void* user) {
+            auto& ch = *static_cast<Channel*>(user);
+            auto& d = ch.bus;
+            Host1xCdmaParser::Sink sink;
+            sink.ctx = &ch;
+            sink.on_device_method = [](uint32_t m, uint32_t v, void* p) {
+                static_cast<Channel*>(p)->Dispatch(m, v);
+            };
+            sink.on_inc_syncpt = [](uint32_t id, uint32_t, void* p) {
+                static_cast<Channel*>(p)->Signal(id);
+            };
+            sink.on_wait_syncpt = [](uint32_t id, uint32_t v, void* p) {
+                static_cast<Channel*>(p)->Wait(id, v);
+            };
+            sink.keep_running = [](void* p) { return !static_cast<Channel*>(p)->stopped_at_wait; };
+            sink.gather = [](uint32_t addr, void* dst, size_t bytes, void* p) {
+                return static_cast<Channel*>(p)->Access().Read(addr, dst, bytes);
+            };
+            for (;;) {
+                Batch job;
+                {
+                    VideoLock lk(d.mutex);
+                    while (ch.todo.empty() && !ch.stop)
+                        pthread_cond_wait(&d.progress, &d.mutex.value);
+                    if (ch.todo.empty() || !d.online) return nullptr;
+                    job = std::move(ch.todo.front());
+                    ch.queued -= job.words.size();
+                    ch.todo.pop_front();
+                }
+
+                ch.epoch = job.epoch;
+                ch.stopped_at_wait = false;
+                if (!ch.parser.ProcessWords(job.words.data(), job.words.size(), sink)) ++d.faults;
+                {
+                    VideoLock lk(d.mutex);
+                    ch.retired = job.ticket;
+                    pthread_cond_broadcast(&d.progress);
+                    if (ch.stopped_at_wait && ch.stop) return nullptr;
+                }
+            }
+        }
+    };
+
+    VideoMutex mutex;
+    pthread_cond_t progress = PTHREAD_COND_INITIALIZER;
+    uint8_t* fastmem{};
+    Host1xCallbacks callbacks;
+    Syncpoints values{};
+    std::map<uint32_t, std::shared_ptr<Channel>> channels;
+    Host1xIovaTable table;
+    VideoSurfaces frames;
+    std::atomic<uint64_t> delivered{}, faults{};
+    uint32_t next_id = 1;
+    unsigned joining{};
+    bool online{};
+    ~Device() { pthread_cond_destroy(&progress); }
 };
 
-Host1xEngine::Host1xEngine() {
-    InitPrioInheritMutex(&channels_mtx_);
-    InitPrioInheritMutex(&syncpt_mtx_);
-    for (auto& s : syncpt_vals_) {
-        s.store(0u, std::memory_order_relaxed);
-    }
-}
+Host1xEngine::Host1xEngine() : device_(std::make_unique<Device>()) {}
+Host1xEngine::~Host1xEngine() { Shutdown(); }
 
-Host1xEngine::~Host1xEngine() {
+void Host1xEngine::Init(uint8_t* fastmem, const Host1xCallbacks& callbacks) {
     Shutdown();
-    pthread_cond_destroy(&syncpt_cv_);
-    pthread_mutex_destroy(&syncpt_mtx_);
-    pthread_mutex_destroy(&channels_mtx_);
-}
-
-void Host1xEngine::Init(uint8_t* fastmem_base, const Host1xCallbacks& callbacks) {
-    Shutdown();
-    fastmem_base_ = fastmem_base;
-    callbacks_ = callbacks;
-    iova_table_.Reset();
-    frame_queue_.Clear();
-    for (auto& s : syncpt_vals_) {
-        s.store(0u, std::memory_order_relaxed);
-    }
-    nvdec_frames_decoded_.store(0u, std::memory_order_relaxed);
-    vic_frames_written_.store(0u, std::memory_order_relaxed);
+    Device& d = *device_;
+    VideoLock lk(d.mutex);
+    d.callbacks = callbacks;
+    d.fastmem = fastmem;
+    d.delivered = 0;
+    d.faults = 0;
+    d.values.fill(0);
+    d.online = true;
 }
 
 void Host1xEngine::Shutdown() {
-    std::vector<std::shared_ptr<ChannelWorker>> to_stop;
-    pthread_mutex_lock(&channels_mtx_);
-    to_stop.reserve(channels_.size());
-    for (auto& [id, ch] : channels_) {
-        to_stop.push_back(std::move(ch));
+    Device& d = *device_;
+    decltype(d.channels) drained;
+    {
+        VideoLock lk(d.mutex);
+        d.online = false;
+        drained.swap(d.channels);
+        for (auto& entry : drained) entry.second->stop = true;
+        pthread_cond_broadcast(&d.progress);
+        while (d.joining) pthread_cond_wait(&d.progress, &d.mutex.value);
     }
-    channels_.clear();
-    pthread_mutex_unlock(&channels_mtx_);
-
-    // First signal all workers and broadcast syncpt_cv_ before joining any thread,
-    // preventing shutdown deadlocks when a VIC channel is waiting on an NVDEC syncpoint.
-    for (auto& ch : to_stop) {
-        pthread_mutex_lock(&ch->mtx);
-        ch->stop.store(true, std::memory_order_release);
-        ch->queue.clear();
-        pthread_cond_broadcast(&ch->cv);
-        pthread_cond_broadcast(&ch->done_cv);
-        pthread_mutex_unlock(&ch->mtx);
+    for (auto& entry : drained) {
+        if (entry.second->running) pthread_join(entry.second->thread, nullptr);
     }
-    pthread_mutex_lock(&syncpt_mtx_);
-    pthread_cond_broadcast(&syncpt_cv_);
-    pthread_mutex_unlock(&syncpt_mtx_);
-
-    for (auto& ch : to_stop) {
-        if (ch->thread_started) {
-            pthread_join(ch->thread, nullptr);
-            ch->thread_started = false;
-        }
-        ch->nvdec.reset();
-        ch->vic.reset();
-    }
-    frame_queue_.Clear();
+    d.frames.Clear();
+    d.table.Reset();
+    d.callbacks = {};
+    d.fastmem = nullptr;
 }
 
-void Host1xEngine::Reset() {
-    Shutdown();
-    iova_table_.Reset();
-    for (auto& s : syncpt_vals_) {
-        s.store(0u, std::memory_order_relaxed);
-    }
-    nvdec_frames_decoded_.store(0u, std::memory_order_relaxed);
-    vic_frames_written_.store(0u, std::memory_order_relaxed);
+uint32_t Host1xEngine::OpenChannel(Host1xChannelKind kind, uint32_t syncpoint) {
+    Device& d = *device_;
+    VideoLock lk(d.mutex);
+    if (!d.online || d.channels.size() >= 32 || syncpoint >= d.values.size()) return 0;
+    while (d.next_id == 0 || d.channels.contains(d.next_id)) ++d.next_id;
+    const auto id = d.next_id++;
+    d.channels.emplace(id, std::make_shared<Device::Channel>(d, kind, id, syncpoint));
+    return id;
 }
 
-uint32_t Host1xEngine::OpenChannel(Host1xChannelKind kind, uint32_t syncpt_id) {
-    pthread_mutex_lock(&channels_mtx_);
-    const uint32_t ch_id = next_ch_id_++;
-    if (next_ch_id_ == 0u) next_ch_id_ = 1u;
-    auto ch = std::make_shared<ChannelWorker>(this, ch_id, kind, syncpt_id);
-    if (kind == Host1xChannelKind::NvDec) {
-        ch->nvdec = std::make_unique<Host1xNvdec>(ch_id, fastmem_base_, &iova_table_,
-                                                  &frame_queue_, &nvdec_frames_decoded_);
-    } else {
-        ch->vic = std::make_unique<Host1xVic>(ch_id, fastmem_base_, &iova_table_,
-                                              &frame_queue_, callbacks_, &vic_frames_written_);
+void Host1xEngine::CloseChannel(uint32_t id) {
+    Device& d = *device_;
+    std::shared_ptr<Device::Channel> hold;
+    {
+        VideoLock lk(d.mutex);
+        auto it = d.channels.find(id);
+        if (it == d.channels.end()) return;
+        hold = std::move(it->second);
+        d.channels.erase(it);
+        ++d.joining;
+        hold->stop = true;
+        pthread_cond_broadcast(&d.progress);
     }
-    channels_.emplace(ch_id, ch);
-    if (pthread_create(&ch->thread, nullptr, ChannelThreadEntry, ch.get()) == 0) {
-        ch->thread_started = true;
-    } else {
-        platform::Log("host1x: failed to spawn worker thread for ch=%u", ch_id);
-    }
-    pthread_mutex_unlock(&channels_mtx_);
-    return ch_id;
+    if (hold->running) pthread_join(hold->thread, nullptr);
+    d.frames.Release(id);
+    VideoLock lk(d.mutex);
+    --d.joining;
+    pthread_cond_broadcast(&d.progress);
 }
 
-void Host1xEngine::Submit(uint32_t ch_id, const uint32_t* words, size_t word_count) {
-    if (ch_id == 0u || words == nullptr || word_count == 0u) return;
-    std::shared_ptr<ChannelWorker> ch;
-    pthread_mutex_lock(&channels_mtx_);
-    auto it = channels_.find(ch_id);
-    if (it != channels_.end()) {
-        ch = it->second;
+bool Host1xEngine::Submit(uint32_t id, const uint32_t* stream, size_t count) {
+    if (!stream || !count || count > 262144u) return false;
+    Device& d = *device_;
+    Device::Batch job;
+    job.words.resize(count);
+    std::memcpy(job.words.data(), stream, count * sizeof(uint32_t));
+    job.epoch = d.table.Epoch();
+    VideoLock lk(d.mutex);
+    auto it = d.channels.find(id);
+    if (it == d.channels.end() || !d.online) return false;
+    Device::Channel& ch = *it->second;
+    if (ch.todo.size() >= 4096 || ch.queued + count > (1u << 22)) {
+        ++d.faults;
+        return false;
     }
-    pthread_mutex_unlock(&channels_mtx_);
-    if (!ch) return;
-
-    std::vector<uint32_t> copy(words, words + word_count);
-    pthread_mutex_lock(&ch->mtx);
-    if (!ch->stop.load(std::memory_order_acquire)) {
-        ch->queue.push_back(std::move(copy));
-        pthread_cond_signal(&ch->cv);
+    if (!ch.running) {
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 1024u * 1024u);
+        const int rc = pthread_create(&ch.thread, &attr, Device::Channel::Run, &ch);
+        pthread_attr_destroy(&attr);
+        if (rc) { ++d.faults; return false; }
+        ch.running = true;
     }
-    pthread_mutex_unlock(&ch->mtx);
+    job.ticket = ++ch.emitted;
+    ch.queued += count;
+    ch.todo.emplace_back(std::move(job));
+    pthread_cond_broadcast(&d.progress);
+    return true;
 }
 
-void Host1xEngine::CloseChannel(uint32_t ch_id) {
-    if (ch_id == 0u) return;
-    std::shared_ptr<ChannelWorker> ch;
-    pthread_mutex_lock(&channels_mtx_);
-    auto it = channels_.find(ch_id);
-    if (it != channels_.end()) {
-        ch = std::move(it->second);
-        channels_.erase(it);
-    }
-    pthread_mutex_unlock(&channels_mtx_);
-    if (!ch) return;
-
-    pthread_mutex_lock(&ch->mtx);
-    ch->stop.store(true, std::memory_order_release);
-    ch->queue.clear();
-    pthread_cond_broadcast(&ch->cv);
-    pthread_cond_broadcast(&ch->done_cv);
-    pthread_mutex_unlock(&ch->mtx);
-
-    pthread_mutex_lock(&syncpt_mtx_);
-    pthread_cond_broadcast(&syncpt_cv_);
-    pthread_mutex_unlock(&syncpt_mtx_);
-
-    if (ch->thread_started) {
-        pthread_join(ch->thread, nullptr);
-        ch->thread_started = false;
-    }
-    ch->nvdec.reset();
-    ch->vic.reset();
+void Host1xEngine::FlushChannel(uint32_t id) {
+    Device& d = *device_;
+    VideoLock lk(d.mutex);
+    const auto it = d.channels.find(id);
+    if (it == d.channels.end()) return;
+    auto hold = it->second;
+    const auto through = hold->emitted;
+    while (d.online && !hold->stop && hold->retired < through)
+        pthread_cond_wait(&d.progress, &d.mutex.value);
 }
 
-void Host1xEngine::FlushChannel(uint32_t ch_id) {
-    if (ch_id == 0u) return;
-    std::shared_ptr<ChannelWorker> ch;
-    pthread_mutex_lock(&channels_mtx_);
-    auto it = channels_.find(ch_id);
-    if (it != channels_.end()) {
-        ch = it->second;
-    }
-    pthread_mutex_unlock(&channels_mtx_);
-    if (!ch) return;
-
-    pthread_mutex_lock(&ch->mtx);
-    while (!ch->stop.load(std::memory_order_acquire) && (!ch->queue.empty() || ch->busy)) {
-        pthread_cond_wait(&ch->done_cv, &ch->mtx);
-    }
-    pthread_mutex_unlock(&ch->mtx);
+bool Host1xEngine::CaptureIdle(Syncpoints* out) const {
+    Device& d = *device_;
+    VideoLock lk(d.mutex);
+    if (d.joining || d.table.MappedCount()) return false;
+    // Even a retired command may leave parser registers or codec references.
+    // Only unused channels can be recreated by reopening their guest handles.
+    for (const auto& [_, ch] : d.channels)
+        if (ch->emitted) return false;
+    if (out) *out = d.values;
+    return true;
 }
 
-void Host1xEngine::NotifySyncptValue(uint32_t syncpt_id, uint32_t value) {
-    const uint32_t slot = syncpt_id % kMaxSyncpoints;
-    pthread_mutex_lock(&syncpt_mtx_);
-    uint32_t cur = syncpt_vals_[slot].load(std::memory_order_relaxed);
-    if (static_cast<int32_t>(value - cur) > 0) {
-        syncpt_vals_[slot].store(value, std::memory_order_release);
-        pthread_cond_broadcast(&syncpt_cv_);
-    }
-    pthread_mutex_unlock(&syncpt_mtx_);
+bool Host1xEngine::RestoreIdle(const Syncpoints& values) {
+    Device& d = *device_;
+    VideoLock lk(d.mutex);
+    if (!d.channels.empty() || d.joining || d.table.MappedCount()) return false;
+    d.values = values;
+    return true;
 }
 
-uint32_t Host1xEngine::CompletedSyncpt(uint32_t syncpt_id) const {
-    return syncpt_vals_[syncpt_id % kMaxSyncpoints].load(std::memory_order_acquire);
+uint32_t Host1xEngine::MapBuffer(uint32_t handle, uint64_t addr, uint64_t size) {
+    return device_->table.MapBuffer(handle, addr, size);
 }
-
-void Host1xEngine::OnChannelIncSyncpt(uint32_t syncpt_id, uint32_t /*cond*/) {
-    const uint32_t slot = syncpt_id % kMaxSyncpoints;
-    pthread_mutex_lock(&syncpt_mtx_);
-    syncpt_vals_[slot].fetch_add(1u, std::memory_order_acq_rel);
-    pthread_cond_broadcast(&syncpt_cv_);
-    pthread_mutex_unlock(&syncpt_mtx_);
-
-    if (callbacks_.on_inc_syncpt != nullptr) {
-        callbacks_.on_inc_syncpt(syncpt_id, 1u, callbacks_.user);
-    }
-}
-
-void Host1xEngine::OnChannelWaitSyncpt(ChannelWorker* ch, uint32_t syncpt_id, uint32_t threshold) {
-    if (ch->stop.load(std::memory_order_acquire)) return;
-    if (callbacks_.on_wait_syncpt != nullptr) {
-        callbacks_.on_wait_syncpt(syncpt_id, threshold, callbacks_.user);
-        return;
-    }
-
-    const uint32_t slot = syncpt_id % kMaxSyncpoints;
-    if (static_cast<int32_t>(syncpt_vals_[slot].load(std::memory_order_acquire) - threshold) >= 0) {
-        return;
-    }
-
-    struct timespec deadline {};
-    clock_gettime(CLOCK_REALTIME, &deadline);
-    deadline.tv_sec += 2; // Bounded safety timeout prevents hang on orphaned guest waits.
-
-    pthread_mutex_lock(&syncpt_mtx_);
-    while (!ch->stop.load(std::memory_order_acquire) &&
-           static_cast<int32_t>(syncpt_vals_[slot].load(std::memory_order_acquire) - threshold) < 0) {
-        if (pthread_cond_timedwait(&syncpt_cv_, &syncpt_mtx_, &deadline) != 0) {
-            break;
-        }
-    }
-    pthread_mutex_unlock(&syncpt_mtx_);
-}
-
-void* Host1xEngine::ChannelThreadEntry(void* arg) {
-    auto* ch = static_cast<ChannelWorker*>(arg);
-    ch->engine->ChannelThreadLoop(ch);
-    return nullptr;
-}
-
-void Host1xEngine::ChannelThreadLoop(ChannelWorker* ch) {
-#ifndef MARIACHII_HOST_BUILD
-    (void)scePthreadSetaffinity(pthread_self(), 0x0022ull); // Background CCX-0 SMT CPUs 1,5
-    (void)scePthreadSetprio(pthread_self(), 690);           // Below guest (600) & GPU (384)
-#endif
-
-    Host1xCdmaParser::Sink sink{};
-    sink.ctx = ch;
-    sink.on_device_method = [](uint32_t method, uint32_t arg, void* ctx) {
-        auto* w = static_cast<ChannelWorker*>(ctx);
-        if (w->nvdec) {
-            w->nvdec->ProcessMethod(method, arg);
-        } else if (w->vic) {
-            w->vic->ProcessMethod(method, arg);
-        }
-    };
-    sink.on_inc_syncpt = [](uint32_t sp_id, uint32_t cond, void* ctx) {
-        auto* w = static_cast<ChannelWorker*>(ctx);
-        w->engine->OnChannelIncSyncpt(sp_id, cond);
-    };
-    sink.on_wait_syncpt = [](uint32_t sp_id, uint32_t thresh, void* ctx) {
-        auto* w = static_cast<ChannelWorker*>(ctx);
-        w->engine->OnChannelWaitSyncpt(w, sp_id, thresh);
-    };
-
-    for (;;) {
-        std::vector<uint32_t> batch;
-        pthread_mutex_lock(&ch->mtx);
-        while (!ch->stop.load(std::memory_order_acquire) && ch->queue.empty()) {
-            ch->busy = false;
-            pthread_cond_broadcast(&ch->done_cv);
-            pthread_cond_wait(&ch->cv, &ch->mtx);
-        }
-        if (ch->stop.load(std::memory_order_acquire)) {
-            ch->busy = false;
-            pthread_cond_broadcast(&ch->done_cv);
-            pthread_mutex_unlock(&ch->mtx);
-            break;
-        }
-        batch = std::move(ch->queue.front());
-        ch->queue.pop_front();
-        ch->busy = true;
-        pthread_mutex_unlock(&ch->mtx);
-
-        ch->parser.ProcessWords(batch.data(), batch.size(), sink);
-    }
-}
+void Host1xEngine::UnmapBuffer(uint32_t handle) { device_->table.UnmapBuffer(handle); }
+void Host1xEngine::FreeNvMapHandle(uint32_t handle) { device_->table.FreeNvMapHandle(handle); }
+uint64_t Host1xEngine::VicFramesWritten() const { return device_->delivered.load(std::memory_order_acquire); }
+uint64_t Host1xEngine::FailedCommands() const { return device_->faults.load(std::memory_order_relaxed); }
+VideoSurfaces& Host1xEngine::FrameQueue() { return device_->frames; }
 
 } // namespace mariachii::video

@@ -21,6 +21,7 @@ inline VkFormat MapImgFormatToVk(uint8_t img_fmt) {
     case 5u: return VK_FORMAT_R32_UINT;
     case 6u: return VK_FORMAT_R32G32_UINT;
     case 7u: return VK_FORMAT_R32G32B32A32_UINT;
+    case 8u: return VK_FORMAT_R64_UINT;
     default: return VK_FORMAT_R32G32B32A32_SFLOAT;
     }
 }
@@ -51,12 +52,49 @@ inline VkFormat TicFormatToRtVk(uint32_t tic_fmt, uint32_t comp_type, bool srgb)
     }
 }
 
+inline bool IsBgraTicSwizzle(uint32_t swizzle_bits) {
+    const uint32_t x = swizzle_bits & 7u;
+    const uint32_t y = (swizzle_bits >> 3) & 7u;
+    const uint32_t z = (swizzle_bits >> 6) & 7u;
+    return x == 4u && y == 3u && z == 2u;
+}
+
+inline VkFormat TicFormatToStorageVk(uint32_t tic_fmt, uint32_t comp_type, uint32_t swizzle_bits) {
+    const VkFormat base = TicFormatToRtVk(tic_fmt, comp_type, false);
+    if (base == VK_FORMAT_R8G8B8A8_UNORM && IsBgraTicSwizzle(swizzle_bits)) {
+        return VK_FORMAT_B8G8R8A8_UNORM;
+    }
+    return base;
+}
+
 inline bool RtVkFmtCompatible(VkFormat slot_fmt, bool slot_is_srgb, VkFormat want_fmt) {
     if (want_fmt == VK_FORMAT_UNDEFINED) return true;
     if (slot_fmt == want_fmt) return true;
     if (slot_is_srgb && tegra::SrgbToUnormAlias(slot_fmt) == want_fmt) return true;
     if (tegra::IsVkFormatSrgb(want_fmt) && tegra::SrgbToUnormAlias(want_fmt) == slot_fmt) return true;
     return false;
+}
+
+struct InlineBufDescProbeInfo {
+    bool ubo_ok = false;
+    bool ssbo_ok = false;
+    uint32_t ubo_word3 = 0u;
+    uint32_t ssbo_word3 = 0u;
+};
+
+InlineBufDescProbeInfo EnsureInlineBufDescProbe(VkContext* ctx, uint64_t def_ubo_va,
+                                                const DeviceBumpBuffer& ubo_ring,
+                                                const DeviceBumpBuffer& ssbo_pool,
+                                                const DeviceBumpBuffer& vtx_ring);
+
+inline void WriteInlineBufDesc(void* dst, uint64_t va, uint32_t sz, uint32_t word3) noexcept {
+    const uint32_t d[4]{
+        static_cast<uint32_t>(va),
+        static_cast<uint32_t>(va >> 32) & 0xFFFFu,
+        (sz + 3u) & ~3u,
+        word3,
+    };
+    std::memcpy(dst, d, 16u);
 }
 
 inline uint32_t VkFormatTexelBpp(VkFormat fmt) {
@@ -67,7 +105,8 @@ inline uint32_t VkFormatTexelBpp(VkFormat fmt) {
     case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R5G6B5_UNORM_PACK16: case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return 2u;
     case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM: case VK_FORMAT_R16G16B16A16_UINT:
     case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R16G16B16A16_SFLOAT:
-    case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT: return 8u;
+    case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R64_UINT: case VK_FORMAT_R64_SINT: return 8u;
     case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT: return 16u;
     default: return 4u;
     }
@@ -204,5 +243,8 @@ struct ScopedTicTscSnapView {
     ScopedTicTscSnapView(const ScopedTicTscSnapView&) = delete;
     ScopedTicTscSnapView& operator=(const ScopedTicTscSnapView&) = delete;
 };
+
+bool LookupBdaBufferTable(const ParallelRecorder* self, uint64_t tbl_gva, uint32_t frame,
+                          uint64_t* out_shadow_hva, uint32_t* out_shadow_sz);
 
 } // namespace mariachii::gpu

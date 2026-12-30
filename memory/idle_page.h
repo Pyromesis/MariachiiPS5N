@@ -33,6 +33,18 @@ struct IdlePage {
 
     // Each nibble selects a prior 16-byte tile, or the all-zero predictor.
     static constexpr uint16_t kDistance[16]{0, 1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32, 48, 64, 128, 256};
+    // Decode both nibbles at once so adjacent tiles can issue their loads
+    // without a shift, mask and dependent distance lookup for each one.
+    struct TileOffsets { uint16_t bytes[2]; };
+    alignas(64) static constexpr auto kOffsets = [] {
+        std::array<TileOffsets, 256> table{};
+        for (unsigned i = 0; i < table.size(); ++i) {
+            table[i].bytes[0] = 16 * kDistance[i & 15u];
+            table[i].bytes[1] = 16 * kDistance[i >> 4];
+        }
+        return table;
+    }();
+
     // Two independent lookups form one shuffle. A set high bit selects the
     // predictor. The low half offsets the high indices by its literal count.
     struct alignas(16) MaskPair {
@@ -50,6 +62,24 @@ struct IdlePage {
         }
         return table;
     }();
+
+    // Pack eight selected literals at a time. The decoder pad allows
+    // overlapping 8-byte stores even for a tile with no differences.
+    alignas(64) static constexpr auto kPack = [] {
+        std::array<std::array<uint8_t, 8>, 256> table{};
+        for (unsigned mask = 0; mask < 256; ++mask) {
+            unsigned n = 0;
+            for (unsigned i = 0; i < 8; ++i)
+                if (mask & (1u << i)) table[mask][n++] = static_cast<uint8_t>(i);
+        }
+        return table;
+    }();
+
+    __attribute__((target("ssse3,popcnt")))
+    static inline void Append(uint8_t* dst, __m128i v, unsigned mask) {
+        const auto pick = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kPack[mask].data()));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), _mm_shuffle_epi8(v, pick));
+    }
 
     // The packer and each reader supply their own kMaskBytes scratch space.
     // A zero size leaves the original unit parked.
@@ -84,17 +114,32 @@ struct IdlePage {
                 const auto base = ref ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(ref)) : _mm_setzero_si128();
                 return static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(base, v))) ^ 0xffffu;
             };
-            unsigned mode = 0, mask = mismatch(nullptr);
-            int best = __builtin_popcount(mask);
-            for (unsigned j = 1; j < 16 && best && kDistance[j] <= i; ++j) {
-                const unsigned bits = mismatch(p - 16 * kDistance[j]);
-                const int count = __builtin_popcount(bits);
-                if (count < best) {
-                    mode = j;
-                    mask = bits;
-                    best = count;
+            // Pack cost, predictor and literal mask in priority order so a
+            // single minimum selects the same first match on ties.
+            auto rank = [](unsigned mode, unsigned bits) {
+                return (static_cast<unsigned>(__builtin_popcount(bits)) << 20) | (mode << 16) | bits;
+            };
+            unsigned chosen = rank(0, mismatch(nullptr));
+            // Only the first 4 KiB need distance checks. Keep the two
+            // common exact matches cheap, then compare fixed offsets.
+            if (i < kDistance[15]) {
+                for (unsigned j = 1; j < 16 && (chosen >> 20) && kDistance[j] <= i; ++j)
+                    chosen = std::min(chosen, rank(j, mismatch(p - 16 * kDistance[j])));
+            } else if (chosen >> 20) {
+                chosen = std::min(chosen, rank(1, mismatch(p - 16 * kDistance[1])));
+                if (chosen >> 20) {
+#if defined(__clang__)
+#pragma clang loop unroll(full)
+#elif defined(__GNUC__)
+#pragma GCC unroll 16
+#endif
+                    for (unsigned j = 2; j < 16; ++j)
+                        chosen = std::min(chosen, rank(j, mismatch(p - 16 * kDistance[j])));
                 }
             }
+            const unsigned best = chosen >> 20;
+            const unsigned mode = (chosen >> 16) & 15u;
+            const unsigned mask = chosen & 0xffffu;
             if (end + best > kLimit - kPad) return 0;
             auto& pair = dst[kHeader + i / 2];
             if (i & 1u) pair |= static_cast<uint8_t>(mode << 4);
@@ -103,10 +148,9 @@ struct IdlePage {
             std::memcpy(masks + 2 * i, &bits, 2);
             occupied += (mask & 255u) != 0;
             occupied += (mask >> 8) != 0;
-            while (mask) {
-                dst[end++] = p[__builtin_ctz(mask)];
-                mask &= mask - 1;
-            }
+            Append(dst + end, v, mask & 255u);
+            Append(dst + end + __builtin_popcount(mask & 255u), _mm_srli_si128(v, 8), mask >> 8);
+            end += best;
         }
         // Pay for a compact mask only if the slab actually needs fewer
         // chunks. Count the literal tail and decoder padding in both cases.
@@ -124,16 +168,18 @@ struct IdlePage {
             const auto count = static_cast<uint16_t>(occupied);
             std::memcpy(dst + kMasks, &count, sizeof(count));
             auto* map = dst + kMasks + sizeof(count);
-            auto* stream = map + kMapBytes;
-            for (unsigned i = 0; i < kMaskBytes; i += 8) {
-                unsigned flags = 0;
-                for (unsigned j = 0; j < 8; ++j) {
-                    const uint8_t v = masks[i + j];
-                    if (v) *stream++ = v;
-                    flags |= unsigned(v != 0) << j;
-                }
-                map[i / 8] = static_cast<uint8_t>(flags);
+            // Compact in place. The two stores cannot pass the 16 masks
+            // already loaded, even if every byte is nonzero.
+            auto* stream = masks;
+            for (unsigned i = 0; i < kMaskBytes; i += 16) {
+                const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(masks + i));
+                const auto flags = static_cast<uint16_t>(~_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())));
+                std::memcpy(map + i / 8, &flags, 2);
+                Append(stream, v, flags & 255u);
+                Append(stream + __builtin_popcount(flags & 255u), _mm_srli_si128(v, 8), flags >> 8);
+                stream += __builtin_popcount(flags);
             }
+            std::memcpy(map + kMapBytes, masks, occupied);
         } else {
             std::memcpy(dst + kMasks, masks, kMaskBytes);
         }
@@ -191,10 +237,9 @@ struct IdlePage {
 #pragma GCC unroll 4
 #endif
             for (unsigned i = row; i < row + 4; ++i) {
-                const unsigned mode = (src[kHeader + i / 2] >> (4 * (i & 1u))) & 15u;
-                const unsigned dist = kDistance[mode];
-                if (dist > i) return false;
-                const auto* ref = dist ? dst + (i - dist) * 16 : src + len - kPad;
+                const unsigned dist = kOffsets[src[kHeader + i / 2]].bytes[i & 1u];
+                if (dist > 16 * i) return false;
+                const auto* ref = dist ? dst + 16 * i - dist : src + len - kPad;
                 uint16_t mask;
                 std::memcpy(&mask, masks + 2 * i, 2);
                 const auto lo = _mm_load_si128(reinterpret_cast<const __m128i*>(kExpand[mask & 255u].low));

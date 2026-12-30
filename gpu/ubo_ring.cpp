@@ -4,6 +4,9 @@
 #include "gpu/ubo_ring.h"
 #include "platform/memory_account.h"
 #include "platform/ps5/log.h"
+#ifndef MARIACHII_HOST_BUILD
+#include <ps5platform/memory.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -13,6 +16,19 @@
 #endif
 
 namespace mariachii::gpu {
+
+static bool QueryLiveDmFree(uint64_t& out_free, uint64_t& out_largest) noexcept {
+#ifndef MARIACHII_HOST_BUILD
+    ps5_memory_stats stats{};
+    if (ps5_memory_query(&stats)) {
+        platform::UpdateCachedDmStats(stats.total_bytes, stats.free_bytes, stats.largest_bytes);
+        out_free = stats.free_bytes;
+        out_largest = stats.largest_bytes;
+        return true;
+    }
+#endif
+    return platform::GetCachedDmStats(&out_free, &out_largest);
+}
 
 // Keep normal 4 MiB binds and the same GPU VA even when the kernel only has
 // smaller holes. Nodes are owned either by one active chunk or by a pending
@@ -37,6 +53,10 @@ struct DeviceBumpBuffer::SparseState {
     size_t alignment;
     uint32_t split_chunks = 0;
     uint32_t allocation_failures = 0;
+    bool safe_auto_trim = false;
+    uint64_t last_completed_submit = 0;
+    uint32_t last_min_reclaim_chunk = 0;
+    uint64_t last_reclaim_cf = UINT64_MAX;
 #ifndef MARIACHII_PUBLIC_BUILD
     uint64_t bind_ns = 0, longest_bind_ns = 0;
     uint32_t submissions = 0, queue_errors = 0;
@@ -114,6 +134,7 @@ bool DeviceBumpBuffer::Init(VkContext* ctx, size_t size_bytes, VkBufferUsageFlag
     ctx_ = ctx;
     size_ = size_bytes;
     for (uint32_t i = 0; i < kMaxSlots; ++i) {
+        slots_[i].base = 0;
         slots_[i].offset.store(0, std::memory_order_relaxed);
         slots_[i].limit = size_bytes;
     }
@@ -404,28 +425,194 @@ bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t offset, size_t size) {
     ai.pNext = &flags_info;
     ai.memoryTypeIndex = sparse_mem_type_;
 
+    size_t full_need_bytes = 0;
     for (uint32_t c = c_first; c <= c_last; ++c) {
-        if (chunk_resident_[c].load(std::memory_order_relaxed) != 0u) {
-            chunk_last_frame_[c].store(cf, std::memory_order_relaxed);
-            chunk_last_touch_ms_[c].store(now_ms, std::memory_order_relaxed);
-            continue;
+        if (chunk_resident_[c].load(std::memory_order_relaxed) == 0u && !pages.active[c]) {
+            full_need_bytes += ChunkBytes(c);
         }
-        const bool fresh = !pages.active[c];
-        pages.fresh[chunk_count] = fresh;
-        pages.indices[chunk_count++] = static_cast<uint16_t>(c);
-        const size_t csz = ChunkBytes(c);
-        if (!csz || !(fresh ? pages.Allocate(*ctx_, c, csz, ai, bind_cnt)
-                            : pages.Repair(c, csz, bind_cnt))) {
-            if (++pages.allocation_failures <= 8u) {
-                platform::Log("bump_buf: sparse chunk[%u/%u] failed bytes=%zu serial=%llu "
-                              "resident=%zu pending=%zu splits=%u",
-                              c, num_chunks_, csz, static_cast<unsigned long long>(cf),
-                              CommittedBytes(), pages.pending_bytes, pages.split_chunks);
+    }
+    auto trim_safe_idle = [&](uint64_t dm_free_bytes) {
+        if (!(pages.safe_auto_trim && pages.pending_count == 0u &&
+              dm_free_bytes < (512ull << 20))) {
+            return;
+        }
+        uint32_t unbind_cnt = 0u;
+        size_t reclaimed_bytes = 0u;
+        for (uint32_t uc = pages.last_min_reclaim_chunk; uc < num_chunks_; ++uc) {
+            if (uc >= c_first && uc <= c_last) continue;
+            if (!pages.active[uc]) continue;
+            const uint64_t lf = chunk_last_frame_[uc].load(std::memory_order_relaxed);
+            if (lf > pages.last_completed_submit || cf < lf || cf - lf < 3u) continue;
+            const size_t coff = static_cast<size_t>(uc) << kSparseChunkShift;
+            const size_t ucsz = ChunkBytes(uc);
+            chunk_resident_[uc].store(0u, std::memory_order_release);
+            VkSparseMemoryBind& b = pages.binds[unbind_cnt];
+            b.resourceOffset = coff;
+            b.size = ucsz;
+            b.memory = VK_NULL_HANDLE;
+            b.memoryOffset = 0;
+            b.flags = 0;
+            pages.indices[unbind_cnt] = static_cast<uint16_t>(uc);
+            ++unbind_cnt;
+            reclaimed_bytes += ucsz;
+        }
+        if (unbind_cnt > 0u) {
+            VkSparseBufferMemoryBindInfo ubuf_bind{};
+            ubuf_bind.buffer = buffer_;
+            ubuf_bind.bindCount = unbind_cnt;
+            ubuf_bind.pBinds = pages.binds;
+            VkBindSparseInfo ubsi{};
+            ubsi.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+            ubsi.bufferBindCount = 1u;
+            ubsi.pBufferBinds = &ubuf_bind;
+            ctx_->LockQueue();
+            ctx_->ResetFence(sparse_unbind_fence_);
+            const VkResult ubres =
+                ctx_->QueueBindSparse(ctx_->graphics_queue, 1u, &ubsi, sparse_unbind_fence_);
+            ctx_->UnlockQueue();
+            if (ubres == VK_SUCCESS) {
+                for (uint32_t ui = 0; ui < unbind_cnt; ++ui) {
+                    const size_t uc = pages.indices[ui];
+                    pages.pending[ui] = pages.active[uc];
+                    pages.active[uc] = 0;
+                }
+                pages.pending_count = unbind_cnt;
+                pages.pending_bytes = reclaimed_bytes;
+                deferred_free_pending_.store(true, std::memory_order_release);
+                ReapCompletedChunksLocked(true);
             }
-            ok = false;
-            break;
         }
-        if (fresh) newly_bound_bytes += csz;
+    };
+    auto rollback_fresh = [&]() {
+        for (uint32_t i = 0; i < chunk_count; ++i) {
+            if (pages.fresh[i]) {
+                pages.Release(*ctx_, pages.active[pages.indices[i]]);
+                pages.fresh[i] = false;
+            }
+        }
+        chunk_count = 0;
+        bind_cnt = 0;
+        newly_bound_bytes = 0;
+        ok = false;
+    };
+
+    uint64_t dm_free_before = 0;
+    uint64_t dm_largest_before = 0;
+    const bool have_dm_before = QueryLiveDmFree(dm_free_before, dm_largest_before);
+    if (full_need_bytes >= (32ull << 20) ||
+        (gpu_only_ && full_need_bytes > 0u && have_dm_before &&
+         dm_free_before < full_need_bytes + (256ull << 20))) {
+        uint64_t dm_free = dm_free_before;
+        uint64_t dm_largest = dm_largest_before;
+        if ((!have_dm_before ? QueryLiveDmFree(dm_free, dm_largest) : true) &&
+            dm_free < full_need_bytes + (256ull << 20)) {
+            ReapCompletedChunksLocked(true);
+            (void)QueryLiveDmFree(dm_free, dm_largest);
+            trim_safe_idle(dm_free);
+            (void)QueryLiveDmFree(dm_free, dm_largest);
+            if (dm_free < full_need_bytes + (256ull << 20) &&
+                (pages.last_reclaim_cf == UINT64_MAX || cf < pages.last_reclaim_cf ||
+                 cf >= pages.last_reclaim_cf + 180ull)) {
+                pages.last_reclaim_cf = cf;
+                (void)platform::RequestExternalDmReclaim(
+                    std::max<size_t>(192ull << 20, full_need_bytes + (64ull << 20)),
+                    16ull << 20);
+            }
+        }
+    }
+
+    bool retried = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        chunk_count = 0;
+        bind_cnt = 0;
+        newly_bound_bytes = 0;
+        ok = true;
+        for (uint32_t c = c_first; c <= c_last; ++c) {
+            if (chunk_resident_[c].load(std::memory_order_relaxed) != 0u) {
+                chunk_last_frame_[c].store(cf, std::memory_order_relaxed);
+                chunk_last_touch_ms_[c].store(now_ms, std::memory_order_relaxed);
+                continue;
+            }
+            const bool fresh = !pages.active[c];
+            pages.fresh[chunk_count] = fresh;
+            pages.indices[chunk_count++] = static_cast<uint16_t>(c);
+            const size_t csz = ChunkBytes(c);
+            const bool chunk_ok = csz && (fresh ? pages.Allocate(*ctx_, c, csz, ai, bind_cnt)
+                                                : pages.Repair(c, csz, bind_cnt));
+            if (!chunk_ok) {
+                rollback_fresh();
+                if (!retried) {
+                    retried = true;
+                    ReapCompletedChunksLocked(true);
+                    uint64_t dm_free = 0;
+                    uint64_t dm_largest = 0;
+                    if (QueryLiveDmFree(dm_free, dm_largest)) {
+                        trim_safe_idle(dm_free);
+                    }
+                    if (pages.last_reclaim_cf == UINT64_MAX || cf < pages.last_reclaim_cf ||
+                        cf >= pages.last_reclaim_cf + 180ull) {
+                        pages.last_reclaim_cf = cf;
+                        (void)platform::RequestExternalDmReclaim(
+                            std::max<size_t>(192ull << 20, full_need_bytes + (64ull << 20)),
+                            std::max<size_t>(csz, 16ull << 20));
+                    }
+                } else if (++pages.allocation_failures <= 8u) {
+                    platform::Log("bump_buf: sparse chunk[%u/%u] failed bytes=%zu serial=%llu "
+                                  "resident=%zu pending=%zu splits=%u",
+                                  c, num_chunks_, csz, static_cast<unsigned long long>(cf),
+                                  CommittedBytes(), pages.pending_bytes, pages.split_chunks);
+                }
+                break;
+            }
+            if (fresh) newly_bound_bytes += csz;
+        }
+        if (ok) break;
+    }
+
+    if (ok && bind_cnt && newly_bound_bytes > 0u &&
+        (gpu_only_ || newly_bound_bytes >= (32ull << 20))) {
+        uint64_t dm_free = 0;
+        uint64_t dm_largest = 0;
+        if (QueryLiveDmFree(dm_free, dm_largest)) {
+            const bool low_free = (dm_free < (224ull << 20));
+            bool low_largest = false;
+            if (gpu_only_) {
+                // gpu_only_ (mesh_arena_) uses 4 MiB split-capable chunks. Rolling back a small
+                // chunk when dm_largest was ALREADY < 16 MiB (fragmented DM with ample dm_free)
+                // cannot create a 16 MiB block and drops 100% of mesh/foliage draws.
+                // Protect RADV with a hard 4 MiB critical contiguous floor, and only roll back
+                // on < 16 MiB if this >= 16 MiB commit itself collapsed the last >= 16 MiB hole
+                // while dm_free is tight (< 384 MiB).
+                const bool collapsed_16m =
+                    have_dm_before && dm_largest_before >= (16ull << 20) &&
+                    dm_largest < (16ull << 20) &&
+                    newly_bound_bytes >= (16ull << 20) &&
+                    dm_free < (384ull << 20);
+                low_largest = (dm_largest < (4ull << 20)) || collapsed_16m;
+            } else {
+                low_largest = (dm_largest < (16ull << 20));
+            }
+            if (low_free || low_largest) {
+                if (++pages.allocation_failures <= 8u) {
+                    platform::Log("bump_buf: radv_reserve rollback need=%zu free_mib=%llu largest_mib=%llu "
+                                  "before_largest_mib=%llu gpu_only=%u serial=%llu",
+                                  newly_bound_bytes,
+                                  static_cast<unsigned long long>(dm_free >> 20),
+                                  static_cast<unsigned long long>(dm_largest >> 20),
+                                  static_cast<unsigned long long>(have_dm_before ? (dm_largest_before >> 20) : 0ull),
+                                  gpu_only_ ? 1u : 0u,
+                                  static_cast<unsigned long long>(cf));
+                }
+                rollback_fresh();
+            } else if (gpu_only_ && dm_largest < (16ull << 20) &&
+                       (pages.last_reclaim_cf == UINT64_MAX || cf < pages.last_reclaim_cf ||
+                        cf >= pages.last_reclaim_cf + 180ull)) {
+                // Keep committed mesh chunks resident so rendering stays intact, while nudging
+                // external defragmentation/reclaim on cooldown.
+                pages.last_reclaim_cf = cf;
+                (void)platform::RequestExternalDmReclaim(192ull << 20, 16ull << 20);
+            }
+        }
     }
 
     // Never bind part of a requested range. A retry sees the old resident set.
@@ -444,13 +631,21 @@ bool DeviceBumpBuffer::EnsureSparseRangeCommitted(size_t offset, size_t size) {
         const auto bind_start = platform::NowNs();
 #endif
         ctx_->LockQueue();
+#ifdef MARIACHII_HOST_BUILD
         ctx_->ResetFence(sparse_bind_fence_);
         const VkResult bres =
             ctx_->QueueBindSparse(ctx_->graphics_queue, 1u, &bsi, sparse_bind_fence_);
         if (bres == VK_SUCCESS) {
             platform::ScopedStallNote note(platform::StallWaitKind::VkFenceWait, 0x53504152ull);
-            ctx_->WaitFence(sparse_bind_fence_);
+            ctx_->WaitFence(sparse_bind_fence_, "ubo_sparse_bind");
         }
+#else
+        // PS5 RADV advertises has_sparse_cpu_binds=true and maps direct memory synchronously
+        // inside vkQueueBindSparse when wait_count==0. Passing a fence would force an empty
+        // cs_submit tagged with the prior graphics frame's sequence, stalling CPU 20-33 ms.
+        const VkResult bres =
+            ctx_->QueueBindSparse(ctx_->graphics_queue, 1u, &bsi, VK_NULL_HANDLE);
+#endif
         ctx_->UnlockQueue();
 
 #ifndef MARIACHII_PUBLIC_BUILD
@@ -491,7 +686,7 @@ size_t DeviceBumpBuffer::ReapCompletedChunksLocked(bool wait) {
     auto& pages = *sparse_;
     if (!pages.pending_count) return 0;
     if (wait) {
-        ctx_->WaitFence(sparse_unbind_fence_);
+        ctx_->WaitFence(sparse_unbind_fence_, "ubo_sparse_unbind");
     } else {
         const VkResult st = ctx_->GetFenceStatus(ctx_->device, sparse_unbind_fence_);
         if (st == VK_NOT_READY) return 0;
@@ -522,9 +717,28 @@ size_t DeviceBumpBuffer::TrimIdleChunks(uint64_t completed_submit, uint64_t idle
     if (!is_sparse_ || !ctx_ || !ctx_->device || num_chunks_ <= min_reclaim_chunk) return 0u;
     const uint64_t now_ms = platform::StallWatchdog::CoarseNowMs();
     const uint64_t current = cur_frame_.load(std::memory_order_relaxed);
+    uint64_t eff_idle_ms = idle_timeout_ms;
+    uint64_t dm_free_bytes = 0;
+    const size_t resident_bytes = bound_bytes_.load(std::memory_order_relaxed);
+    if (idle_timeout_ms > 0ull && platform::GetCachedDmStats(&dm_free_bytes) &&
+        dm_free_bytes < (1408ull << 20)) {
+        const uint64_t cap_ms = gpu_only_
+                                    ? ((dm_free_bytes < (320ull << 20)) ? 500ull : 1500ull)
+                                    : ((dm_free_bytes < (1024ull << 20) || resident_bytes > (64ull << 20))
+                                           ? 100ull
+                                           : 250ull);
+        if (cap_ms < eff_idle_ms) eff_idle_ms = cap_ms;
+    }
     pthread_mutex_lock(&sparse_mtx_);
     const size_t freed_now = ReapCompletedChunksLocked(false);
     auto& pages = *sparse_;
+    if (can_reclaim != nullptr) {
+        pages.safe_auto_trim = false;
+    } else if (completed_submit != UINT64_MAX) {
+        pages.safe_auto_trim = true;
+        pages.last_completed_submit = completed_submit;
+        pages.last_min_reclaim_chunk = min_reclaim_chunk;
+    }
     if (pages.pending_count) {
         pthread_mutex_unlock(&sparse_mtx_);
         return freed_now;
@@ -539,7 +753,7 @@ size_t DeviceBumpBuffer::TrimIdleChunks(uint64_t completed_submit, uint64_t idle
         const uint64_t lt = chunk_last_touch_ms_[c].load(std::memory_order_relaxed);
         if (completed_submit != UINT64_MAX &&
             (lf > completed_submit || current < lf || current - lf < 3u)) continue;
-        if (lt != 0ull && (now_ms < lt || now_ms - lt < idle_timeout_ms)) continue;
+        if (lt != 0ull && (now_ms < lt || now_ms - lt < eff_idle_ms)) continue;
         const size_t coff = static_cast<size_t>(c) << kSparseChunkShift;
         const size_t csz = ChunkBytes(c);
         if (can_reclaim != nullptr && !can_reclaim(coff, csz, user)) continue;
@@ -614,10 +828,38 @@ void DeviceBumpBuffer::LogOverflow(size_t aligned, size_t size, size_t cap, bool
     }
 }
 
+void DeviceBumpBuffer::FlushSlot(uint32_t slot) {
+    const auto& s = slots_[slot % kMaxSlots];
+    const size_t lo = s.base;
+    const size_t hi = s.offset.load(std::memory_order_relaxed);
+    if (hi <= lo || lo >= size_) return;
+    const size_t clamped_hi = (hi <= size_) ? hi : size_;
+#ifndef MARIACHII_HOST_BUILD
+    FlushCpuRange(lo, clamped_hi - lo);
+#else
+    if (!is_sparse_ && !coherent_ && ctx_ && memory_) {
+        FlushCpuRange(lo, clamped_hi - lo);
+    }
+#endif
+}
+
 void DeviceBumpBuffer::FlushWritten() {
+#ifndef MARIACHII_HOST_BUILD
+    bool flushed = false;
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+        const size_t lo = slots_[i].base;
+        const size_t hi = slots_[i].offset.load(std::memory_order_relaxed);
+        if (hi > lo && lo < size_) {
+            const size_t clamped_hi = (hi <= size_) ? hi : size_;
+            FlushCpuRangeNoFence(lo, clamped_hi - lo);
+            flushed = true;
+        }
+    }
+    if (flushed) FlushCpuFence();
+#else
     bool any_written = false;
     for (uint32_t i = 0; i < kMaxSlots; ++i) {
-        if (slots_[i].offset.load(std::memory_order_relaxed) > 0) {
+        if (slots_[i].offset.load(std::memory_order_relaxed) > slots_[i].base) {
             any_written = true;
             break;
         }
@@ -630,6 +872,7 @@ void DeviceBumpBuffer::FlushWritten() {
         range.size = VK_WHOLE_SIZE;
         ctx_->FlushMappedMemoryRanges(ctx_->device, 1, &range);
     }
+#endif
 }
 
 void DeviceBumpBuffer::FlushAll() {
@@ -643,16 +886,55 @@ void DeviceBumpBuffer::FlushAll() {
     }
 }
 
+void DeviceBumpBuffer::FlushCpuRangeNoFence(size_t offset, size_t bytes) {
+    if (bytes == 0u || offset >= size_) return;
+    const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
+#ifndef MARIACHII_HOST_BUILD
+    if (mapped_ != nullptr) {
+        if (!is_sparse_) {
+            const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
+            const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
+            for (uintptr_t p = start; p < end; p += 64u) {
+                _mm_clflushopt(reinterpret_cast<const void*>(p));
+            }
+        } else {
+            const uint32_t c0 = static_cast<uint32_t>(offset >> kSparseChunkShift);
+            const uint32_t c1 = static_cast<uint32_t>((offset + clamped - 1u) >> kSparseChunkShift);
+            const size_t range_end = offset + clamped;
+            for (uint32_t c = c0; c <= c1 && c < num_chunks_; ++c) {
+                if (chunk_resident_[c].load(std::memory_order_acquire) == 0u) continue;
+                const size_t c_lo = static_cast<size_t>(c) << kSparseChunkShift;
+                const size_t c_hi = std::min(c_lo + kSparseChunkBytes, size_);
+                const size_t lo = (offset > c_lo) ? offset : c_lo;
+                const size_t hi = (range_end < c_hi) ? range_end : c_hi;
+                if (hi <= lo) continue;
+                const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + lo) & ~uintptr_t{63u};
+                const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + hi);
+                for (uintptr_t p = start; p < end; p += 64u) {
+                    _mm_clflushopt(reinterpret_cast<const void*>(p));
+                }
+            }
+        }
+    }
+#else
+    FlushCpuRange(offset, clamped);
+#endif
+}
+
+void DeviceBumpBuffer::FlushCpuFence() {
+#ifndef MARIACHII_HOST_BUILD
+    if (mapped_ != nullptr) {
+        _mm_mfence();
+    }
+#endif
+}
+
 void DeviceBumpBuffer::FlushCpuRange(size_t offset, size_t bytes) {
     if (bytes == 0u || offset >= size_) return;
     const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
 #ifndef MARIACHII_HOST_BUILD
     if (mapped_ != nullptr) {
-        const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
-        for (uintptr_t p = start; p < end; p += 64u) {
-            _mm_clflushopt(reinterpret_cast<const void*>(p));
-        }
+        FlushCpuRangeNoFence(offset, clamped);
         _mm_mfence();
     }
 #else
@@ -678,11 +960,7 @@ void DeviceBumpBuffer::InvalidateCpuRange(size_t offset, size_t bytes) {
     const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
 #ifndef MARIACHII_HOST_BUILD
     if (mapped_ != nullptr) {
-        const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
-        for (uintptr_t p = start; p < end; p += 64u) {
-            _mm_clflushopt(reinterpret_cast<const void*>(p));
-        }
+        FlushCpuRangeNoFence(offset, clamped);
         _mm_mfence();
     }
 #else

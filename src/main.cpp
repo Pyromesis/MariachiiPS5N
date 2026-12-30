@@ -3,13 +3,17 @@
 
 #include "gpu/vk_context.h"
 #include "memory/guest_memory.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
 #include "platform/ps5/clock.h"
 #include "platform/ps5/fast_mem.h"
 #include "platform/ps5/log.h"
 #include "src/live_bringup.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+#include "platform/mcrash.h"
+#include "platform/tester_client.h"
+#endif
 #include "src/phase1_tests.h"
 #include "src/phase3_tests.h"
 #include "src/phase4_tests.h"
@@ -518,6 +522,10 @@ int main() {
     ::mkdir("/data/mariachii/mesa_cache_v2", 0777);
     ::mkdir("/data/mariachii/spirv_cache", 0777);
     ::mkdir("/data/mariachii/covers", 0777);
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    ::mkdir(platform::tester::kDefaultPendingCrashesDir, 0777);
+    platform::mcrash::SetPendingCrashesDir(platform::tester::kDefaultPendingCrashesDir);
+#endif
     shader::PreloadSpirvDiskCache();
 
     ui::MariachiiConfig ui_cfg;
@@ -540,6 +548,7 @@ int main() {
     if (has_ms) {
         platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
     }
+    platform::Log("mariachii: Copyright (C) 2026 Mihawk (https://github.com/mihawk-99) -- PS5_Mariachii | GNU GPL-3.0-only (+ Sec. 7(b)/(c) in NOTICE.md)");
     platform::Log("hardware: cpu_mask=0x%llx cur_cpu=%d | dm_total=%.2f GiB dm_free=%.2f GiB largest=%.2f GiB",
                   static_cast<unsigned long long>(affinity), sceKernelGetCurrentCpu(),
                   has_ms ? static_cast<double>(ms.total_bytes) / (1024.0 * 1024.0 * 1024.0) : 0.0,
@@ -559,13 +568,14 @@ int main() {
     struct stat st_flag {};
     const auto frontend_mode = ui::MariachiiFrontend::ReadMode();
     const bool has_frontend_test = frontend_mode != ui::FrontendMode::Normal;
-    const bool has_launch_txt = (::stat("/data/mariachii/launch.txt", &st_flag) == 0);
+    bool has_launch_txt = (::stat("/data/mariachii/launch.txt", &st_flag) == 0);
     const bool has_script_txt = (::stat("/data/mariachii/script.txt", &st_flag) == 0);
 
     const bool skip = ui_ok && !has_script_txt && !has_frontend_test &&
                       (has_launch_txt || ui_cfg.startup_mode) && ui::MariachiiFrontend::SkipShortcut();
     bool force_menu = skip || !profile_ok;
     bool soft_restart_active = false;
+    StateHandoff state_handoff = StateHandoff::None;
     ui::LaunchSelection soft_restart_sel{};
     std::string menu_error = profile_ok ? "" : "Player unavailable. Check local storage.";
     std::string menu_toast;
@@ -589,13 +599,52 @@ int main() {
 
     for (;;) {
         ui::LaunchSelection sel{};
-        if (soft_restart_active) {
+        if (soft_restart_active && state_handoff == StateHandoff::Requested) {
             sel = soft_restart_sel;
+            soft_restart_active = false;
+        } else if (soft_restart_active) {
+            // Re-check /data/mariachii/launch.txt on soft-restart so automated
+            // multi-title runners can switch ROMs in ~10s without cold relaunch.
+            std::string staged_launch;
+            if (FILE* fp = std::fopen("/data/mariachii/launch.txt", "r")) {
+                char line[512]{};
+                if (std::fgets(line, sizeof(line), fp)) staged_launch = line;
+                std::fclose(fp);
+                while (!staged_launch.empty() &&
+                       (staged_launch.back() == '\n' || staged_launch.back() == '\r' ||
+                        staged_launch.back() == ' ' || staged_launch.back() == '/')) {
+                    staged_launch.pop_back();
+                }
+            }
+            if (!staged_launch.empty()) {
+                has_launch_txt = true;
+                const bool same_as_prev =
+                    (staged_launch == soft_restart_sel.exefs_dir || staged_launch == soft_restart_sel.id_key ||
+                     (soft_restart_sel.exefs_dir.size() > staged_launch.size() &&
+                      soft_restart_sel.exefs_dir.compare(soft_restart_sel.exefs_dir.size() - staged_launch.size(),
+                                                         staged_launch.size(), staged_launch) == 0 &&
+                      soft_restart_sel.exefs_dir[soft_restart_sel.exefs_dir.size() - staged_launch.size() - 1u] == '/'));
+                if (same_as_prev) {
+                    sel = soft_restart_sel;
+                }
+            } else {
+                sel = soft_restart_sel;
+            }
             soft_restart_active = false;
         }
         const bool show_frontend =
             !sel.launch && ui_ok &&
             (force_menu || has_frontend_test || (!has_launch_txt && !has_script_txt && ui_cfg.startup_mode == 0u));
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+        if (!show_frontend) {
+            // Launch shortcuts share the same visible disclosure as Home.
+            // The gate rejects a missing display before any network activity.
+            if (!ui::MariachiiFrontend::RunTesterStartupGate(ui_ok ? ui_ren.get() : nullptr, ui_cfg)) {
+                all_ok = false;
+                break;
+            }
+        }
+#endif
         if (show_frontend) {
             if (!profile_ok && has_frontend_test && frontend_mode != ui::FrontendMode::HomeOnce) {
                 platform::Log("ui_preview: FAIL player unavailable");
@@ -742,31 +791,78 @@ int main() {
         bool return_to_menu = false;
         bool soft_restart = false;
         bool run_ok = false;
+        bool backup_failed = false;
         ui::LibraryIssue issue = ui::LibraryIssue::Startup;
-        memory::GuestMemory mem;
+        auto mem = std::make_unique<memory::GuestMemory>();
         if (ui_ok) {
             ui::MariachiiFrontend::PresentLoadingFrame(
                 ui_ren.get(), sel, "Getting ready", 0.08f, 0.1f);
         }
-        if (mem.Init()) {
-            run_ok = RunLiveTitleBringUp(mem, sel.title.c_str(), sel.exefs_dir.c_str(),
+        if (mem->Init()) {
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+            // Preserve any previous interrupted session until the hub accepts it.
+            const bool session_owned = platform::tester::AcquireRunningLock(
+                platform::tester::kDefaultRunningLockPath, sel.program_id, sel.title.c_str());
+            if (!session_owned) platform::Log("tester: session marker unavailable");
+            platform::tester::GlobalTesterClient().UpdatePresence("playing", sel.title.c_str(), sel.program_id);
+#endif
+            run_ok = RunLiveTitleBringUp(*mem, sel.title.c_str(), sel.exefs_dir.c_str(),
                                          vk_ok ? vk_ctx.get() : nullptr,
                                          ui_ok ? ui_ren.get() : nullptr,
-                                         &ui_cfg, &sel, &return_to_menu, &played, &issue, &soft_restart);
-            mem.Shutdown();
+                                         &ui_cfg, &sel, &return_to_menu, &played, &issue, &soft_restart, &state_handoff);
+            mem->Shutdown();
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+            if (session_owned && !platform::tester::ReleaseRunningLock()) {
+                platform::Log("tester: session marker cleanup failed");
+            }
+#endif
+            if (run_ok && played && !soft_restart) {
+                // The guest and its file handles are gone before we touch storage.
+                backup_failed = !ui::MariachiiFrontend::BackUpAfterPlay(ui_ok ? ui_ren.get() : nullptr, ui_cfg, played);
+                if (backup_failed) platform::Log("save: automatic backup failed");
+            }
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+            if (!soft_restart) {
+                platform::tester::GlobalTesterClient().UpdatePresence("menu");
+                // Share a single short deadline across the whole queue, including
+                // the capability check. Startup retries any unacknowledged files.
+                constexpr uint32_t kHomeFlushBudgetMs = 1000;
+                const uint64_t flush_start = platform::NowNs();
+                platform::tester::TesterConfig flush_cfg;
+                if (platform::tester::LoadTesterConfig(platform::tester::kDefaultConfigPath, &flush_cfg) &&
+                    flush_cfg.valid) {
+                    const auto elapsed_ms = (platform::NowNs() - flush_start + 999999ull) / 1000000ull;
+                    if (elapsed_ms < kHomeFlushBudgetMs) {
+                        platform::tester::CrashUploadStats cstats{};
+                        const bool flushed = platform::tester::UploadPendingCrashes(
+                            flush_cfg, platform::tester::kDefaultPendingCrashesDir,
+                            platform::tester::kDefaultRunningLockPath, {}, &cstats,
+                            nullptr, nullptr, kHomeFlushBudgetMs - static_cast<uint32_t>(elapsed_ms));
+                        if (cstats.found)
+                            platform::Log("tester: post-session crash flush found=%u uploaded=%u failed=%u",
+                                          cstats.found, cstats.uploaded, cstats.failed);
+                        else if (!flushed)
+                            platform::Log("tester: crash queue scan deferred to startup");
+                    }
+                }
+            }
+#endif
         }
         all_ok &= run_ok;
-        bool backup_failed = false;
-        if (run_ok && played && !soft_restart) {
-            // The guest and its file handles are gone before we touch storage.
-            backup_failed = !ui::MariachiiFrontend::BackUpAfterPlay(ui_ok ? ui_ren.get() : nullptr, ui_cfg, played);
-            if (backup_failed) platform::Log("save: automatic backup failed");
-        }
 
         if (soft_restart) {
             soft_restart_active = true;
             soft_restart_sel = sel;
             force_menu = false;
+            continue;
+        }
+        if (!run_ok && ui_ok && state_handoff != StateHandoff::None) {
+            menu_error = state_handoff == StateHandoff::NoPicture
+                ? "Picture unconfirmed. State kept. Game saves may have rewound. Check backups."
+                : "Restore stopped. Your state was kept. Check storage before retrying.";
+            state_handoff = StateHandoff::None;
+            force_menu = true;
+            menu_toast.clear();
             continue;
         }
         if (return_to_menu && ui_ok) {
@@ -788,6 +884,9 @@ int main() {
 
 #ifndef MARIACHII_PUBLIC_BUILD
     mariachii::hot::GlobalHotLoader().Shutdown();
+#endif
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    mariachii::platform::tester::GlobalTesterClient().Shutdown();
 #endif
     if (ui_ok) ui_ren->Shutdown();
     if (vk_ok) vk_ctx->Shutdown();

@@ -8,6 +8,63 @@
 
 namespace mariachii::gpu {
 struct TextureWorkspaceTest {
+    static bool EvictionPolicy(const TextureCache& source) {
+        TextureCache cache{};
+        cache.cur_frame_ = 800;
+        cache.evicted_views_.resize(TextureCache::kHashBuckets);
+        CachedTexture sample{};
+        sample.image = source.astc_scratch_img_;
+        sample.gpu_va = 0x12340000u;
+        sample.width = sample.height = 128;
+        sample.hash_bytes = sample.guest_bytes = 65536;
+        sample.has_content_hash = true;
+        sample.last_frame = 640;
+        sample.content_hash = 0x12345678u;
+        const auto slot = TextureCache::HashKey(sample.gpu_va, sample.width, sample.height);
+        cache.RememberEviction(sample);
+        cache.LearnReuse(sample, slot);
+        if (!sample.reuse_age || cache.frame_matching_ != 1 || cache.ReusePressure() != 1) return false;
+        cache.RememberEviction(sample);
+        sample.content_hash ^= 1;
+        cache.LearnReuse(sample, slot);
+        if (sample.reuse_age || cache.frame_changed_ != 1 || cache.ReusePressure() != 1) return false;
+        cache.RememberEviction(sample);
+        sample.hash_bytes /= 2;
+        cache.LearnReuse(sample, slot);
+        if (!sample.reuse_age || cache.frame_reuploads_ != 3 || cache.ReusePressure() != 2) return false;
+        cache.RememberEviction(sample);
+        sample.view_key = 1;
+        cache.LearnReuse(sample, slot);
+        if (cache.frame_reuploads_ != 3) return false;
+
+        // A 16-block budget, 8 equally full slabs, interleaved ages.
+        // Independent LRU leaves all partially full. Grouping returns two.
+        cache.slabs_.resize(9);
+        for (auto& sl : cache.slabs_) {
+            sl.total_blocks = 16;
+            sl.used_blocks = 8;
+        }
+        cache.entries_.resize(65);
+        for (uint32_t i = 0; i < 65; ++i) {
+            auto& e = cache.entries_[i];
+            e.slab_id = (i < 64) ? static_cast<int32_t>(i % 8) : 8;
+            e.last_frame = i;
+            cache.stale_candidates_.push_back({i, 0, 0, 0});
+        }
+        // One eligible block plus a live or fence-retained block.
+        cache.slabs_[8].used_blocks = 2;
+        cache.entries_[64].last_frame = 0;
+        cache.entries_[0].reuse_age = 900;
+        const auto& order = cache.stale_candidates_;
+        cache.RankStale(false);
+        for (unsigned i = 0; i < 16; ++i)
+            if (order[i].group != i / 8 || order[i].index != (i % 8) * 8 + i / 8) return false;
+        if (order.back().index != 64) return false;
+        cache.RankStale(true);
+        return order[0].group == 1 && order[8].group == 2 &&
+               order[56].index == 64 && order[57].index == 0;
+    }
+
     static bool Recycle(TextureCache& cache) {
         const auto bytes = cache.astc_scratch_bytes_;
         const auto decoder = cache.astc_pipe_;
@@ -407,6 +464,7 @@ int main() {
 
     TextureCache cache{};
     CHECK(cache.Init(&ctx, 16u << 20), "TextureCache::Init failed");
+    CHECK(TextureWorkspaceTest::EvictionPolicy(cache), "texture age or slab eviction order changed");
     CHECK(TextureWorkspaceTest::Recycle(cache), "failed to rebind unused decoder workspace");
     SamplerRunner runner{};
     CHECK(runner.Init(&ctx), "SamplerRunner::Init failed");

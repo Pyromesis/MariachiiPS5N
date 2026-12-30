@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "shader/pipeline_cache.h"
+#include "shader/descriptor_plan.h"
 #include "gpu/tegra_regs.h"
 #include "platform/ps5/log.h"
 #include "platform/shader_reserve.h"
@@ -22,6 +23,44 @@
 namespace mariachii::shader {
 
 namespace {
+
+inline bool SpirvUsesDescriptorSet2(const std::vector<uint32_t>& spv) {
+    if (spv.size() < 6u || spv[0] != 0x07230203u) return false;
+    size_t i = 5u;
+    while (i < spv.size()) {
+        const uint32_t wc = spv[i] >> 16, op = spv[i] & 0xFFFFu;
+        if (wc == 0u || i + wc > spv.size() || op == 54u) break;
+        if (op == 71u && wc >= 4u && spv[i + 2u] == 34u && spv[i + 3u] == 2u) return true;
+        i += wc;
+    }
+    return false;
+}
+
+// SPIR-V is inspected once, after stage-local bindings and descriptor sets
+// have been assigned. Every stage accessing the heap must be accounted
+// for, and the plan is published only after the entire link is proven.
+void PlanTicAccess(CompiledPipeline& cp, const Switch2GraphicsSpirvPair& pair) {
+    cp.tic_access = {};
+    if (!cp.uses_bindless_tic_heap) return;
+    TicAccessPlan combined{};
+    auto include = [&](const std::vector<uint32_t>& words, unsigned stage, unsigned set) {
+        if (!SpirvUsesDescriptorSet2(words)) return true;
+        const auto plan = AnalyzeTicAccess(words, cp.bindings, stage, set);
+        return combined.Append(plan);
+    };
+    if (include(pair.vs_spirv, 1, 0) && include(pair.tcs_spirv, 16, 0) &&
+        include(pair.tes_spirv, 32, 0) && include(pair.gs_spirv, 8, 0) &&
+        include(pair.fs_spirv, 2, pair.split_descriptor_sets ? 1 : 0))
+        cp.tic_access = std::move(combined);
+}
+
+void PlanTicAccess(CompiledPipeline& cp, const Switch2MeshSpirvBundle& bundle) {
+    if (!cp.uses_bindless_tic_heap || SpirvUsesDescriptorSet2(bundle.task_cs_spirv) ||
+        SpirvUsesDescriptorSet2(bundle.dist_cs_spirv) || SpirvUsesDescriptorSet2(bundle.mesh_cs_spirv) ||
+        SpirvUsesDescriptorSet2(bundle.emul_vs_spirv)) return;
+    cp.tic_access = AnalyzeTicAccess(bundle.fs_spirv, cp.bindings, 2, bundle.split_descriptor_sets ? 1 : 0);
+}
+
 void PopulateBindingResolveMeta(CompiledPipeline& cp) {
     if (cp.is_compute) {
         MarkBareComputeSsboBindings(cp.bindings);
@@ -29,7 +68,7 @@ void PopulateBindingResolveMeta(CompiledPipeline& cp) {
     for (size_t bi = 0; bi < cp.bindings.size(); ++bi) {
         auto& b = cp.bindings[bi];
         b.has_adj_cbuf_binding = false;
-        if (b.type == 1u && b.indirect_offset == 0xFFFFFFFFu) {
+        if (b.type == 1u && !IsFixedGpuVaBinding(b) && b.indirect_offset == 0xFFFFFFFFu) {
             for (size_t oj = 0; oj < cp.bindings.size(); ++oj) {
                 if (oj == bi) continue;
                 const auto& ob = cp.bindings[oj];
@@ -69,25 +108,59 @@ void PopulateBindingResolveMeta(CompiledPipeline& cp) {
     std::memset(cp.ssbo_cbuf_mask, 0, sizeof(cp.ssbo_cbuf_mask));
     std::memset(cp.tex_cbuf_mask, 0, sizeof(cp.tex_cbuf_mask));
     cp.has_ssbo_handle_program = false;
+    cp.has_bda_span_table = false;
     cp.has_wr_ssbo = false;
+    cp.bindless_table_count = 0u;
+    cp.bindless_table_ssbo_bi[0] = 0xFFu;
+    cp.bindless_table_ssbo_bi[1] = 0xFFu;
     for (uint8_t bi_u8 : cp.resolve_binding_indices) {
         const auto& b = cp.bindings[bi_u8];
         const uint32_t st = StageMaskToCbufStage(b.stage_mask);
         if (b.type == 1u) {
             cp.ssbo_binding_indices.push_back(bi_u8);
-            if (b.is_written) cp.has_wr_ssbo = true;
+            if (b.is_written || IsBdaSpanTableWriteBinding(b)) cp.has_wr_ssbo = true;
+            if (IsBdaBufferTableBinding(b) || IsBdaSpanTableBinding(b)) cp.has_ssbo_handle_program = true;
+            if (IsBdaSpanTableBinding(b)) cp.has_bda_span_table = true;
+            if (IsBindlessCbufTableBinding(b)) {
+                bool dup = false;
+                for (uint8_t k = 0u; k < cp.bindless_table_count; ++k) {
+                    const auto& prev = cp.bindings[cp.bindless_table_ssbo_bi[k]];
+                    if (prev.stage_mask == b.stage_mask && prev.cbuf_index == b.cbuf_index &&
+                        prev.cbuf_offset == b.cbuf_offset) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && cp.bindless_table_count < 2u) {
+                    cp.bindless_table_ssbo_bi[cp.bindless_table_count++] = bi_u8;
+                }
+            }
+            if (IsHandleProgramSsboBinding(b) && b.handle_program < cp.handle_programs.size()) {
+                bool uses_guest = false;
+                uint32_t hmask = 0u;
+                descriptor::Scan(cp.handle_programs[b.handle_program], &hmask, nullptr, &uses_guest);
+                cp.ssbo_cbuf_mask[st] |= hmask;
+                cp.binding_cbuf_mask[st] |= hmask;
+                if (uses_guest) cp.has_ssbo_handle_program = true;
+            }
             if (b.cbuf_index < 18u) {
                 const uint32_t bit = 1u << b.cbuf_index;
                 cp.ssbo_cbuf_mask[st] |= bit;
                 cp.binding_cbuf_mask[st] |= bit;
             }
+        } else if (b.type == 3u && b.handle_program < cp.handle_programs.size() &&
+                   descriptor::IsPlan(cp.handle_programs[b.handle_program])) {
+            bool reads_memory = false;
+            descriptor::ScanPlan(cp.handle_programs[b.handle_program],&cp.binding_cbuf_mask[st],
+                                 nullptr,&reads_memory);
+            cp.has_ssbo_handle_program |= reads_memory;
         } else if (b.type == 2u || b.type == 4u || b.type == 5u) {
             cp.tex_binding_indices.push_back(bi_u8);
             if (b.cbuf_index >= 18u) continue;
             if (b.handle_program != 0xFFFFFFFFu && b.handle_program < cp.handle_programs.size()) {
                 bool uses_ssbo = false;
                 uint32_t hmask = 0u;
-                ScanSwitch2HandleProgramCbufs(cp.handle_programs[b.handle_program],
+                descriptor::Scan(cp.handle_programs[b.handle_program],
                                               &hmask, nullptr, &uses_ssbo);
                 cp.tex_cbuf_mask[st] |= hmask;
                 cp.binding_cbuf_mask[st] |= hmask;
@@ -161,10 +234,10 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
     pipe_layout_ = pipe_layout;
     color_format_ = color_format;
     entries_.clear();
-    entries_.reserve(64);
     has_ptr_list_fill_ = false;
     has_batch_transfer_ = false;
     has_any_gfx_ssbo_write_.store(false, std::memory_order_relaxed);
+    has_any_bindless_tic_heap_.store(false, std::memory_order_relaxed);
     last_saved_cache_bytes_ = 0;
     vk_pipe_cache_ = VK_NULL_HANDLE;
 #ifndef MARIACHII_HOST_BUILD
@@ -351,9 +424,89 @@ void PipelineCache::DestroyCompiledPipeline(CompiledPipeline& e) const {
     }
     e.dist_layout = VK_NULL_HANDLE;
     e.dist_desc_layout = VK_NULL_HANDLE;
+    e.task_layout = VK_NULL_HANDLE;
+    e.task_desc_layout = VK_NULL_HANDLE;
+    e.mesh_layout = VK_NULL_HANDLE;
+    e.mesh_desc_layout = VK_NULL_HANDLE;
     e.layout = VK_NULL_HANDLE;
     e.desc_layout = VK_NULL_HANDLE;
     e.desc_layout_fs = VK_NULL_HANDLE;
+}
+
+void PipelineCache::AdvanceRetireEpoch(uint64_t completed_epoch) {
+    if (completed_epoch != UINT64_MAX && completed_epoch > retire_epoch_) {
+        retire_epoch_ = completed_epoch;
+    }
+    if (retired_pipelines_.empty() || !ctx_ || !ctx_->device) return;
+    size_t kept = 0u;
+    for (size_t i = 0; i < retired_pipelines_.size(); ++i) {
+        auto& r = retired_pipelines_[i];
+        if (completed_epoch == UINT64_MAX || r.retire_after_epoch <= completed_epoch) {
+            if (r.pipeline != VK_NULL_HANDLE) ctx_->DestroyPipeline(ctx_->device, r.pipeline, nullptr);
+            if (r.layout != VK_NULL_HANDLE) ctx_->DestroyPipelineLayout(ctx_->device, r.layout, nullptr);
+            if (r.desc_layout != VK_NULL_HANDLE) ctx_->DestroyDescriptorSetLayout(ctx_->device, r.desc_layout, nullptr);
+        } else {
+            if (kept != i) retired_pipelines_[kept] = r;
+            ++kept;
+        }
+    }
+    retired_pipelines_.resize(kept);
+}
+
+VkResult PipelineCache::CreateGraphicsPipelineTiered(const VkGraphicsPipelineCreateInfo& base_ci, bool allow_tier0,
+                                                     bool* out_used_tier0, VkPipeline* out_pipe) const {
+    if (out_used_tier0) *out_used_tier0 = false;
+    *out_pipe = VK_NULL_HANDLE;
+    if (!allow_tier0) {
+        return ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &base_ci, nullptr, out_pipe);
+    }
+    if (ctx_->has_pipeline_creation_cache_control && vk_pipe_cache_ != VK_NULL_HANDLE) {
+        VkGraphicsPipelineCreateInfo probe_ci = base_ci;
+        probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        VkPipeline warm_pipe = VK_NULL_HANDLE;
+        const VkResult pr = ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &probe_ci, nullptr, &warm_pipe);
+        if (pr == VK_SUCCESS && warm_pipe != VK_NULL_HANDLE) {
+            *out_pipe = warm_pipe;
+            GlobalPsoTelemetry().warm_probe_hits.fetch_add(1u, std::memory_order_relaxed);
+            return VK_SUCCESS;
+        }
+    }
+    VkGraphicsPipelineCreateInfo t0_ci = base_ci;
+    t0_ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, VK_NULL_HANDLE, 1, &t0_ci, nullptr, out_pipe);
+    if (vr == VK_SUCCESS && *out_pipe != VK_NULL_HANDLE) {
+        if (out_used_tier0) *out_used_tier0 = true;
+        GlobalPsoTelemetry().tier0_aco_n.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return vr;
+}
+
+VkResult PipelineCache::CreateComputePipelineTiered(const VkComputePipelineCreateInfo& base_ci, bool allow_tier0,
+                                                    bool* out_used_tier0, VkPipeline* out_pipe) const {
+    if (out_used_tier0) *out_used_tier0 = false;
+    *out_pipe = VK_NULL_HANDLE;
+    if (!allow_tier0) {
+        return ctx_->CreateComputePipelines(ctx_->device, vk_pipe_cache_, 1, &base_ci, nullptr, out_pipe);
+    }
+    if (ctx_->has_pipeline_creation_cache_control && vk_pipe_cache_ != VK_NULL_HANDLE) {
+        VkComputePipelineCreateInfo probe_ci = base_ci;
+        probe_ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        VkPipeline warm_pipe = VK_NULL_HANDLE;
+        const VkResult pr = ctx_->CreateComputePipelines(ctx_->device, vk_pipe_cache_, 1, &probe_ci, nullptr, &warm_pipe);
+        if (pr == VK_SUCCESS && warm_pipe != VK_NULL_HANDLE) {
+            *out_pipe = warm_pipe;
+            GlobalPsoTelemetry().warm_probe_hits.fetch_add(1u, std::memory_order_relaxed);
+            return VK_SUCCESS;
+        }
+    }
+    VkComputePipelineCreateInfo t0_ci = base_ci;
+    t0_ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1, &t0_ci, nullptr, out_pipe);
+    if (vr == VK_SUCCESS && *out_pipe != VK_NULL_HANDLE) {
+        if (out_used_tier0) *out_used_tier0 = true;
+        GlobalPsoTelemetry().tier0_aco_n.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return vr;
 }
 
 void PipelineCache::Shutdown() {
@@ -361,7 +514,7 @@ void PipelineCache::Shutdown() {
         const auto spv = GetSpirvCompileStats();
         const auto pso = GetGlobalPsoCompileStats();
         platform::Log("cold_compile: entries=%zu | sass gfx=%llu(%.1fms) cs=%llu(%.1fms) mesh=%llu(%.1fms) stage_hits(vs=%llu fs=%llu) disk(h=%llu m=%llu) | "
-                      "aco mono=%llu(%.1fms) gpl(vs=%llu/%.1fms fs=%llu/%.1fms foi=%llu link=%llu/%.1fms) cs=%llu(%.1fms) mesh=%llu(%.1fms) async(def=%llu done=%llu)",
+                      "aco mono=%llu(%.1fms) gpl(vs=%llu/%.1fms fs=%llu/%.1fms foi=%llu link=%llu/%.1fms) cs=%llu(%.1fms) mesh=%llu(%.1fms) async(def=%llu done=%llu) tiered(t0=%llu t1=%llu warm=%llu)",
                       entries_.size(),
                       static_cast<unsigned long long>(spv.gfx_sass_compiles), static_cast<double>(spv.gfx_sass_ns) / 1e6,
                       static_cast<unsigned long long>(spv.cs_sass_compiles), static_cast<double>(spv.cs_sass_ns) / 1e6,
@@ -376,11 +529,15 @@ void PipelineCache::Shutdown() {
                       static_cast<unsigned long long>(pso.cs_aco_n), static_cast<double>(pso.cs_aco_ns) / 1e6,
                       static_cast<unsigned long long>(pso.mesh_aco_n), static_cast<double>(pso.mesh_aco_ns) / 1e6,
                       static_cast<unsigned long long>(pso.async_deferred_draws),
-                      static_cast<unsigned long long>(pso.async_completed_n));
+                      static_cast<unsigned long long>(pso.async_completed_n),
+                      static_cast<unsigned long long>(pso.tier0_aco_n),
+                      static_cast<unsigned long long>(pso.tier1_upgrade_n),
+                      static_cast<unsigned long long>(pso.warm_probe_hits));
     }
     FlushSpirvDiskCache();
     SaveDiskCache();
     if (ctx_ && ctx_->device) {
+        AdvanceRetireEpoch(UINT64_MAX);
         for (auto& e : entries_) {
             DestroyCompiledPipeline(e);
         }
@@ -393,6 +550,7 @@ void PipelineCache::Shutdown() {
     entries_.clear();
     pending_aco_.clear();
     has_any_gfx_ssbo_write_.store(false, std::memory_order_relaxed);
+    has_any_bindless_tic_heap_.store(false, std::memory_order_relaxed);
 #ifndef MARIACHII_HOST_BUILD
     platform::shader_dm_reserve.Shutdown(ReleaseReserve);
 #endif
@@ -509,12 +667,15 @@ const CompiledPipeline* PipelineCache::GetOrCompile(const Sm86Insn* vs_sass, siz
         return nullptr;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &gpci, nullptr, &pipe);
+    bool used_tier0 = false;
+    const VkResult vr = CreateGraphicsPipelineTiered(gpci, /*allow_tier0=*/false, &used_tier0, &pipe);
+    (void)used_tier0;
     arena.Finish();
     ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
     ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     GlobalPsoTelemetry().gfx_monolithic_n.fetch_add(1u, std::memory_order_relaxed);
     GlobalPsoTelemetry().gfx_monolithic_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
@@ -576,11 +737,14 @@ const CompiledPipeline* PipelineCache::GetOrCompileCompute(const Sm86Insn* cs_sa
         return nullptr;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, vk_pipe_cache_, 1, &cpci, nullptr, &pipe);
+    bool used_tier0 = false;
+    const VkResult vr = CreateComputePipelineTiered(cpci, /*allow_tier0=*/false, &used_tier0, &pipe);
+    (void)used_tier0;
     arena.Finish();
     ctx_->DestroyShaderModule(ctx_->device, cs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     GlobalPsoTelemetry().cs_aco_n.fetch_add(1u, std::memory_order_relaxed);
     GlobalPsoTelemetry().cs_aco_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
@@ -645,6 +809,9 @@ const CompiledPipeline* PipelineCache::PublishCompiledPipeline(CompiledPipeline&
     if (!cp.is_compute && cp.has_wr_ssbo) {
         has_any_gfx_ssbo_write_.store(true, std::memory_order_release);
     }
+    if (cp.uses_bindless_tic_heap) {
+        has_any_bindless_tic_heap_.store(true, std::memory_order_release);
+    }
     entries_.push_back(std::move(cp));
     if (has_vk_pipe) {
         if (is_mesh) {
@@ -692,7 +859,9 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
                                           uint64_t tcs_gpu_va,
                                           uint64_t tes_gpu_va,
                                           uint32_t tess_params,
-                                          uint32_t patch_vertices) const {
+                                          uint32_t patch_vertices,
+                                          uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
     const VkFormat eff_color_fmt = (color_fmt != VK_FORMAT_UNDEFINED) ? color_fmt : color_format_;
     const VkFormat eff_depth_fmt = depth_fmt;
@@ -714,7 +883,7 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
     const uint32_t key_draw_flags = dyn13 ? ((rt_blend != nullptr || eds3_blend) ? (draw_flags & 0x80000400u)
                                                                                  : (draw_flags & 0xFFFFF408u))
                                           : (draw_flags & 0xFFFFFFFEu);
-    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u);
+    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u) | 0x08000000u;
     const uint32_t key_stencil = dyn13 ? (stencil_state & stencil_static_mask) : stencil_state;
     const uint32_t key_cmask = eds3_cmask ? 0u : color_mask_packed;
     auto topo_class_key = [](uint32_t t) -> uint32_t {
@@ -760,9 +929,22 @@ uint64_t PipelineCache::ComputeSwitch2Key(uint64_t vs_gpu_va, uint64_t fs_gpu_va
     if (eff_depth_fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
         key ^= (static_cast<uint64_t>(eff_depth_fmt) + 1ull) * 0x9e3779b97f4a7c15ull;
     }
-    if (topology == 0u) {
-        for (const uint32_t w : pair.vs_spirv) key = (key * 1315423911ull) ^ w;
+    if (eff_samples > 1u) {
+        key ^= static_cast<uint64_t>(eff_samples) * 0x4D5341419E3779B9ull;
     }
+    // Always mix compiled SPIR-V content into the pipeline key so distinct shader variants at
+    // the same guest GPU VA (e.g. direct vs HLE indirect BaseVertex/BaseInstance draw params,
+    // tex_cb_slot, viewport transform, or reused code addresses) never collide on a stale PSO.
+    auto mix_spv = [&](const std::vector<uint32_t>& spv, uint64_t salt) {
+        if (spv.empty()) return;
+        key ^= salt ^ (static_cast<uint64_t>(spv.size()) * 0x9e3779b97f4a7c15ull);
+        for (const uint32_t w : spv) key = (key * 1315423911ull) ^ w;
+    };
+    mix_spv(pair.vs_spirv, 0x5653535056ull);
+    mix_spv(pair.fs_spirv, 0x4653535056ull);
+    mix_spv(pair.gs_spirv, 0x4753535056ull);
+    mix_spv(pair.tcs_spirv, 0x5443535056ull);
+    mix_spv(pair.tes_spirv, 0x5445535056ull);
     for (uint32_t ai = 0; ai < att_cnt; ++ai) {
         key = (key * 1315423911ull) ^ static_cast<uint64_t>(att_fmts[ai]);
         if (rt_blend != nullptr && !eds3_blend) {
@@ -807,10 +989,20 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                          uint64_t tcs_gpu_va,
                                          uint64_t tes_gpu_va,
                                          uint32_t tess_params,
-                                         uint32_t patch_vertices) const {
+                                         uint32_t patch_vertices,
+                                         bool allow_tier0,
+                                         uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     if (out_transient_oom) *out_transient_oom = false;
     if (!out_cp) return false;
-    if (!ctx_ || !ctx_->device || !pair.ok || pair.vs_spirv.empty()) {
+    auto valid_spv = [](const std::vector<uint32_t>& s) {
+        return s.size() >= 5u && s[0] == 0x07230203u;
+    };
+    if (!ctx_ || !ctx_->device || !pair.ok || !valid_spv(pair.vs_spirv) ||
+        (!pair.fs_spirv.empty() && !valid_spv(pair.fs_spirv)) ||
+        (!pair.gs_spirv.empty() && !valid_spv(pair.gs_spirv)) ||
+        (!pair.tcs_spirv.empty() && !valid_spv(pair.tcs_spirv)) ||
+        (!pair.tes_spirv.empty() && !valid_spv(pair.tes_spirv))) {
         return false;
     }
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
@@ -845,7 +1037,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                            topology, draw_flags, color_fmt, color_att_count,
                                            vb_instanced_mask, color_mask_packed, color_fmts_in,
                                            rt_blend, stencil_state, depth_fmt, gs_gpu_va,
-                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices);
+                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices, eff_samples);
     const bool has_fs = !pair.fs_spirv.empty();
     auto spv_has_exec_model = [](const std::vector<uint32_t>& spv, uint32_t want_model) -> bool {
         if (spv.size() < 8u || spv[0] != 0x07230203u) return false;
@@ -881,7 +1073,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                          ctx_->has_eds3_depth_clamp_enable && ctx_->has_eds3_alpha_to_coverage;
     if (use_gpl) {
         if (BuildSwitch2GplPipeline(key, vs_gpu_va, fs_gpu_va, pair, topology,
-                                    att_cnt, att_fmts, eff_depth_fmt, out_cp, out_transient_oom)) {
+                                    att_cnt, att_fmts, eff_depth_fmt, out_cp, out_transient_oom, allow_tier0,
+                                    ((stencil_state >> 27) & 1u) != 0u, eff_samples)) {
             return true;
         }
         if (out_transient_oom && *out_transient_oom) return false;
@@ -921,11 +1114,20 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     pcr.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS;
     pcr.offset = 0;
     pcr.size = 48u;
+    VkDescriptorSetLayout mono_sets[3]{dsl, empty_set_dsl_, bindless_heap_dsl_};
+    const bool pair_uses_heap = pair.uses_bindless_tic_heap ||
+                                SpirvUsesDescriptorSet2(pair.vs_spirv) ||
+                                SpirvUsesDescriptorSet2(pair.tcs_spirv) ||
+                                SpirvUsesDescriptorSet2(pair.tes_spirv) ||
+                                SpirvUsesDescriptorSet2(pair.gs_spirv) ||
+                                SpirvUsesDescriptorSet2(pair.fs_spirv);
+    const bool mono_heap = pair_uses_heap && bindless_heap_dsl_ != VK_NULL_HANDLE &&
+                           empty_set_dsl_ != VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &dsl;
+    plci.setLayoutCount = mono_heap ? 3u : 1u;
+    plci.pSetLayouts = mono_sets;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &pcr;
     if (ctx_->CreatePipelineLayout(ctx_->device, &plci, nullptr, &pl) != VK_SUCCESS) {
@@ -1136,8 +1338,16 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     const bool eds3_a2c = (ctx_ != nullptr && ctx_->has_eds3_alpha_to_coverage);
     const bool eds3_pmode = (ctx_ != nullptr && ctx_->has_eds3_polygon_mode);
     const bool eds3_logic = (ctx_ != nullptr && ctx_->has_eds3_logic_op_enable);
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv_ci{};
+    pv_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+    pv_ci.provokingVertexMode = (((stencil_state >> 27) & 1u) != 0u)
+                                    ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                    : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    if (ctx_ != nullptr && ctx_->has_provoking_vertex_last && ((stencil_state >> 27) & 1u) != 0u) {
+        rs.pNext = &pv_ci;
+    }
     rs.rasterizerDiscardEnable = (pair.xfb_raster_discard && !has_fs) ? VK_TRUE : VK_FALSE;
     rs.depthClampEnable = eds3_dclamp ? VK_FALSE : (((stencil_state >> 25) & 1u) ? VK_TRUE : VK_FALSE);
     rs.polygonMode = VK_POLYGON_MODE_FILL;
@@ -1149,7 +1359,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(eff_samples);
     ms.alphaToCoverageEnable = eds3_a2c
                                    ? VK_FALSE
                                    : ((((stencil_state >> 26) & 1u) && has_fs && (pair.frag_color_mask & 0x8u) != 0u)
@@ -1295,7 +1505,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         return false;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &gpci, nullptr, &pipe);
+    bool used_tier0 = false;
+    const VkResult vr = CreateGraphicsPipelineTiered(gpci, allow_tier0, &used_tier0, &pipe);
     arena.Finish();
     if (fs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
     if (gs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, gs_mod, nullptr);
@@ -1304,6 +1515,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     GlobalPsoTelemetry().gfx_monolithic_n.fetch_add(1u, std::memory_order_relaxed);
     GlobalPsoTelemetry().gfx_monolithic_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
@@ -1325,6 +1537,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     cp.layout = pl;
     cp.desc_layout = dsl;
     cp.owns_layouts = true;
+    cp.is_tier0 = used_tier0;
     cp.frag_color_mask = pair.frag_color_mask;
     cp.has_fs = has_fs;
     cp.has_tess = has_tess;
@@ -1348,6 +1561,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     std::memcpy(cp.cbuf_need_sizes[4], pair.tes_cbuf_sizes, sizeof(pair.tes_cbuf_sizes));
     cp.uses_render_area = pair.uses_render_area;
     cp.uses_rescaling = pair.uses_rescaling;
+    cp.uses_bindless_tic_heap = mono_heap;
     cp.ptr_list_fill = pair.ptr_list_fill;
     cp.has_ssbo_write = has_gs;
     cp.uses_vertex_id = false;
@@ -1379,7 +1593,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         }
     }
     for (const auto& b : pair.bindings) {
-        if (b.is_written) {
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) {
             cp.has_ssbo_write = true;
             break;
         }
@@ -1394,6 +1608,7 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
             cp.resolve_binding_indices.push_back(static_cast<uint8_t>(bi));
         }
     }
+    PlanTicAccess(cp, pair);
     PopulateBindingResolveMeta(cp);
     *out_cp = std::move(cp);
     return true;
@@ -1441,9 +1656,11 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
                                                 const Switch2SpirvOutput& cs_out,
                                                 const uint32_t workgroup[3],
                                                 CompiledPipeline* out_cp,
-                                                bool* out_transient_oom) const {
+                                                bool* out_transient_oom,
+                                                bool allow_tier0) const {
     if (out_transient_oom) *out_transient_oom = false;
-    if (!out_cp || !ctx_ || !ctx_->device || !cs_out.ok || cs_out.spirv.empty()) {
+    if (!out_cp || !ctx_ || !ctx_->device || !cs_out.ok ||
+        cs_out.spirv.size() < 5u || cs_out.spirv[0] != 0x07230203u) {
         return false;
     }
     const uint64_t wg_key = static_cast<uint64_t>(workgroup[0]) |
@@ -1496,11 +1713,15 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
         return false;
     }
     VkPushConstantRange cpcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48u};
+    VkDescriptorSetLayout cs_sets[3]{dsl, empty_set_dsl_, bindless_heap_dsl_};
+    const bool cs_uses_heap = cs_out.uses_bindless_tic_heap || SpirvUsesDescriptorSet2(cs_out.spirv);
+    const bool cs_heap = cs_uses_heap && bindless_heap_dsl_ != VK_NULL_HANDLE &&
+                         empty_set_dsl_ != VK_NULL_HANDLE;
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 1;
-    plci.pSetLayouts = &dsl;
+    plci.setLayoutCount = cs_heap ? 3u : 1u;
+    plci.pSetLayouts = cs_sets;
     plci.pushConstantRangeCount = 1;
     plci.pPushConstantRanges = &cpcr;
     if (ctx_->CreatePipelineLayout(ctx_->device, &plci, nullptr, &pl) != VK_SUCCESS) {
@@ -1546,7 +1767,10 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     cpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
     cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpci.stage.flags = (cs_uses_coop && ctx_->has_compute_full_subgroups)
+    // VUID-02784: REQUIRE_FULL_SUBGROUPS_BIT with requiredSubgroupSize=32 requires local_size_x % 32 == 0.
+    const bool full_sg_ok = ctx_->has_compute_full_subgroups &&
+                            workgroup[0] >= 32u && (workgroup[0] % 32u) == 0u;
+    cpci.stage.flags = ((cs_uses_coop && ctx_->has_compute_full_subgroups) || (cs_uses_sg && full_sg_ok))
                            ? static_cast<VkPipelineShaderStageCreateFlags>(
                                  VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT)
                            : 0u;
@@ -1565,11 +1789,13 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
         return false;
     }
     VkPipeline pipe = VK_NULL_HANDLE;
-    const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, vk_pipe_cache_, 1, &cpci, nullptr, &pipe);
+    bool used_tier0 = false;
+    const VkResult vr = CreateComputePipelineTiered(cpci, allow_tier0, &used_tier0, &pipe);
     arena.Finish();
     ctx_->DestroyShaderModule(ctx_->device, cs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     GlobalPsoTelemetry().cs_aco_n.fetch_add(1u, std::memory_order_relaxed);
     GlobalPsoTelemetry().cs_aco_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
@@ -1589,15 +1815,24 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
     cp.layout = pl;
     cp.desc_layout = dsl;
     cp.owns_layouts = true;
+    cp.is_tier0 = used_tier0;
     cp.radv_aco_us = aco_us;
     cp.is_compute = true;
     cp.uses_hmma = cs_out.uses_hmma;
     cp.batch_transfer = cs_out.batch_transfer;
     cp.vs_spirv_bytes = cs_out.spirv.size() * 4;
     cp.bindings = cs_out.bindings;
+    cp.has_ssbo_write = false;
+    for (const auto& b : cs_out.bindings) {
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) {
+            cp.has_ssbo_write = true;
+            break;
+        }
+    }
     cp.handle_programs = cs_out.handle_programs;
     cp.uses_render_area = cs_out.uses_render_area;
     cp.uses_rescaling = cs_out.uses_rescaling;
+    cp.uses_bindless_tic_heap = cs_heap;
     ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, dsl, &cp.desc_set_size);
     cp.binding_offsets.resize(cs_out.bindings.size(), 0);
     cp.resolve_binding_indices.reserve(cs_out.bindings.size());
@@ -1651,6 +1886,9 @@ const CompiledPipeline* PipelineCache::GetOrCompileSwitch2Compute(uint64_t cs_gp
     if (cp.batch_transfer.valid) {
         has_batch_transfer_ = true;
     }
+    if (cp.uses_bindless_tic_heap) {
+        has_any_bindless_tic_heap_.store(true, std::memory_order_release);
+    }
     const double aco_us = cp.radv_aco_us;
     entries_.push_back(std::move(cp));
     platform::Log("pipe_cache: RADV ACO COMPUTE PASS id=%u cs=0x%llx wg=(%u,%u,%u) | cs=%zuB bindings=%zu dsize=%zuB aco=%.2f ms",
@@ -1691,7 +1929,7 @@ const CompiledPipeline* PipelineCache::ReflectAndEnqueueSwitch2Compute(uint64_t 
                          (ssbo_sig * 0x94d049bb133111ebull) ^ 0x43533200ull;
     for (auto& e : entries_) {
         if (e.key == key && e.is_compute) {
-            if (e.aco_deferred_hmma && e.pipeline == VK_NULL_HANDLE) {
+            if (e.aco_deferred_hmma && !e.aco_failed && e.pipeline == VK_NULL_HANDLE) {
                 e.aco_deferred_hmma = false;
                 PendingAcoJob job{};
                 job.kind = PendingAcoKind::Compute;
@@ -1716,9 +1954,20 @@ const CompiledPipeline* PipelineCache::ReflectAndEnqueueSwitch2Compute(uint64_t 
     cp.batch_transfer = cs_out.batch_transfer;
     cp.vs_spirv_bytes = cs_out.spirv.size() * 4;
     cp.bindings = cs_out.bindings;
+    cp.has_ssbo_write = false;
+    for (const auto& b : cs_out.bindings) {
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) {
+            cp.has_ssbo_write = true;
+            break;
+        }
+    }
     cp.handle_programs = cs_out.handle_programs;
     cp.uses_render_area = cs_out.uses_render_area;
     cp.uses_rescaling = cs_out.uses_rescaling;
+    cp.uses_bindless_tic_heap = cs_out.uses_bindless_tic_heap || SpirvUsesDescriptorSet2(cs_out.spirv);
+    if (cp.uses_bindless_tic_heap) {
+        has_any_bindless_tic_heap_.store(true, std::memory_order_release);
+    }
     cp.resolve_binding_indices.reserve(cs_out.bindings.size());
     for (size_t bi = 0; bi < cs_out.bindings.size(); ++bi) {
         if (cs_out.bindings[bi].type != 0u && bi < 128u) {
@@ -1760,7 +2009,9 @@ uint64_t PipelineCache::ComputeSwitch2MeshKey(uint64_t task_gpu_va, uint64_t mes
                                               const VkFormat* color_fmts_in,
                                               const uint32_t* rt_blend,
                                               uint32_t stencil_state,
-                                              VkFormat depth_fmt, bool f2i_nan_indefinite) const {
+                                              VkFormat depth_fmt, bool f2i_nan_indefinite,
+                                              uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
     const VkFormat eff_color_fmt = (color_fmt != VK_FORMAT_UNDEFINED) ? color_fmt : color_format_;
     const VkFormat eff_depth_fmt = depth_fmt;
@@ -1777,7 +2028,7 @@ uint64_t PipelineCache::ComputeSwitch2MeshKey(uint64_t task_gpu_va, uint64_t mes
     const uint32_t key_draw_flags = dyn13 ? ((rt_blend != nullptr || eds3_blend) ? (draw_flags & 0x00000400u)
                                                                                  : (draw_flags & 0x7FFFF408u))
                                           : (draw_flags & 0x7FFFFFFEu);
-    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u);
+    const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u) | 0x08000000u;
     const uint32_t key_stencil = dyn13 ? (stencil_state & stencil_static_mask) : stencil_state;
     const uint32_t key_cmask = eds3_cmask ? 0u : color_mask_packed;
     uint64_t key = (f2i_nan_indefinite ? 0x5c8eb2a66c68abe3ull : 0ull) ^
@@ -1791,6 +2042,9 @@ uint64_t PipelineCache::ComputeSwitch2MeshKey(uint64_t task_gpu_va, uint64_t mes
     if (eff_depth_fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
         key ^= (static_cast<uint64_t>(eff_depth_fmt) + 1ull) * 0x9e3779b97f4a7c15ull;
     }
+    if (eff_samples > 1u) {
+        key ^= static_cast<uint64_t>(eff_samples) * 0x4D5341419E3779B9ull;
+    }
     for (uint32_t ai = 0; ai < att_cnt; ++ai) {
         key = (key * 1315423911ull) ^ static_cast<uint64_t>(att_fmts[ai]);
         if (rt_blend != nullptr && !eds3_blend) {
@@ -1799,6 +2053,10 @@ uint64_t PipelineCache::ComputeSwitch2MeshKey(uint64_t task_gpu_va, uint64_t mes
     }
     return key;
 }
+
+namespace {
+bool GplSpirvUsesSubgroup(const std::vector<uint32_t>& spv);
+} // namespace
 
 bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                              uint64_t fs_gpu_va,
@@ -1812,7 +2070,10 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
                                              uint32_t stencil_state,
                                              VkFormat depth_fmt,
                                              CompiledPipeline* out_cp,
-                                             bool* out_transient_oom) const {
+                                             bool* out_transient_oom,
+                                             bool allow_tier0,
+                                             uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     if (out_transient_oom) *out_transient_oom = false;
     if (!out_cp) return false;
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
@@ -1827,26 +2088,312 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
     const uint64_t key = ComputeSwitch2MeshKey(task_gpu_va, mesh_gpu_va, fs_gpu_va, draw_flags,
                                                color_fmt, color_att_count, color_mask_packed,
                                                color_fmts_in, rt_blend, stencil_state, depth_fmt,
-                                               bundle.f2i_nan_indefinite);
-    if (!ctx_ || !ctx_->device || !bundle.ok) return false;
+                                               bundle.f2i_nan_indefinite, eff_samples);
+    auto valid_spv = [](const std::vector<uint32_t>& s) {
+        return s.size() >= 5u && s[0] == 0x07230203u;
+    };
+    if (!ctx_ || !ctx_->device || !bundle.ok || !valid_spv(bundle.mesh_cs_spirv) ||
+        (bundle.has_task && !valid_spv(bundle.task_cs_spirv)) ||
+        (!bundle.fs_spirv.empty() && !valid_spv(bundle.fs_spirv))) {
+        return false;
+    }
 
     const uint64_t t0 = platform::NowNs();
-
     const uint32_t aux_cnt = bundle.has_task ? 4u : 1u;
-    std::vector<VkDescriptorSetLayoutBinding> vk_bindings;
-    vk_bindings.reserve(bundle.bindings.size() + aux_cnt);
-    for (const auto& b : bundle.bindings) {
+
+    auto make_vk_binding = [](const DescriptorBindingSpec& b, VkShaderStageFlags sf) {
         VkDescriptorSetLayoutBinding vb{};
         vb.binding = b.binding;
         vb.descriptorCount = b.count > 0 ? b.count : 1u;
-        vb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        vb.stageFlags = sf;
         if (b.type == 0u) vb.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         else if (b.type == 1u) vb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         else if (b.type == 2u) vb.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         else if (b.type == 4u) vb.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
         else if (b.type == 5u) vb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
         else vb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        vk_bindings.push_back(vb);
+        return vb;
+    };
+
+    const bool use_split_gpl =
+        bundle.split_descriptor_sets && ctx_->has_gpl_fast_link && dyn13 &&
+        ctx_->has_vertex_input_dynamic_state && ctx_->has_eds3_blend &&
+        ctx_->has_eds3_color_write_mask && ctx_->has_eds3_depth_clamp_enable &&
+        ctx_->has_eds3_alpha_to_coverage;
+
+    if (use_split_gpl) {
+        std::vector<VkDescriptorSetLayoutBinding> task_vk_b;
+        std::vector<VkDescriptorSetLayoutBinding> mesh_vk_b;
+        std::vector<VkDescriptorSetLayoutBinding> fs_vk_b;
+        task_vk_b.reserve(bundle.bindings.size() + 1u);
+        mesh_vk_b.reserve(bundle.bindings.size() + aux_cnt);
+        fs_vk_b.reserve(bundle.bindings.size());
+        for (const auto& b : bundle.bindings) {
+            if ((b.stage_mask & 2u) != 0u) {
+                fs_vk_b.push_back(make_vk_binding(b, VK_SHADER_STAGE_FRAGMENT_BIT));
+            } else if (bundle.has_task && (b.stage_mask & 1u) != 0u) {
+                task_vk_b.push_back(make_vk_binding(b, VK_SHADER_STAGE_COMPUTE_BIT));
+            } else {
+                mesh_vk_b.push_back(make_vk_binding(b, VK_SHADER_STAGE_COMPUTE_BIT));
+            }
+        }
+        const uint32_t task_payload_binding = static_cast<uint32_t>(task_vk_b.size());
+        if (bundle.has_task) {
+            VkDescriptorSetLayoutBinding pb{};
+            pb.binding = task_payload_binding;
+            pb.descriptorCount = 1u;
+            pb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            pb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            task_vk_b.push_back(pb);
+        }
+        for (uint32_t a = 0; a < aux_cnt; ++a) {
+            VkDescriptorSetLayoutBinding ab{};
+            ab.binding = bundle.output_binding + a;
+            ab.descriptorCount = 1u;
+            ab.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ab.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            mesh_vk_b.push_back(ab);
+        }
+        std::vector<VkDescriptorSetLayoutBinding> emul_vs_vk_b;
+        emul_vs_vk_b.reserve(bundle.has_task ? 2u : 1u);
+        {
+            VkDescriptorSetLayoutBinding ob{};
+            ob.binding = 0u;
+            ob.descriptorCount = 1u;
+            ob.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ob.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+            emul_vs_vk_b.push_back(ob);
+            if (bundle.has_task) {
+                ob.binding = 1u;
+                emul_vs_vk_b.push_back(ob);
+            }
+        }
+
+        const VkDescriptorSetLayout mesh_dsl = GetOrCreateCachedDsl(mesh_vk_b, 5u);
+        const VkDescriptorSetLayout emul_vs_dsl = GetOrCreateCachedDsl(emul_vs_vk_b, 1u);
+        const VkDescriptorSetLayout fs_dsl = GetOrCreateCachedDsl(fs_vk_b, 2u);
+        if (mesh_dsl == VK_NULL_HANDLE || emul_vs_dsl == VK_NULL_HANDLE || fs_dsl == VK_NULL_HANDLE) return false;
+        const bool mesh_with_heap = (bundle.uses_bindless_tic_heap ||
+                                     SpirvUsesDescriptorSet2(bundle.task_cs_spirv) ||
+                                     SpirvUsesDescriptorSet2(bundle.mesh_cs_spirv) ||
+                                     SpirvUsesDescriptorSet2(bundle.fs_spirv)) &&
+                                    bindless_heap_dsl_ != VK_NULL_HANDLE &&
+                                    empty_set_dsl_ != VK_NULL_HANDLE;
+        const VkPipelineLayout mesh_pl =
+            GetOrCreateSingleSetLayout(mesh_dsl, 48u, VK_SHADER_STAGE_COMPUTE_BIT, mesh_with_heap);
+        const VkPipelineLayout emul_vs_pl = GetOrCreateIndependentLayout(emul_vs_dsl, VK_NULL_HANDLE, mesh_with_heap);
+        const VkPipelineLayout fs_pl = GetOrCreateIndependentLayout(VK_NULL_HANDLE, fs_dsl, mesh_with_heap);
+        const VkPipelineLayout comb_pl = GetOrCreateIndependentLayout(emul_vs_dsl, fs_dsl, mesh_with_heap);
+        if (mesh_pl == VK_NULL_HANDLE || emul_vs_pl == VK_NULL_HANDLE ||
+            fs_pl == VK_NULL_HANDLE || comb_pl == VK_NULL_HANDLE) return false;
+
+        bool any_tier0 = false;
+        const uint64_t t_cs0 = platform::NowNs();
+        bool m_t0 = false, t_t0 = false, d_t0 = false;
+        const VkPipeline mesh_cs_pipe = GetOrCreateCachedMeshCompute(bundle.mesh_cs_spirv, mesh_pl, out_transient_oom, allow_tier0, &m_t0);
+        any_tier0 |= m_t0;
+        VkDescriptorSetLayout task_dsl = VK_NULL_HANDLE;
+        VkPipelineLayout task_pl = VK_NULL_HANDLE;
+        VkPipeline task_cs_pipe = VK_NULL_HANDLE;
+        VkDescriptorSetLayout dist_dsl = VK_NULL_HANDLE;
+        VkPipelineLayout dist_pl = VK_NULL_HANDLE;
+        VkPipeline dist_cs_pipe = VK_NULL_HANDLE;
+        if (mesh_cs_pipe != VK_NULL_HANDLE && bundle.has_task) {
+            task_dsl = GetOrCreateCachedDsl(task_vk_b, 5u);
+            if (task_dsl != VK_NULL_HANDLE) {
+                task_pl = GetOrCreateSingleSetLayout(task_dsl, 48u, VK_SHADER_STAGE_COMPUTE_BIT, mesh_with_heap);
+                if (task_pl != VK_NULL_HANDLE) {
+                    task_cs_pipe = GetOrCreateCachedMeshCompute(bundle.task_cs_spirv, task_pl, out_transient_oom, allow_tier0, &t_t0);
+                    any_tier0 |= t_t0;
+                }
+            }
+            if (!has_shared_dist_pipe_) {
+                std::vector<VkDescriptorSetLayoutBinding> db(4u);
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    db[i].binding = i;
+                    db[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    db[i].descriptorCount = 1u;
+                    db[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                }
+                dist_dsl = GetOrCreateCachedDsl(db, 4u);
+                if (dist_dsl != VK_NULL_HANDLE) {
+                    dist_pl = GetOrCreateSingleSetLayout(dist_dsl, 24u, VK_SHADER_STAGE_COMPUTE_BIT);
+                    if (dist_pl != VK_NULL_HANDLE) {
+                        dist_cs_pipe = GetOrCreateCachedMeshCompute(bundle.dist_cs_spirv, dist_pl, out_transient_oom, false, &d_t0);
+                    }
+                }
+            }
+        }
+        const uint64_t cs_ns = platform::NowNs() - t_cs0;
+        compile_ns_.fetch_add(cs_ns, std::memory_order_relaxed);
+        RecordWorkerCompileEffort(t_cs0, cs_ns);
+        if (mesh_cs_pipe == VK_NULL_HANDLE ||
+            (bundle.has_task && (task_cs_pipe == VK_NULL_HANDLE ||
+                                 (!has_shared_dist_pipe_ && dist_cs_pipe == VK_NULL_HANDLE)))) {
+            platform::Log("pipe_cache: Switch2 Mesh(GPL) compute ACO failed mesh=0x%llx task=0x%llx",
+                          static_cast<unsigned long long>(mesh_gpu_va),
+                          static_cast<unsigned long long>(task_gpu_va));
+            return false;
+        }
+
+        const uint32_t topo_class = (bundle.topology == 0u) ? 2u : ((bundle.topology == 1u) ? 1u : 0u);
+        const VkPrimitiveTopology vk_topo =
+            (bundle.topology == 0u) ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
+                                    : ((bundle.topology == 1u) ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                                                               : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        const VkPipeline vi_lib = GetOrCreateGplViLib(topo_class, vk_topo, out_transient_oom);
+        if (vi_lib == VK_NULL_HANDLE) return false;
+        bool vs_t0 = false, fs_t0 = false;
+        const VkPipeline vs_lib = GetOrCreateGplVsLib(bundle.emul_vs_spirv, emul_vs_dsl, emul_vs_pl, out_transient_oom, allow_tier0, &vs_t0, mesh_with_heap, ((stencil_state >> 27) & 1u) != 0u);
+        if (vs_lib == VK_NULL_HANDLE) return false;
+        any_tier0 |= vs_t0;
+        const bool fs_use_sg32 = ctx_->has_subgroup_size_control &&
+                                 (ctx_->subgroup_size_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
+                                 GplSpirvUsesSubgroup(bundle.fs_spirv);
+        const VkPipeline fs_lib = GetOrCreateGplFsLib(bundle.fs_spirv, true, fs_use_sg32, fs_dsl, fs_pl, out_transient_oom, allow_tier0, &fs_t0, mesh_with_heap, eff_samples);
+        if (fs_lib == VK_NULL_HANDLE) return false;
+        any_tier0 |= fs_t0;
+        const VkPipeline foi_lib = GetOrCreateGplFoiLib(att_cnt, att_fmts, eff_depth_fmt, out_transient_oom, eff_samples);
+        if (foi_lib == VK_NULL_HANDLE) return false;
+
+        const uint64_t t_link0 = platform::NowNs();
+        VkPipeline libs[4]{vi_lib, vs_lib, fs_lib, foi_lib};
+        VkPipelineLibraryCreateInfoKHR link_ci{};
+        link_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+        link_ci.libraryCount = 4u;
+        link_ci.pLibraries = libs;
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.pNext = &link_ci;
+        gpci.flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+        gpci.layout = comb_pl;
+
+        VkPipeline gfx_pipe = VK_NULL_HANDLE;
+        const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, VK_NULL_HANDLE, 1, &gpci, nullptr, &gfx_pipe);
+        const uint64_t link_ns = platform::NowNs() - t_link0;
+        compile_ns_.fetch_add(link_ns, std::memory_order_relaxed);
+        RecordWorkerCompileEffort(t_link0, link_ns);
+        const uint64_t elapsed_ns = platform::NowNs() - t0;
+        GlobalPsoTelemetry().mesh_aco_n.fetch_add(1u, std::memory_order_relaxed);
+        GlobalPsoTelemetry().mesh_aco_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+        if (vr != VK_SUCCESS || gfx_pipe == VK_NULL_HANDLE) {
+            if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
+            platform::Log("pipe_cache: Switch2 Mesh GPL fast-link failed: %d (mesh=0x%llx fs=0x%llx)",
+                          vr, static_cast<unsigned long long>(mesh_gpu_va),
+                          static_cast<unsigned long long>(fs_gpu_va));
+            return false;
+        }
+        GlobalPsoTelemetry().gpl_link_n.fetch_add(1u, std::memory_order_relaxed);
+        GlobalPsoTelemetry().gpl_link_ns.fetch_add(link_ns, std::memory_order_relaxed);
+
+        CompiledPipeline cp{};
+        cp.key = key;
+        cp.pipeline = gfx_pipe;
+        cp.layout = comb_pl;
+        cp.desc_layout = emul_vs_dsl;
+        cp.desc_layout_fs = fs_dsl;
+        cp.task_layout = task_pl;
+        cp.task_desc_layout = task_dsl;
+        cp.mesh_layout = mesh_pl;
+        cp.mesh_desc_layout = mesh_dsl;
+        cp.owns_layouts = false;
+        cp.owns_mesh_cs_pipes = false;
+        cp.uses_split_sets = true;
+        cp.is_tier0 = any_tier0;
+        cp.frag_color_mask = bundle.frag_color_mask;
+        cp.has_fs = true;
+        cp.radv_aco_us = static_cast<double>(elapsed_ns) / 1000.0;
+        cp.pipeline_id = 0;
+        cp.bindings = bundle.bindings;
+        cp.handle_programs = bundle.handle_programs;
+        bundle.ResolveConstantRanges(cp.cbuf_need_mask, cp.cbuf_need_sizes);
+        cp.uses_render_area = bundle.uses_render_area;
+        cp.uses_rescaling = bundle.uses_rescaling;
+        cp.uses_bindless_tic_heap = mesh_with_heap;
+        for (const auto& b : bundle.bindings) {
+            if (b.is_written || IsBdaSpanTableWriteBinding(b)) { cp.has_ssbo_write = true; break; }
+        }
+        cp.is_mesh_emul = true;
+        cp.mesh_has_task = bundle.has_task;
+        cp.mesh_cs_pipeline = mesh_cs_pipe;
+        cp.task_cs_pipeline = task_cs_pipe;
+        cp.dist_cs_pipeline = dist_cs_pipe;
+        cp.dist_layout = dist_pl;
+        cp.dist_desc_layout = dist_dsl;
+        cp.mesh_block_words = bundle.block_words;
+        cp.mesh_max_primitives = bundle.max_primitives;
+        cp.mesh_prim_verts = bundle.primitive_vertices;
+        cp.mesh_payload_stride = bundle.payload_stride;
+
+        const size_t align = (ctx_->desc_buf_props.descriptorBufferOffsetAlignment >= 16u)
+                                 ? static_cast<size_t>(ctx_->desc_buf_props.descriptorBufferOffsetAlignment)
+                                 : 64u;
+        auto align_up = [align](size_t v) -> size_t { return (v + align - 1u) & ~(align - 1u); };
+        size_t vs_sz = 0, fs_sz = 0, task_sz = 0, mesh_sz = 0;
+        ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, emul_vs_dsl, &vs_sz);
+        ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, fs_dsl, &fs_sz);
+        if (bundle.has_task) ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, task_dsl, &task_sz);
+        ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, mesh_dsl, &mesh_sz);
+        const size_t vs_sz_al = align_up(vs_sz);
+        const size_t fs_sz_al = align_up(fs_sz);
+        const size_t task_base = vs_sz_al + fs_sz_al;
+        const size_t task_sz_al = bundle.has_task ? align_up(task_sz) : 0u;
+        const size_t mesh_base = task_base + task_sz_al;
+        cp.desc_set_size_vs = vs_sz_al;
+        cp.desc_set_size_fs = fs_sz;
+        cp.mesh_desc_off_task = task_base;
+        cp.mesh_desc_off_mesh = mesh_base;
+        cp.desc_set_size = mesh_base + mesh_sz;
+
+        cp.binding_offsets.resize(bundle.bindings.size(), 0);
+        cp.resolve_binding_indices.reserve(bundle.bindings.size());
+        for (size_t bi = 0; bi < bundle.bindings.size(); ++bi) {
+            const auto& b = bundle.bindings[bi];
+            size_t boff = 0;
+            if ((b.stage_mask & 2u) != 0u) {
+                ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, fs_dsl, b.binding, &boff);
+                cp.binding_offsets[bi] = vs_sz_al + boff;
+            } else if (bundle.has_task && (b.stage_mask & 1u) != 0u) {
+                ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, task_dsl, b.binding, &boff);
+                cp.binding_offsets[bi] = task_base + boff;
+            } else {
+                ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, mesh_dsl, b.binding, &boff);
+                cp.binding_offsets[bi] = mesh_base + boff;
+            }
+            if (bi < 128u && b.type != 0u) {
+                cp.resolve_binding_indices.push_back(static_cast<uint8_t>(bi));
+            }
+        }
+        PlanTicAccess(cp, bundle);
+        PopulateBindingResolveMeta(cp);
+        ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, emul_vs_dsl, 0u, &cp.mesh_gfx_aux_offsets[0]);
+        if (bundle.has_task) {
+            ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, emul_vs_dsl, 1u, &cp.mesh_gfx_aux_offsets[1]);
+            size_t tpo = 0;
+            ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, task_dsl, task_payload_binding, &tpo);
+            cp.task_payload_offset = task_base + tpo;
+        }
+        for (uint32_t a = 0; a < aux_cnt; ++a) {
+            size_t mao = 0;
+            ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, mesh_dsl, bundle.output_binding + a, &mao);
+            cp.mesh_aux_offsets[a] = mesh_base + mao;
+        }
+        if (bundle.has_task && dist_dsl != VK_NULL_HANDLE) {
+            ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, dist_dsl, &cp.dist_desc_set_size);
+            for (uint32_t i = 0; i < 4u; ++i) {
+                ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, dist_dsl, i, &cp.dist_binding_offsets[i]);
+            }
+        }
+        *out_cp = std::move(cp);
+        return true;
+    }
+
+    std::vector<VkDescriptorSetLayoutBinding> vk_bindings;
+    vk_bindings.reserve(bundle.bindings.size() + aux_cnt);
+    for (const auto& b : bundle.bindings) {
+        vk_bindings.push_back(
+            make_vk_binding(b, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT));
     }
     for (uint32_t a = 0; a < aux_cnt; ++a) {
         VkDescriptorSetLayoutBinding vb{};
@@ -1859,29 +2406,40 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
 
     const VkDescriptorSetLayout dsl = GetOrCreateCachedDsl(vk_bindings, 3u);
     if (dsl == VK_NULL_HANDLE) return false;
+    const bool mono_mesh_heap = (bundle.uses_bindless_tic_heap ||
+                                 SpirvUsesDescriptorSet2(bundle.task_cs_spirv) ||
+                                 SpirvUsesDescriptorSet2(bundle.mesh_cs_spirv) ||
+                                 SpirvUsesDescriptorSet2(bundle.fs_spirv)) &&
+                                bindless_heap_dsl_ != VK_NULL_HANDLE &&
+                                empty_set_dsl_ != VK_NULL_HANDLE;
     const VkPipelineLayout pl =
-        GetOrCreateSingleSetLayout(dsl, 48u, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT);
+        GetOrCreateSingleSetLayout(dsl, 48u, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, mono_mesh_heap);
     if (pl == VK_NULL_HANDLE) return false;
 
-    const VkPipeline mesh_cs_pipe = GetOrCreateCachedMeshCompute(bundle.mesh_cs_spirv, pl, out_transient_oom);
+    bool mono_t0 = false, m_t0 = false, t_t0 = false;
+    const VkPipeline mesh_cs_pipe = GetOrCreateCachedMeshCompute(bundle.mesh_cs_spirv, pl, out_transient_oom, allow_tier0, &m_t0);
+    mono_t0 |= m_t0;
     VkPipeline task_cs_pipe = VK_NULL_HANDLE;
     VkPipeline dist_cs_pipe = VK_NULL_HANDLE;
     VkPipelineLayout dist_pl = VK_NULL_HANDLE;
     VkDescriptorSetLayout dist_dsl = VK_NULL_HANDLE;
     if (mesh_cs_pipe != VK_NULL_HANDLE && bundle.has_task) {
-        task_cs_pipe = GetOrCreateCachedMeshCompute(bundle.task_cs_spirv, pl, out_transient_oom);
-        std::vector<VkDescriptorSetLayoutBinding> db(4u);
-        for (uint32_t i = 0; i < 4u; ++i) {
-            db[i].binding = i;
-            db[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            db[i].descriptorCount = 1u;
-            db[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        }
-        dist_dsl = GetOrCreateCachedDsl(db, 4u);
-        if (dist_dsl != VK_NULL_HANDLE) {
-            dist_pl = GetOrCreateSingleSetLayout(dist_dsl, 24u, VK_SHADER_STAGE_COMPUTE_BIT);
-            if (dist_pl != VK_NULL_HANDLE) {
-                dist_cs_pipe = GetOrCreateCachedMeshCompute(bundle.dist_cs_spirv, dist_pl, out_transient_oom);
+        task_cs_pipe = GetOrCreateCachedMeshCompute(bundle.task_cs_spirv, pl, out_transient_oom, allow_tier0, &t_t0);
+        mono_t0 |= t_t0;
+        if (!has_shared_dist_pipe_) {
+            std::vector<VkDescriptorSetLayoutBinding> db(4u);
+            for (uint32_t i = 0; i < 4u; ++i) {
+                db[i].binding = i;
+                db[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                db[i].descriptorCount = 1u;
+                db[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            }
+            dist_dsl = GetOrCreateCachedDsl(db, 4u);
+            if (dist_dsl != VK_NULL_HANDLE) {
+                dist_pl = GetOrCreateSingleSetLayout(dist_dsl, 24u, VK_SHADER_STAGE_COMPUTE_BIT);
+                if (dist_pl != VK_NULL_HANDLE) {
+                    dist_cs_pipe = GetOrCreateCachedMeshCompute(bundle.dist_cs_spirv, dist_pl, out_transient_oom, false, nullptr);
+                }
             }
         }
     }
@@ -1891,7 +2449,9 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
         // PipelineCache's shared tables and destroyed cleanly in DestroyGplCaches().
         return false;
     };
-    if (mesh_cs_pipe == VK_NULL_HANDLE || (bundle.has_task && (task_cs_pipe == VK_NULL_HANDLE || dist_cs_pipe == VK_NULL_HANDLE))) {
+    if (mesh_cs_pipe == VK_NULL_HANDLE ||
+        (bundle.has_task && (task_cs_pipe == VK_NULL_HANDLE ||
+                             (!has_shared_dist_pipe_ && dist_cs_pipe == VK_NULL_HANDLE)))) {
         platform::Log("pipe_cache: Switch2 Mesh compute ACO failed mesh=0x%llx task=0x%llx",
                       static_cast<unsigned long long>(mesh_gpu_va), static_cast<unsigned long long>(task_gpu_va));
         return cleanup_fail();
@@ -1958,8 +2518,16 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
     const bool eds3_a2c = (ctx_ != nullptr && ctx_->has_eds3_alpha_to_coverage);
     const bool eds3_pmode = (ctx_ != nullptr && ctx_->has_eds3_polygon_mode);
     const bool eds3_logic = (ctx_ != nullptr && ctx_->has_eds3_logic_op_enable);
+    VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv_ci{};
+    pv_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+    pv_ci.provokingVertexMode = (((stencil_state >> 27) & 1u) != 0u)
+                                    ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                    : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT;
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    if (ctx_ != nullptr && ctx_->has_provoking_vertex_last && ((stencil_state >> 27) & 1u) != 0u) {
+        rs.pNext = &pv_ci;
+    }
     rs.depthClampEnable = eds3_dclamp ? VK_FALSE : (((stencil_state >> 25) & 1u) ? VK_TRUE : VK_FALSE);
     rs.polygonMode = VK_POLYGON_MODE_FILL;
     rs.cullMode = dyn13 ? static_cast<VkCullModeFlags>(VK_CULL_MODE_NONE)
@@ -1970,7 +2538,7 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(eff_samples);
     ms.alphaToCoverageEnable = eds3_a2c
                                    ? VK_FALSE
                                    : ((((stencil_state >> 26) & 1u) && (bundle.frag_color_mask & 0x8u) != 0u)
@@ -2089,12 +2657,15 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
         return cleanup_fail();
     }
     VkPipeline gfx_pipe = VK_NULL_HANDLE;
-    const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &gpci, nullptr, &gfx_pipe);
+    bool gfx_t0 = false;
+    const VkResult vr = CreateGraphicsPipelineTiered(gpci, allow_tier0, &gfx_t0, &gfx_pipe);
+    mono_t0 |= gfx_t0;
     arena.Finish();
     ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
     ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     GlobalPsoTelemetry().mesh_aco_n.fetch_add(1u, std::memory_order_relaxed);
     GlobalPsoTelemetry().mesh_aco_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
@@ -2112,6 +2683,7 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
     cp.desc_layout = dsl;
     cp.owns_layouts = false;
     cp.owns_mesh_cs_pipes = false;
+    cp.is_tier0 = mono_t0;
     cp.frag_color_mask = bundle.frag_color_mask;
     cp.has_fs = true;
     cp.radv_aco_us = aco_us;
@@ -2121,10 +2693,12 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
     bundle.ResolveConstantRanges(cp.cbuf_need_mask, cp.cbuf_need_sizes);
     cp.uses_render_area = bundle.uses_render_area;
     cp.uses_rescaling = bundle.uses_rescaling;
+    cp.uses_bindless_tic_heap = mono_mesh_heap;
     for (const auto& b : bundle.bindings) {
-        if (b.is_written) { cp.has_ssbo_write = true; break; }
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) { cp.has_ssbo_write = true; break; }
     }
     cp.is_mesh_emul = true;
+    cp.uses_split_sets = bundle.split_descriptor_sets;
     cp.mesh_has_task = bundle.has_task;
     cp.mesh_cs_pipeline = mesh_cs_pipe;
     cp.task_cs_pipeline = task_cs_pipe;
@@ -2145,6 +2719,7 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
             cp.resolve_binding_indices.push_back(static_cast<uint8_t>(bi));
         }
     }
+    PlanTicAccess(cp, bundle);
     PopulateBindingResolveMeta(cp);
     for (uint32_t a = 0; a < aux_cnt; ++a) {
         ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, dsl, bundle.output_binding + a,
@@ -2209,7 +2784,9 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
                                            uint64_t tcs_gpu_va,
                                            uint64_t tes_gpu_va,
                                            uint32_t tess_params,
-                                           uint32_t patch_vertices) const {
+                                           uint32_t patch_vertices,
+                                           uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     if (!out_cp || !out_job || !ctx_ || !ctx_->device || !pair.ok || pair.vs_spirv.empty()) {
         return false;
     }
@@ -2260,7 +2837,7 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
                                            topology, draw_flags, color_fmt, color_att_count,
                                            vb_instanced_mask, color_mask_packed, color_fmts_in,
                                            rt_blend, stencil_state, depth_fmt, gs_gpu_va,
-                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices);
+                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices, eff_samples);
 
     CompiledPipeline cp{};
     cp.key = key;
@@ -2285,6 +2862,10 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
     std::memcpy(cp.cbuf_need_sizes[4], pair.tes_cbuf_sizes, sizeof(pair.tes_cbuf_sizes));
     cp.uses_render_area = pair.uses_render_area;
     cp.uses_rescaling = pair.uses_rescaling;
+    cp.uses_bindless_tic_heap =
+        pair.uses_bindless_tic_heap || SpirvUsesDescriptorSet2(pair.vs_spirv) ||
+        SpirvUsesDescriptorSet2(pair.tcs_spirv) || SpirvUsesDescriptorSet2(pair.tes_spirv) ||
+        SpirvUsesDescriptorSet2(pair.gs_spirv) || SpirvUsesDescriptorSet2(pair.fs_spirv);
     cp.ptr_list_fill = pair.ptr_list_fill;
     cp.has_ssbo_write = has_gs;
     cp.uses_vertex_id = false;
@@ -2308,7 +2889,7 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
         }
     }
     for (const auto& b : pair.bindings) {
-        if (b.is_written) { cp.has_ssbo_write = true; break; }
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) { cp.has_ssbo_write = true; break; }
     }
     cp.resolve_binding_indices.reserve(pair.bindings.size());
     for (size_t bi = 0; bi < pair.bindings.size(); ++bi) {
@@ -2316,6 +2897,7 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
             cp.resolve_binding_indices.push_back(static_cast<uint8_t>(bi));
         }
     }
+    PlanTicAccess(cp, pair);
     PopulateBindingResolveMeta(cp);
 
     PendingAcoJob job{};
@@ -2354,6 +2936,7 @@ bool PipelineCache::ReflectSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_v
     }
     job.stencil_state = stencil_state;
     job.depth_fmt = depth_fmt;
+    job.msaa_samples = eff_samples;
 
     *out_cp = std::move(cp);
     *out_job = std::move(job);
@@ -2373,12 +2956,14 @@ bool PipelineCache::ReflectSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t me
                                                VkFormat depth_fmt,
                                                bool async_tag,
                                                CompiledPipeline* out_cp,
-                                               PendingAcoJob* out_job) const {
+                                               PendingAcoJob* out_job,
+                                               uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     if (!out_cp || !out_job || !ctx_ || !ctx_->device || !bundle.ok) return false;
     const uint64_t key = ComputeSwitch2MeshKey(task_gpu_va, mesh_gpu_va, fs_gpu_va, draw_flags,
                                                color_fmt, color_att_count, color_mask_packed,
                                                color_fmts_in, rt_blend, stencil_state, depth_fmt,
-                                               bundle.f2i_nan_indefinite);
+                                               bundle.f2i_nan_indefinite, eff_samples);
     CompiledPipeline cp{};
     cp.key = key;
     cp.frag_color_mask = bundle.frag_color_mask;
@@ -2388,10 +2973,14 @@ bool PipelineCache::ReflectSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t me
     bundle.ResolveConstantRanges(cp.cbuf_need_mask, cp.cbuf_need_sizes);
     cp.uses_render_area = bundle.uses_render_area;
     cp.uses_rescaling = bundle.uses_rescaling;
+    cp.uses_bindless_tic_heap =
+        bundle.uses_bindless_tic_heap || SpirvUsesDescriptorSet2(bundle.task_cs_spirv) ||
+        SpirvUsesDescriptorSet2(bundle.mesh_cs_spirv) || SpirvUsesDescriptorSet2(bundle.fs_spirv);
     for (const auto& b : bundle.bindings) {
-        if (b.is_written) { cp.has_ssbo_write = true; break; }
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) { cp.has_ssbo_write = true; break; }
     }
     cp.is_mesh_emul = true;
+    cp.uses_split_sets = bundle.split_descriptor_sets;
     cp.mesh_has_task = bundle.has_task;
     cp.mesh_block_words = bundle.block_words;
     cp.mesh_max_primitives = bundle.max_primitives;
@@ -2403,6 +2992,7 @@ bool PipelineCache::ReflectSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t me
             cp.resolve_binding_indices.push_back(static_cast<uint8_t>(bi));
         }
     }
+    PlanTicAccess(cp, bundle);
     PopulateBindingResolveMeta(cp);
 
     PendingAcoJob job{};
@@ -2427,6 +3017,7 @@ bool PipelineCache::ReflectSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t me
     }
     job.stencil_state = stencil_state;
     job.depth_fmt = depth_fmt;
+    job.msaa_samples = eff_samples;
 
     *out_cp = std::move(cp);
     *out_job = std::move(job);
@@ -2447,7 +3038,8 @@ bool PipelineCache::CompilePendingAco(const PendingAcoJob& job, CompiledPipeline
             job.has_color_fmts ? job.color_fmts : nullptr,
             job.has_rt_blend ? job.rt_blend : nullptr,
             job.stencil_state, job.depth_fmt, job.gs_gpu_va, out_vk, out_transient_oom,
-            job.tcs_gpu_va, job.tes_gpu_va, job.tess_params, job.patch_vertices);
+            job.tcs_gpu_va, job.tes_gpu_va, job.tess_params, job.patch_vertices,
+            job.allow_tier0 && !job.is_tier1_upgrade, job.msaa_samples);
     }
     if (job.kind == PendingAcoKind::Mesh) {
         return BuildSwitch2MeshPipeline(
@@ -2455,9 +3047,11 @@ bool PipelineCache::CompilePendingAco(const PendingAcoJob& job, CompiledPipeline
             job.draw_flags, job.color_fmt, job.color_att_count, job.color_mask_packed,
             job.has_color_fmts ? job.color_fmts : nullptr,
             job.has_rt_blend ? job.rt_blend : nullptr,
-            job.stencil_state, job.depth_fmt, out_vk, out_transient_oom);
+            job.stencil_state, job.depth_fmt, out_vk, out_transient_oom,
+            job.allow_tier0 && !job.is_tier1_upgrade, job.msaa_samples);
     }
-    return BuildSwitch2ComputePipeline(job.vs_gpu_va, job.cs_out, job.workgroup, out_vk, out_transient_oom);
+    return BuildSwitch2ComputePipeline(job.vs_gpu_va, job.cs_out, job.workgroup, out_vk, out_transient_oom,
+                                       job.allow_tier0 && !job.is_tier1_upgrade);
 }
 
 bool PipelineCache::CancelPendingAcoForPipeline(uint32_t pipeline_id) {
@@ -2480,8 +3074,21 @@ void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& bui
                                      bool ok, bool transient_oom) {
     if (!ok) {
         DestroyCompiledPipeline(built);
-        if (transient_oom && job.pipeline_id > 0u && job.pipeline_id <= entries_.size()) {
-            pending_aco_.push_back(std::move(job));
+        if (!job.is_tier1_upgrade && job.pipeline_id > 0u && job.pipeline_id <= entries_.size()) {
+            if (transient_oom && job.oom_retries < 2u) {
+                ++job.oom_retries;
+                pending_aco_.push_back(std::move(job));
+            } else {
+                entries_[job.pipeline_id - 1u].aco_failed = true;
+                static uint32_t s_aco_fail_logs = 0u;
+                if (s_aco_fail_logs < 32u) {
+                    ++s_aco_fail_logs;
+                    platform::Log("pipe_cache: ACO failed permanently id=%u kind=%u va=0x%llx oom=%d retries=%u",
+                                  job.pipeline_id, static_cast<unsigned>(job.kind),
+                                  static_cast<unsigned long long>(job.vs_gpu_va),
+                                  transient_oom ? 1 : 0, static_cast<unsigned>(job.oom_retries));
+                }
+            }
         }
         return;
     }
@@ -2490,6 +3097,40 @@ void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& bui
         return;
     }
     auto& dst = entries_[job.pipeline_id - 1u];
+    if (built.uses_bindless_tic_heap) {
+        has_any_bindless_tic_heap_.store(true, std::memory_order_release);
+    }
+    if (job.is_tier1_upgrade) {
+        if (dst.pipeline == VK_NULL_HANDLE || dst.key != built.key) {
+            DestroyCompiledPipeline(built);
+            return;
+        }
+        // Retire replaced Tier-0 VkPipeline (and owned monolithic layouts) safely after kFramesInFlight + 1 fences.
+        RetiredPipeline rp{};
+        rp.pipeline = dst.pipeline;
+        if (dst.owns_layouts) {
+            rp.layout = dst.layout;
+            rp.desc_layout = dst.desc_layout;
+        }
+        rp.retire_after_epoch = retire_epoch_ + 3ull;
+        retired_pipelines_.push_back(rp);
+
+        dst.pipeline = built.pipeline;
+        dst.is_tier0 = false;
+        if (built.owns_layouts) {
+            dst.layout = built.layout;
+            dst.desc_layout = built.desc_layout;
+            dst.desc_set_size = built.desc_set_size;
+            dst.binding_offsets = std::move(built.binding_offsets);
+        }
+        if (dst.is_mesh_emul) {
+            // Shared gpl_mesh_cs_cache_ handles remain owned by DestroyGplCaches() — swap directly with zero UAF.
+            if (built.mesh_cs_pipeline != VK_NULL_HANDLE) dst.mesh_cs_pipeline = built.mesh_cs_pipeline;
+            if (built.task_cs_pipeline != VK_NULL_HANDLE) dst.task_cs_pipeline = built.task_cs_pipeline;
+        }
+        GlobalPsoTelemetry().tier1_upgrade_n.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
     if (dst.pipeline != VK_NULL_HANDLE) {
         DestroyCompiledPipeline(built);
         return;
@@ -2502,6 +3143,7 @@ void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& bui
     dst.owns_layouts = built.owns_layouts;
     dst.owns_mesh_cs_pipes = built.owns_mesh_cs_pipes;
     dst.uses_split_sets = built.uses_split_sets;
+    dst.is_tier0 = built.is_tier0;
     dst.desc_set_size_vs = built.desc_set_size_vs;
     dst.desc_set_size_fs = built.desc_set_size_fs;
     dst.radv_aco_us = built.radv_aco_us;
@@ -2512,6 +3154,14 @@ void PipelineCache::CommitPendingAco(PendingAcoJob&& job, CompiledPipeline&& bui
     dst.dist_cs_pipeline = built.dist_cs_pipeline;
     dst.dist_layout = built.dist_layout;
     dst.dist_desc_layout = built.dist_desc_layout;
+    dst.task_layout = built.task_layout;
+    dst.task_desc_layout = built.task_desc_layout;
+    dst.mesh_layout = built.mesh_layout;
+    dst.mesh_desc_layout = built.mesh_desc_layout;
+    dst.mesh_desc_off_task = built.mesh_desc_off_task;
+    dst.mesh_desc_off_mesh = built.mesh_desc_off_mesh;
+    std::memcpy(dst.mesh_gfx_aux_offsets, built.mesh_gfx_aux_offsets, sizeof(dst.mesh_gfx_aux_offsets));
+    dst.task_payload_offset = built.task_payload_offset;
     std::memcpy(dst.mesh_aux_offsets, built.mesh_aux_offsets, sizeof(dst.mesh_aux_offsets));
     std::memcpy(dst.dist_binding_offsets, built.dist_binding_offsets, sizeof(dst.dist_binding_offsets));
     dst.dist_desc_set_size = built.dist_desc_set_size;
@@ -2556,10 +3206,12 @@ const CompiledPipeline* PipelineCache::FindById(uint32_t pipeline_id) const {
     return &entries_[pipeline_id - 1];
 }
 
-uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
+uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va, uint32_t* out_gfx_evicted) {
+    if (out_gfx_evicted) *out_gfx_evicted = 0u;
     if (gpu_va == 0ull) return 0u;
     const bool all = (gpu_va == UINT64_MAX);
     uint32_t evicted = 0u;
+    uint32_t gfx_evicted = 0u;
     for (auto& e : entries_) {
         const bool match = all || (e.vs_gpu_va == gpu_va) || (e.tcs_gpu_va == gpu_va) ||
                            (e.tes_gpu_va == gpu_va) || (e.gs_gpu_va == gpu_va) ||
@@ -2570,6 +3222,7 @@ uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
             e.dist_cs_pipeline == VK_NULL_HANDLE) {
             continue;
         }
+        const bool was_gfx = !e.is_compute;
         DestroyCompiledPipeline(e);
         e.key = 0ull;
         e.vs_gpu_va = 0ull;
@@ -2580,17 +3233,21 @@ uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
         e.cs_gpu_va = 0ull;
         e.has_tess = false;
         e.aco_deferred_hmma = false;
+        e.aco_failed = false;
         e.has_wr_ssbo = false;
         ++evicted;
+        if (was_gfx) ++gfx_evicted;
     }
     bool any_gfx_wr = false;
+    bool any_bl_heap = false;
     for (const auto& e : entries_) {
-        if (e.key != 0ull && !e.is_compute && e.has_wr_ssbo) {
-            any_gfx_wr = true;
-            break;
-        }
+        if (e.key == 0ull) continue;
+        if (!e.is_compute && e.has_wr_ssbo) any_gfx_wr = true;
+        if (e.uses_bindless_tic_heap) any_bl_heap = true;
+        if (any_gfx_wr && any_bl_heap) break;
     }
     has_any_gfx_ssbo_write_.store(any_gfx_wr, std::memory_order_release);
+    has_any_bindless_tic_heap_.store(any_bl_heap, std::memory_order_release);
     if (!pending_aco_.empty()) {
         pending_aco_.erase(
             std::remove_if(pending_aco_.begin(), pending_aco_.end(), [&](const PendingAcoJob& j) {
@@ -2600,6 +3257,7 @@ uint32_t PipelineCache::InvalidateShaderByVa(uint64_t gpu_va) {
             }),
             pending_aco_.end());
     }
+    if (out_gfx_evicted) *out_gfx_evicted = gfx_evicted;
     return evicted;
 }
 
@@ -2724,21 +3382,22 @@ VkDescriptorSetLayout PipelineCache::GetOrCreateCachedDsl(
 }
 
 VkPipelineLayout PipelineCache::GetOrCreateIndependentLayout(
-    VkDescriptorSetLayout dsl0, VkDescriptorSetLayout dsl1) const {
-    const LayoutPairKey key{dsl0, dsl1};
+    VkDescriptorSetLayout dsl0, VkDescriptorSetLayout dsl1, bool with_bindless_heap) const {
+    const bool use_heap = with_bindless_heap && bindless_heap_dsl_ != VK_NULL_HANDLE;
+    const LayoutPairKey key{dsl0, dsl1, use_heap};
     pthread_mutex_lock(&gpl_mtx_);
     if (auto it = gpl_layout_cache_.find(key); it != gpl_layout_cache_.end()) {
         const VkPipelineLayout out = it->second;
         pthread_mutex_unlock(&gpl_mtx_);
         return out;
     }
-    VkDescriptorSetLayout sets[2]{dsl0, dsl1};
+    VkDescriptorSetLayout sets[3]{dsl0, dsl1, bindless_heap_dsl_};
     VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS, 0, 48u};
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.flags = VK_PIPELINE_LAYOUT_CREATE_INDEPENDENT_SETS_BIT_EXT;
-    plci.setLayoutCount = 2u;
+    plci.setLayoutCount = use_heap ? 3u : 2u;
     plci.pSetLayouts = sets;
     plci.pushConstantRangeCount = 1u;
     plci.pPushConstantRanges = &pcr;
@@ -2752,13 +3411,17 @@ VkPipelineLayout PipelineCache::GetOrCreateIndependentLayout(
 }
 
 VkPipelineLayout PipelineCache::GetOrCreateSingleSetLayout(
-    VkDescriptorSetLayout dsl, uint32_t push_bytes, VkShaderStageFlags push_stages) const {
+    VkDescriptorSetLayout dsl, uint32_t push_bytes, VkShaderStageFlags push_stages,
+    bool with_bindless_heap) const {
+    const bool use_heap = with_bindless_heap && bindless_heap_dsl_ != VK_NULL_HANDLE &&
+                          empty_set_dsl_ != VK_NULL_HANDLE;
     GplHash128 h{};
     h.MixPod(uint32_t{0x534C4159u});
     const uint64_t dsl_u = reinterpret_cast<uint64_t>(dsl);
     h.MixPod(dsl_u);
     h.MixPod(push_bytes);
     h.MixPod(push_stages);
+    if (use_heap) h.MixPod(uint8_t{0xB2u});
     const GplKey128 key{h.k0, h.k1};
     pthread_mutex_lock(&gpl_mtx_);
     if (auto it = gpl_single_layout_cache_.find(key); it != gpl_single_layout_cache_.end()) {
@@ -2766,12 +3429,13 @@ VkPipelineLayout PipelineCache::GetOrCreateSingleSetLayout(
         pthread_mutex_unlock(&gpl_mtx_);
         return out;
     }
+    VkDescriptorSetLayout sets[3]{dsl, empty_set_dsl_, bindless_heap_dsl_};
     VkPushConstantRange pcr{push_stages, 0u, push_bytes};
     VkPipelineLayout pl = VK_NULL_HANDLE;
     VkPipelineLayoutCreateInfo plci{};
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    plci.setLayoutCount = 1u;
-    plci.pSetLayouts = &dsl;
+    plci.setLayoutCount = use_heap ? 3u : 1u;
+    plci.pSetLayouts = sets;
     plci.pushConstantRangeCount = push_bytes > 0u ? 1u : 0u;
     plci.pPushConstantRanges = push_bytes > 0u ? &pcr : nullptr;
     if (ctx_->CreatePipelineLayout(ctx_->device, &plci, nullptr, &pl) == VK_SUCCESS && pl != VK_NULL_HANDLE) {
@@ -2784,29 +3448,44 @@ VkPipelineLayout PipelineCache::GetOrCreateSingleSetLayout(
 }
 
 VkPipeline PipelineCache::GetOrCreateCachedMeshCompute(
-    const std::vector<uint32_t>& spv, VkPipelineLayout layout, bool* out_transient_oom) const {
+    const std::vector<uint32_t>& spv, VkPipelineLayout layout, bool* out_transient_oom,
+    bool allow_tier0, bool* out_used_tier0) const {
+    if (out_used_tier0) *out_used_tier0 = false;
     if (spv.empty() || layout == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     const bool use_sg32 = ctx_->has_subgroup_size_control &&
                           (ctx_->subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
                           GplSpirvUsesSubgroup(spv);
-    GplHash128 h{};
-    h.MixPod(uint32_t{0x4D435350u});
-    const uint64_t pl_u = reinterpret_cast<uint64_t>(layout);
-    h.MixPod(pl_u);
-    h.MixPod(static_cast<uint8_t>(use_sg32 ? 1u : 0u));
-    h.MixPod(static_cast<uint32_t>(spv.size()));
-    h.MixBytes(spv.data(), spv.size() * sizeof(uint32_t));
-    const GplKey128 key{h.k0, h.k1};
+    auto make_key = [&](uint8_t tier_tag) -> GplKey128 {
+        GplHash128 h{};
+        h.MixPod(uint32_t{0x4D435350u});
+        const uint64_t pl_u = reinterpret_cast<uint64_t>(layout);
+        h.MixPod(pl_u);
+        h.MixPod(static_cast<uint8_t>((use_sg32 ? 1u : 0u) | (tier_tag ? 2u : 0u)));
+        h.MixPod(static_cast<uint32_t>(spv.size()));
+        h.MixBytes(spv.data(), spv.size() * sizeof(uint32_t));
+        return {h.k0, h.k1};
+    };
+    const GplKey128 key_t1 = make_key(0u);
+    const GplKey128 key_t0 = make_key(1u);
+    const GplKey128 active_key = allow_tier0 ? key_t0 : key_t1;
 
     pthread_mutex_lock(&gpl_mtx_);
     for (;;) {
-        if (auto it = gpl_mesh_cs_cache_.find(key); it != gpl_mesh_cs_cache_.end()) {
+        if (auto it = gpl_mesh_cs_cache_.find(key_t1); it != gpl_mesh_cs_cache_.end()) {
             const VkPipeline out = it->second;
             pthread_mutex_unlock(&gpl_mtx_);
             return out;
         }
-        if (gpl_inflight_cs_.count(key) == 0u) {
-            gpl_inflight_cs_.insert(key);
+        if (allow_tier0) {
+            if (auto it = gpl_mesh_cs_cache_.find(key_t0); it != gpl_mesh_cs_cache_.end()) {
+                const VkPipeline out = it->second;
+                pthread_mutex_unlock(&gpl_mtx_);
+                if (out_used_tier0) *out_used_tier0 = true;
+                return out;
+            }
+        }
+        if (gpl_inflight_cs_.count(active_key) == 0u) {
+            gpl_inflight_cs_.insert(active_key);
             break;
         }
         pthread_cond_wait(&gpl_cv_, &gpl_mtx_);
@@ -2814,6 +3493,7 @@ VkPipeline PipelineCache::GetOrCreateCachedMeshCompute(
     pthread_mutex_unlock(&gpl_mtx_);
 
     VkPipeline pipe = VK_NULL_HANDLE;
+    bool used_tier0 = false;
     VkShaderModule mod = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smci{};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -2834,7 +3514,7 @@ VkPipeline PipelineCache::GetOrCreateCachedMeshCompute(
         cpci.layout = layout;
         ShaderArenaGuard arena;
         if (arena) {
-            const VkResult r = ctx_->CreateComputePipelines(ctx_->device, vk_pipe_cache_, 1, &cpci, nullptr, &pipe);
+            const VkResult r = CreateComputePipelineTiered(cpci, allow_tier0, &used_tier0, &pipe);
             arena.Finish();
             if (r != VK_SUCCESS) {
                 if (out_transient_oom && TransientAllocationFailure(r)) *out_transient_oom = true;
@@ -2846,12 +3526,21 @@ VkPipeline PipelineCache::GetOrCreateCachedMeshCompute(
         ctx_->DestroyShaderModule(ctx_->device, mod, nullptr);
     }
 
+    const GplKey128 store_key = used_tier0 ? key_t0 : key_t1;
+    VkPipeline ret = pipe;
     pthread_mutex_lock(&gpl_mtx_);
-    gpl_inflight_cs_.erase(key);
-    if (pipe != VK_NULL_HANDLE) gpl_mesh_cs_cache_.emplace(key, pipe);
+    gpl_inflight_cs_.erase(active_key);
+    if (pipe != VK_NULL_HANDLE) {
+        auto [it, inserted] = gpl_mesh_cs_cache_.emplace(store_key, pipe);
+        if (!inserted) {
+            ret = it->second;
+            ctx_->DestroyPipeline(ctx_->device, pipe, nullptr);
+        }
+    }
     pthread_cond_broadcast(&gpl_cv_);
     pthread_mutex_unlock(&gpl_mtx_);
-    return pipe;
+    if (out_used_tier0 && ret != VK_NULL_HANDLE) *out_used_tier0 = used_tier0;
+    return ret;
 }
 
 VkPipeline PipelineCache::GetOrCreateGplViLib(uint32_t topo_class, VkPrimitiveTopology vk_topo,
@@ -2905,24 +3594,46 @@ VkPipeline PipelineCache::GetOrCreateGplViLib(uint32_t topo_class, VkPrimitiveTo
 VkPipeline PipelineCache::GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_spirv,
                                               VkDescriptorSetLayout vs_dsl,
                                               VkPipelineLayout vs_layout,
-                                              bool* out_transient_oom) const {
-    GplHash128 h{};
-    h.MixPod(uint32_t{0x56534C49u});
-    const uint64_t dsl_u = reinterpret_cast<uint64_t>(vs_dsl);
-    h.MixPod(dsl_u);
-    h.MixPod(static_cast<uint32_t>(vs_spirv.size()));
-    h.MixBytes(vs_spirv.data(), vs_spirv.size() * sizeof(uint32_t));
-    const GplKey128 key{h.k0, h.k1};
+                                              bool* out_transient_oom,
+                                              bool allow_tier0,
+                                              bool* out_used_tier0,
+                                              bool with_bindless_heap,
+                                              bool provoking_vertex_last) const {
+    if (out_used_tier0) *out_used_tier0 = false;
+    const bool use_prov_last = provoking_vertex_last && ctx_ != nullptr && ctx_->has_provoking_vertex_last;
+    auto make_key = [&](uint8_t tier_tag) -> GplKey128 {
+        GplHash128 h{};
+        h.MixPod(uint32_t{0x56534C49u});
+        const uint64_t dsl_u = reinterpret_cast<uint64_t>(vs_dsl);
+        h.MixPod(dsl_u);
+        if (with_bindless_heap) h.MixPod(uint8_t{0xB2u});
+        if (use_prov_last) h.MixPod(uint8_t{0x5Au});
+        if (tier_tag != 0u) h.MixPod(tier_tag);
+        h.MixPod(static_cast<uint32_t>(vs_spirv.size()));
+        h.MixBytes(vs_spirv.data(), vs_spirv.size() * sizeof(uint32_t));
+        return {h.k0, h.k1};
+    };
+    const GplKey128 key_t1 = make_key(0u);
+    const GplKey128 key_t0 = make_key(1u);
+    const GplKey128 active_key = allow_tier0 ? key_t0 : key_t1;
 
     pthread_mutex_lock(&gpl_mtx_);
     for (;;) {
-        if (auto it = gpl_vs_libs_.find(key); it != gpl_vs_libs_.end()) {
+        if (auto it = gpl_vs_libs_.find(key_t1); it != gpl_vs_libs_.end()) {
             const VkPipeline out = it->second;
             pthread_mutex_unlock(&gpl_mtx_);
             return out;
         }
-        if (gpl_inflight_vs_.count(key) == 0u) {
-            gpl_inflight_vs_.insert(key);
+        if (allow_tier0) {
+            if (auto it = gpl_vs_libs_.find(key_t0); it != gpl_vs_libs_.end()) {
+                const VkPipeline out = it->second;
+                pthread_mutex_unlock(&gpl_mtx_);
+                if (out_used_tier0) *out_used_tier0 = true;
+                return out;
+            }
+        }
+        if (gpl_inflight_vs_.count(active_key) == 0u) {
+            gpl_inflight_vs_.insert(active_key);
             break;
         }
         pthread_cond_wait(&gpl_cv_, &gpl_mtx_);
@@ -2931,6 +3642,7 @@ VkPipeline PipelineCache::GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_sp
 
     const uint64_t t0 = platform::NowNs();
     VkPipeline lib = VK_NULL_HANDLE;
+    bool used_tier0 = false;
     VkShaderModule vs_mod = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo vsci{};
     vsci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -2948,8 +3660,12 @@ VkPipeline PipelineCache::GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_sp
         vp.viewportCount = 1u;
         vp.scissorCount = 1u;
 
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv_ci{};
+        pv_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT;
+        pv_ci.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
         VkPipelineRasterizationStateCreateInfo rs{};
         rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        if (use_prov_last) rs.pNext = &pv_ci;
         rs.rasterizerDiscardEnable = VK_FALSE;
         rs.depthClampEnable = VK_FALSE;
         rs.polygonMode = VK_POLYGON_MODE_FILL;
@@ -2994,7 +3710,7 @@ VkPipeline PipelineCache::GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_sp
 
         ShaderArenaGuard arena;
         if (arena) {
-            const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &gpci, nullptr, &lib);
+            const VkResult vr = CreateGraphicsPipelineTiered(gpci, allow_tier0, &used_tier0, &lib);
             arena.Finish();
             if (vr != VK_SUCCESS) {
                 if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
@@ -3007,45 +3723,84 @@ VkPipeline PipelineCache::GetOrCreateGplVsLib(const std::vector<uint32_t>& vs_sp
     }
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     if (lib != VK_NULL_HANDLE) {
         GlobalPsoTelemetry().gpl_vs_lib_n.fetch_add(1u, std::memory_order_relaxed);
         GlobalPsoTelemetry().gpl_vs_lib_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+#ifndef MARIACHII_PUBLIC_BUILD
+        if (elapsed_ns >= 15'000'000ull) {
+            platform::Log("pipe_cache: slow gpl_vs %.2f ms (spv=%zu B, tier0=%u)",
+                          static_cast<double>(elapsed_ns) / 1e6,
+                          vs_spirv.size() * sizeof(uint32_t), used_tier0 ? 1u : 0u);
+        }
+#endif
     }
 
+    const GplKey128 store_key = used_tier0 ? key_t0 : key_t1;
+    VkPipeline ret = lib;
     pthread_mutex_lock(&gpl_mtx_);
-    gpl_inflight_vs_.erase(key);
-    if (lib != VK_NULL_HANDLE) gpl_vs_libs_.emplace(key, lib);
+    gpl_inflight_vs_.erase(active_key);
+    if (lib != VK_NULL_HANDLE) {
+        auto [it, inserted] = gpl_vs_libs_.emplace(store_key, lib);
+        if (!inserted) {
+            ret = it->second;
+            ctx_->DestroyPipeline(ctx_->device, lib, nullptr);
+        }
+    }
     pthread_cond_broadcast(&gpl_cv_);
     pthread_mutex_unlock(&gpl_mtx_);
-    return lib;
+    if (out_used_tier0 && ret != VK_NULL_HANDLE) *out_used_tier0 = used_tier0;
+    return ret;
 }
 
 VkPipeline PipelineCache::GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_spirv,
                                               bool has_fs, bool use_sg32,
                                               VkDescriptorSetLayout fs_dsl,
                                               VkPipelineLayout fs_layout,
-                                              bool* out_transient_oom) const {
-    GplHash128 h{};
-    h.MixPod(uint32_t{0x46534C49u});
-    const uint64_t dsl_u = reinterpret_cast<uint64_t>(fs_dsl);
-    h.MixPod(dsl_u);
-    const uint8_t flags = (has_fs ? 1u : 0u) | (use_sg32 ? 2u : 0u);
-    h.MixPod(flags);
-    if (has_fs) {
-        h.MixPod(static_cast<uint32_t>(fs_spirv.size()));
-        h.MixBytes(fs_spirv.data(), fs_spirv.size() * sizeof(uint32_t));
-    }
-    const GplKey128 key{h.k0, h.k1};
+                                              bool* out_transient_oom,
+                                              bool allow_tier0,
+                                              bool* out_used_tier0,
+                                              bool with_bindless_heap,
+                                              uint8_t msaa_samples) const {
+    if (out_used_tier0) *out_used_tier0 = false;
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
+    auto make_key = [&](uint8_t tier_tag) -> GplKey128 {
+        GplHash128 h{};
+        h.MixPod(uint32_t{0x46534C49u});
+        const uint64_t dsl_u = reinterpret_cast<uint64_t>(fs_dsl);
+        h.MixPod(dsl_u);
+        const uint8_t flags = (has_fs ? 1u : 0u) | (use_sg32 ? 2u : 0u) | (tier_tag ? 4u : 0u) |
+                              (with_bindless_heap ? 8u : 0u);
+        h.MixPod(flags);
+        if (eff_samples > 1u) h.MixPod(eff_samples);
+        if (has_fs) {
+            h.MixPod(static_cast<uint32_t>(fs_spirv.size()));
+            h.MixBytes(fs_spirv.data(), fs_spirv.size() * sizeof(uint32_t));
+        }
+        return {h.k0, h.k1};
+    };
+    const bool eff_allow_t0 = allow_tier0 && has_fs;
+    const GplKey128 key_t1 = make_key(0u);
+    const GplKey128 key_t0 = make_key(1u);
+    const GplKey128 active_key = eff_allow_t0 ? key_t0 : key_t1;
 
     pthread_mutex_lock(&gpl_mtx_);
     for (;;) {
-        if (auto it = gpl_fs_libs_.find(key); it != gpl_fs_libs_.end()) {
+        if (auto it = gpl_fs_libs_.find(key_t1); it != gpl_fs_libs_.end()) {
             const VkPipeline out = it->second;
             pthread_mutex_unlock(&gpl_mtx_);
             return out;
         }
-        if (gpl_inflight_fs_.count(key) == 0u) {
-            gpl_inflight_fs_.insert(key);
+        if (eff_allow_t0) {
+            if (auto it = gpl_fs_libs_.find(key_t0); it != gpl_fs_libs_.end()) {
+                const VkPipeline out = it->second;
+                pthread_mutex_unlock(&gpl_mtx_);
+                if (out_used_tier0) *out_used_tier0 = true;
+                return out;
+            }
+        }
+        if (gpl_inflight_fs_.count(active_key) == 0u) {
+            gpl_inflight_fs_.insert(active_key);
             break;
         }
         pthread_cond_wait(&gpl_cv_, &gpl_mtx_);
@@ -3054,6 +3809,7 @@ VkPipeline PipelineCache::GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_sp
 
     const uint64_t t0 = platform::NowNs();
     VkPipeline lib = VK_NULL_HANDLE;
+    bool used_tier0 = false;
     VkShaderModule fs_mod = VK_NULL_HANDLE;
     bool mod_ok = true;
     if (has_fs) {
@@ -3085,7 +3841,7 @@ VkPipeline PipelineCache::GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_sp
 
         VkPipelineMultisampleStateCreateInfo ms{};
         ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(eff_samples);
         ms.alphaToCoverageEnable = VK_FALSE;
 
         VkDynamicState dyn_states[8]{
@@ -3123,7 +3879,7 @@ VkPipeline PipelineCache::GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_sp
 
         ShaderArenaGuard arena;
         if (arena) {
-            const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, vk_pipe_cache_, 1, &gpci, nullptr, &lib);
+            const VkResult vr = CreateGraphicsPipelineTiered(gpci, eff_allow_t0, &used_tier0, &lib);
             arena.Finish();
             if (vr != VK_SUCCESS) {
                 if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
@@ -3136,25 +3892,45 @@ VkPipeline PipelineCache::GetOrCreateGplFsLib(const std::vector<uint32_t>& fs_sp
     }
     const uint64_t elapsed_ns = platform::NowNs() - t0;
     compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t0, elapsed_ns);
     if (lib != VK_NULL_HANDLE) {
         GlobalPsoTelemetry().gpl_fs_lib_n.fetch_add(1u, std::memory_order_relaxed);
         GlobalPsoTelemetry().gpl_fs_lib_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+#ifndef MARIACHII_PUBLIC_BUILD
+        if (elapsed_ns >= 15'000'000ull) {
+            platform::Log("pipe_cache: slow gpl_fs %.2f ms (spv=%zu B, tier0=%u)",
+                          static_cast<double>(elapsed_ns) / 1e6,
+                          fs_spirv.size() * sizeof(uint32_t), used_tier0 ? 1u : 0u);
+        }
+#endif
     }
 
+    const GplKey128 store_key = used_tier0 ? key_t0 : key_t1;
+    VkPipeline ret = lib;
     pthread_mutex_lock(&gpl_mtx_);
-    gpl_inflight_fs_.erase(key);
-    if (lib != VK_NULL_HANDLE) gpl_fs_libs_.emplace(key, lib);
+    gpl_inflight_fs_.erase(active_key);
+    if (lib != VK_NULL_HANDLE) {
+        auto [it, inserted] = gpl_fs_libs_.emplace(store_key, lib);
+        if (!inserted) {
+            ret = it->second;
+            ctx_->DestroyPipeline(ctx_->device, lib, nullptr);
+        }
+    }
     pthread_cond_broadcast(&gpl_cv_);
     pthread_mutex_unlock(&gpl_mtx_);
-    return lib;
+    if (out_used_tier0 && ret != VK_NULL_HANDLE) *out_used_tier0 = used_tier0;
+    return ret;
 }
 
 VkPipeline PipelineCache::GetOrCreateGplFoiLib(uint32_t att_cnt, const VkFormat* att_fmts,
-                                               VkFormat eff_depth_fmt, bool* out_transient_oom) const {
+                                               VkFormat eff_depth_fmt, bool* out_transient_oom,
+                                               uint8_t msaa_samples) const {
+    const uint8_t eff_samples = (msaa_samples == 2u || msaa_samples == 4u || msaa_samples == 8u) ? msaa_samples : 1u;
     GplHash128 h{};
     h.MixPod(uint32_t{0x464F494Cu});
     h.MixPod(att_cnt);
     h.MixPod(eff_depth_fmt);
+    if (eff_samples > 1u) h.MixPod(eff_samples);
     for (uint32_t ai = 0; ai < att_cnt; ++ai) h.MixPod(att_fmts[ai]);
     const GplKey128 key{h.k0, h.k1};
 
@@ -3167,7 +3943,7 @@ VkPipeline PipelineCache::GetOrCreateGplFoiLib(uint32_t att_cnt, const VkFormat*
 
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(eff_samples);
     ms.alphaToCoverageEnable = VK_FALSE;
 
     VkPipelineColorBlendAttachmentState cbas[8]{};
@@ -3240,7 +4016,10 @@ VkPipeline PipelineCache::GetOrCreateGplFoiLib(uint32_t att_cnt, const VkFormat*
 bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                             const Switch2GraphicsSpirvPair& pair, uint32_t topology,
                                             uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
-                                            CompiledPipeline* out_cp, bool* out_transient_oom) const {
+                                            CompiledPipeline* out_cp, bool* out_transient_oom,
+                                            bool allow_tier0,
+                                            bool provoking_vertex_last,
+                                            uint8_t msaa_samples) const {
     const bool has_fs = !pair.fs_spirv.empty();
     std::vector<VkDescriptorSetLayoutBinding> vs_vk_b;
     std::vector<VkDescriptorSetLayoutBinding> fs_vk_b;
@@ -3268,9 +4047,13 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     const VkDescriptorSetLayout fs_dsl = GetOrCreateCachedDsl(fs_vk_b, 2u);
     if (vs_dsl == VK_NULL_HANDLE || fs_dsl == VK_NULL_HANDLE) return false;
 
-    const VkPipelineLayout vs_layout = GetOrCreateIndependentLayout(vs_dsl, VK_NULL_HANDLE);
-    const VkPipelineLayout fs_layout = GetOrCreateIndependentLayout(VK_NULL_HANDLE, fs_dsl);
-    const VkPipelineLayout comb_layout = GetOrCreateIndependentLayout(vs_dsl, fs_dsl);
+    const bool with_heap = (pair.uses_bindless_tic_heap ||
+                            SpirvUsesDescriptorSet2(pair.vs_spirv) ||
+                            SpirvUsesDescriptorSet2(pair.fs_spirv)) &&
+                           bindless_heap_dsl_ != VK_NULL_HANDLE;
+    const VkPipelineLayout vs_layout = GetOrCreateIndependentLayout(vs_dsl, VK_NULL_HANDLE, with_heap);
+    const VkPipelineLayout fs_layout = GetOrCreateIndependentLayout(VK_NULL_HANDLE, fs_dsl, with_heap);
+    const VkPipelineLayout comb_layout = GetOrCreateIndependentLayout(vs_dsl, fs_dsl, with_heap);
     if (vs_layout == VK_NULL_HANDLE || fs_layout == VK_NULL_HANDLE || comb_layout == VK_NULL_HANDLE) return false;
 
     const bool is_line = (topology == 1u || topology == 3u || topology == 10u || topology == 11u);
@@ -3284,16 +4067,17 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     const VkPipeline vi_lib = GetOrCreateGplViLib(topo_class, vk_topo, out_transient_oom);
     if (vi_lib == VK_NULL_HANDLE) return false;
 
-    const VkPipeline vs_lib = GetOrCreateGplVsLib(pair.vs_spirv, vs_dsl, vs_layout, out_transient_oom);
+    bool vs_t0 = false, fs_t0 = false;
+    const VkPipeline vs_lib = GetOrCreateGplVsLib(pair.vs_spirv, vs_dsl, vs_layout, out_transient_oom, allow_tier0, &vs_t0, with_heap, provoking_vertex_last);
     if (vs_lib == VK_NULL_HANDLE) return false;
 
     const bool fs_use_sg32 = has_fs && ctx_->has_subgroup_size_control &&
                              (ctx_->subgroup_size_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
                              GplSpirvUsesSubgroup(pair.fs_spirv);
-    const VkPipeline fs_lib = GetOrCreateGplFsLib(pair.fs_spirv, has_fs, fs_use_sg32, fs_dsl, fs_layout, out_transient_oom);
+    const VkPipeline fs_lib = GetOrCreateGplFsLib(pair.fs_spirv, has_fs, fs_use_sg32, fs_dsl, fs_layout, out_transient_oom, allow_tier0, &fs_t0, with_heap, msaa_samples);
     if (fs_lib == VK_NULL_HANDLE) return false;
 
-    const VkPipeline foi_lib = GetOrCreateGplFoiLib(att_cnt, att_fmts, eff_depth_fmt, out_transient_oom);
+    const VkPipeline foi_lib = GetOrCreateGplFoiLib(att_cnt, att_fmts, eff_depth_fmt, out_transient_oom, msaa_samples);
     if (foi_lib == VK_NULL_HANDLE) return false;
 
     const uint64_t t_link0 = platform::NowNs();
@@ -3313,6 +4097,7 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe);
     const uint64_t link_ns = platform::NowNs() - t_link0;
     compile_ns_.fetch_add(link_ns, std::memory_order_relaxed);
+    RecordWorkerCompileEffort(t_link0, link_ns);
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
         if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
         platform::Log("pipe_cache: GPL fast-link failed: %d (vs=0x%llx fs=0x%llx)",
@@ -3331,6 +4116,7 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     cp.desc_layout_fs = fs_dsl;
     cp.owns_layouts = false;
     cp.uses_split_sets = true;
+    cp.is_tier0 = vs_t0 || fs_t0;
     cp.frag_color_mask = pair.frag_color_mask;
     cp.has_fs = has_fs;
     cp.radv_aco_us = static_cast<double>(link_ns) / 1000.0;
@@ -3351,6 +4137,7 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     std::memset(cp.cbuf_need_sizes[4], 0, sizeof(cp.cbuf_need_sizes[4]));
     cp.uses_render_area = pair.uses_render_area;
     cp.uses_rescaling = pair.uses_rescaling;
+    cp.uses_bindless_tic_heap = with_heap;
     cp.ptr_list_fill = pair.ptr_list_fill;
     cp.has_ssbo_write = false;
     cp.uses_vertex_id = false;
@@ -3374,7 +4161,7 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
         }
     }
     for (const auto& b : pair.bindings) {
-        if (b.is_written) { cp.has_ssbo_write = true; break; }
+        if (b.is_written || IsBdaSpanTableWriteBinding(b)) { cp.has_ssbo_write = true; break; }
     }
     size_t vs_sz = 0, fs_sz = 0;
     ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, vs_dsl, &vs_sz);
@@ -3401,14 +4188,477 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
             cp.resolve_binding_indices.push_back(static_cast<uint8_t>(bi));
         }
     }
+    PlanTicAccess(cp, pair);
     PopulateBindingResolveMeta(cp);
     *out_cp = std::move(cp);
     return true;
 }
 
+void PipelineCache::CollectUniqueGplStageTasks(const PendingAcoJob* jobs, uint32_t count,
+                                               std::vector<GplStageTask>* out_tasks) const {
+    if (!out_tasks) return;
+    out_tasks->clear();
+    if (!ctx_ || !ctx_->has_gpl_fast_link || !jobs || count == 0u) return;
+
+    auto map_dtype = [](uint8_t t) -> VkDescriptorType {
+        if (t == 0u) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        if (t == 1u) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        if (t == 2u) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        if (t == 4u) return VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        if (t == 5u) return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    };
+
+    std::unordered_set<GplKey128, GplKey128Hash> seen_vs;
+    std::unordered_set<GplKey128, GplKey128Hash> seen_fs;
+    std::unordered_set<GplKey128, GplKey128Hash> seen_cs;
+
+    for (uint32_t ji = 0u; ji < count; ++ji) {
+        const auto& job = jobs[ji];
+        const bool eff_t0 = job.allow_tier0 && !job.is_tier1_upgrade;
+        if (job.kind == PendingAcoKind::Graphics) {
+            const auto& pair = job.gfx_pair;
+            const bool has_tcs = !pair.tcs_spirv.empty();
+            const bool has_tes = !pair.tes_spirv.empty();
+            const bool has_gs = !pair.gs_spirv.empty();
+            const uint32_t att_cnt = (job.color_att_count <= 8u) ? job.color_att_count : 1u;
+            if (!ctx_->has_vertex_input_dynamic_state || !ctx_->has_vk13_dyn_state ||
+                !pair.split_descriptor_sets || has_tcs || has_tes || has_gs ||
+                pair.xfb_raster_discard || pair.xfb_layout_hash != 0ull || pair.vs_spirv.empty() ||
+                (att_cnt > 0u && (!ctx_->has_eds3_blend || !ctx_->has_eds3_color_write_mask)) ||
+                !ctx_->has_eds3_depth_clamp_enable || !ctx_->has_eds3_alpha_to_coverage) {
+                continue;
+            }
+            const bool has_fs = !pair.fs_spirv.empty();
+            std::vector<VkDescriptorSetLayoutBinding> vs_vk_b, fs_vk_b;
+            vs_vk_b.reserve(pair.bindings.size());
+            fs_vk_b.reserve(pair.bindings.size());
+            for (const auto& b : pair.bindings) {
+                VkDescriptorSetLayoutBinding vb{};
+                vb.binding = b.binding;
+                vb.descriptorCount = b.count > 0 ? b.count : 1u;
+                vb.descriptorType = map_dtype(b.type);
+                if ((b.stage_mask & 2u) != 0u) {
+                    vb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+                    fs_vk_b.push_back(vb);
+                } else {
+                    vb.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+                    vs_vk_b.push_back(vb);
+                }
+            }
+            const VkDescriptorSetLayout vs_dsl = GetOrCreateCachedDsl(vs_vk_b, 1u);
+            const VkDescriptorSetLayout fs_dsl = GetOrCreateCachedDsl(fs_vk_b, 2u);
+            if (vs_dsl == VK_NULL_HANDLE || fs_dsl == VK_NULL_HANDLE) continue;
+            const bool with_heap = (pair.uses_bindless_tic_heap ||
+                                    SpirvUsesDescriptorSet2(pair.vs_spirv) ||
+                                    SpirvUsesDescriptorSet2(pair.fs_spirv)) &&
+                                   bindless_heap_dsl_ != VK_NULL_HANDLE;
+            const VkPipelineLayout vs_layout = GetOrCreateIndependentLayout(vs_dsl, VK_NULL_HANDLE, with_heap);
+            const VkPipelineLayout fs_layout = GetOrCreateIndependentLayout(VK_NULL_HANDLE, fs_dsl, with_heap);
+            if (vs_layout == VK_NULL_HANDLE || fs_layout == VK_NULL_HANDLE) continue;
+
+            const bool prov_last = ((job.draw_flags & (1u << 12)) != 0u);
+            const bool use_prov_last = prov_last && ctx_->has_provoking_vertex_last;
+            auto make_vs_key = [&](uint8_t tier_tag) -> GplKey128 {
+                GplHash128 h{};
+                h.MixPod(uint32_t{0x56534C49u});
+                const uint64_t dsl_u = reinterpret_cast<uint64_t>(vs_dsl);
+                h.MixPod(dsl_u);
+                if (with_heap) h.MixPod(uint8_t{0xB2u});
+                if (use_prov_last) h.MixPod(uint8_t{0x5Au});
+                if (tier_tag != 0u) h.MixPod(tier_tag);
+                h.MixPod(static_cast<uint32_t>(pair.vs_spirv.size()));
+                h.MixBytes(pair.vs_spirv.data(), pair.vs_spirv.size() * sizeof(uint32_t));
+                return {h.k0, h.k1};
+            };
+            const GplKey128 vs_k1 = make_vs_key(0u);
+            const GplKey128 vs_k0 = make_vs_key(1u);
+            const GplKey128 vs_ak = eff_t0 ? vs_k0 : vs_k1;
+
+            const bool fs_use_sg32 = has_fs && ctx_->has_subgroup_size_control &&
+                                     (ctx_->subgroup_size_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
+                                     GplSpirvUsesSubgroup(pair.fs_spirv);
+            const uint8_t eff_samples =
+                (job.msaa_samples == 2u || job.msaa_samples == 4u || job.msaa_samples == 8u) ? job.msaa_samples : 1u;
+            const bool fs_allow_t0 = eff_t0 && has_fs;
+            auto make_fs_key = [&](uint8_t tier_tag) -> GplKey128 {
+                GplHash128 h{};
+                h.MixPod(uint32_t{0x46534C49u});
+                const uint64_t dsl_u = reinterpret_cast<uint64_t>(fs_dsl);
+                h.MixPod(dsl_u);
+                const uint8_t flags = (has_fs ? 1u : 0u) | (fs_use_sg32 ? 2u : 0u) |
+                                      (tier_tag ? 4u : 0u) | (with_heap ? 8u : 0u);
+                h.MixPod(flags);
+                if (eff_samples > 1u) h.MixPod(eff_samples);
+                if (has_fs) {
+                    h.MixPod(static_cast<uint32_t>(pair.fs_spirv.size()));
+                    h.MixBytes(pair.fs_spirv.data(), pair.fs_spirv.size() * sizeof(uint32_t));
+                }
+                return {h.k0, h.k1};
+            };
+            const GplKey128 fs_k1 = make_fs_key(0u);
+            const GplKey128 fs_k0 = make_fs_key(1u);
+            const GplKey128 fs_ak = fs_allow_t0 ? fs_k0 : fs_k1;
+
+            bool need_vs = false, need_fs = false;
+            pthread_mutex_lock(&gpl_mtx_);
+            const bool vs_cached = (gpl_vs_libs_.find(vs_k1) != gpl_vs_libs_.end()) ||
+                                   (eff_t0 && gpl_vs_libs_.find(vs_k0) != gpl_vs_libs_.end());
+            const bool fs_cached = (gpl_fs_libs_.find(fs_k1) != gpl_fs_libs_.end()) ||
+                                   (fs_allow_t0 && gpl_fs_libs_.find(fs_k0) != gpl_fs_libs_.end());
+            if (!vs_cached && seen_vs.insert(vs_ak).second) need_vs = true;
+            if (!fs_cached && seen_fs.insert(fs_ak).second) need_fs = true;
+            pthread_mutex_unlock(&gpl_mtx_);
+
+            if (need_vs) {
+                GplStageTask t{};
+                t.kind = 0u;
+                t.job_index = ji;
+                t.spirv_words = static_cast<uint32_t>(pair.vs_spirv.size());
+                t.dsl = vs_dsl;
+                t.layout = vs_layout;
+                t.with_bindless = with_heap;
+                t.prov_last = prov_last;
+                t.allow_tier0 = eff_t0;
+                out_tasks->push_back(t);
+            }
+            if (need_fs) {
+                GplStageTask t{};
+                t.kind = 1u;
+                t.job_index = ji;
+                t.spirv_words = static_cast<uint32_t>(pair.fs_spirv.size());
+                t.dsl = fs_dsl;
+                t.layout = fs_layout;
+                t.use_sg32 = fs_use_sg32;
+                t.with_bindless = with_heap;
+                t.has_fs = has_fs;
+                t.allow_tier0 = eff_t0;
+                t.msaa_samples = job.msaa_samples;
+                out_tasks->push_back(t);
+            }
+        } else if (job.kind == PendingAcoKind::Mesh) {
+            const auto& bdl = job.mesh_bundle;
+            if (!bdl.split_descriptor_sets || (bdl.has_task && !has_shared_dist_pipe_) ||
+                bdl.mesh_cs_spirv.empty() || bdl.emul_vs_spirv.empty() || bdl.fs_spirv.empty()) {
+                continue;
+            }
+            const uint32_t aux_cnt = bdl.has_task ? 4u : 1u;
+            std::vector<VkDescriptorSetLayoutBinding> task_b, mesh_b, vs_b, fs_b;
+            for (const auto& b : bdl.bindings) {
+                VkDescriptorSetLayoutBinding vb{};
+                vb.binding = b.binding;
+                vb.descriptorCount = b.count > 0 ? b.count : 1u;
+                vb.descriptorType = map_dtype(b.type);
+                if ((b.stage_mask & 2u) != 0u) {
+                    vb.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+                    fs_b.push_back(vb);
+                } else if (bdl.has_task && (b.stage_mask & 1u) != 0u) {
+                    vb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                    task_b.push_back(vb);
+                } else {
+                    vb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                    mesh_b.push_back(vb);
+                }
+            }
+            if (bdl.has_task) {
+                VkDescriptorSetLayoutBinding tb{};
+                tb.binding = static_cast<uint32_t>(task_b.size());
+                tb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                tb.descriptorCount = 1u;
+                tb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                task_b.push_back(tb);
+            }
+            for (uint32_t a = 0; a < aux_cnt; ++a) {
+                VkDescriptorSetLayoutBinding ab{};
+                ab.binding = bdl.output_binding + a;
+                ab.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                ab.descriptorCount = 1u;
+                ab.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+                mesh_b.push_back(ab);
+            }
+            for (uint32_t a = 0; a < (bdl.has_task ? 2u : 1u); ++a) {
+                VkDescriptorSetLayoutBinding vb{};
+                vb.binding = a;
+                vb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                vb.descriptorCount = 1u;
+                vb.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+                vs_b.push_back(vb);
+            }
+            const VkDescriptorSetLayout task_dsl = bdl.has_task ? GetOrCreateCachedDsl(task_b, 5u) : VK_NULL_HANDLE;
+            const VkDescriptorSetLayout mesh_dsl = GetOrCreateCachedDsl(mesh_b, 5u);
+            const VkDescriptorSetLayout vs_dsl = GetOrCreateCachedDsl(vs_b, 1u);
+            const VkDescriptorSetLayout fs_dsl = GetOrCreateCachedDsl(fs_b, 2u);
+            if (mesh_dsl == VK_NULL_HANDLE || vs_dsl == VK_NULL_HANDLE || fs_dsl == VK_NULL_HANDLE) continue;
+            if (bdl.has_task && task_dsl == VK_NULL_HANDLE) continue;
+            const bool with_heap = (bdl.uses_bindless_tic_heap ||
+                                    SpirvUsesDescriptorSet2(bdl.mesh_cs_spirv) ||
+                                    SpirvUsesDescriptorSet2(bdl.fs_spirv) ||
+                                    (bdl.has_task && SpirvUsesDescriptorSet2(bdl.task_cs_spirv))) &&
+                                   bindless_heap_dsl_ != VK_NULL_HANDLE;
+            const VkPipelineLayout task_pl = bdl.has_task
+                ? GetOrCreateSingleSetLayout(task_dsl, 48u, VK_SHADER_STAGE_COMPUTE_BIT, with_heap) : VK_NULL_HANDLE;
+            const VkPipelineLayout mesh_pl = GetOrCreateSingleSetLayout(mesh_dsl, 48u, VK_SHADER_STAGE_COMPUTE_BIT, with_heap);
+            const VkPipelineLayout vs_pl = GetOrCreateIndependentLayout(vs_dsl, VK_NULL_HANDLE, with_heap);
+            const VkPipelineLayout fs_pl = GetOrCreateIndependentLayout(VK_NULL_HANDLE, fs_dsl, with_heap);
+            if (mesh_pl == VK_NULL_HANDLE || vs_pl == VK_NULL_HANDLE || fs_pl == VK_NULL_HANDLE) continue;
+            if (bdl.has_task && task_pl == VK_NULL_HANDLE) continue;
+
+            auto make_cs_key = [&](const std::vector<uint32_t>& spv, VkPipelineLayout pl, bool sg32, uint8_t tier_tag) -> GplKey128 {
+                GplHash128 h{};
+                h.MixPod(uint32_t{0x4D435350u});
+                const uint64_t pl_u = reinterpret_cast<uint64_t>(pl);
+                h.MixPod(pl_u);
+                h.MixPod(static_cast<uint8_t>((sg32 ? 1u : 0u) | (tier_tag ? 2u : 0u)));
+                h.MixPod(static_cast<uint32_t>(spv.size()));
+                h.MixBytes(spv.data(), spv.size() * sizeof(uint32_t));
+                return {h.k0, h.k1};
+            };
+            const bool task_sg32 = bdl.has_task && ctx_->has_subgroup_size_control &&
+                                   (ctx_->subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+                                   GplSpirvUsesSubgroup(bdl.task_cs_spirv);
+            const bool mesh_sg32 = ctx_->has_subgroup_size_control &&
+                                   (ctx_->subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+                                   GplSpirvUsesSubgroup(bdl.mesh_cs_spirv);
+            const bool fs_sg32 = ctx_->has_subgroup_size_control &&
+                                 (ctx_->subgroup_size_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
+                                 GplSpirvUsesSubgroup(bdl.fs_spirv);
+            const uint8_t eff_samples =
+                (job.msaa_samples == 2u || job.msaa_samples == 4u || job.msaa_samples == 8u) ? job.msaa_samples : 1u;
+
+            GplKey128 tk1{}, tk0{}, mk1{}, mk0{}, vk1{}, vk0{}, fk1{}, fk0{};
+            if (bdl.has_task) {
+                tk1 = make_cs_key(bdl.task_cs_spirv, task_pl, task_sg32, 0u);
+                tk0 = make_cs_key(bdl.task_cs_spirv, task_pl, task_sg32, 1u);
+            }
+            mk1 = make_cs_key(bdl.mesh_cs_spirv, mesh_pl, mesh_sg32, 0u);
+            mk0 = make_cs_key(bdl.mesh_cs_spirv, mesh_pl, mesh_sg32, 1u);
+            auto make_mvs = [&](uint8_t tt) -> GplKey128 {
+                GplHash128 h{};
+                h.MixPod(uint32_t{0x56534C49u});
+                const uint64_t du = reinterpret_cast<uint64_t>(vs_dsl);
+                h.MixPod(du);
+                if (with_heap) h.MixPod(uint8_t{0xB2u});
+                if (tt != 0u) h.MixPod(tt);
+                h.MixPod(static_cast<uint32_t>(bdl.emul_vs_spirv.size()));
+                h.MixBytes(bdl.emul_vs_spirv.data(), bdl.emul_vs_spirv.size() * sizeof(uint32_t));
+                return {h.k0, h.k1};
+            };
+            auto make_mfs = [&](uint8_t tt) -> GplKey128 {
+                GplHash128 h{};
+                h.MixPod(uint32_t{0x46534C49u});
+                const uint64_t du = reinterpret_cast<uint64_t>(fs_dsl);
+                h.MixPod(du);
+                const uint8_t flags = 1u | (fs_sg32 ? 2u : 0u) | (tt ? 4u : 0u) | (with_heap ? 8u : 0u);
+                h.MixPod(flags);
+                if (eff_samples > 1u) h.MixPod(eff_samples);
+                h.MixPod(static_cast<uint32_t>(bdl.fs_spirv.size()));
+                h.MixBytes(bdl.fs_spirv.data(), bdl.fs_spirv.size() * sizeof(uint32_t));
+                return {h.k0, h.k1};
+            };
+            vk1 = make_mvs(0u); vk0 = make_mvs(1u);
+            fk1 = make_mfs(0u); fk0 = make_mfs(1u);
+
+            bool need_t = false, need_m = false, need_v = false, need_f = false;
+            pthread_mutex_lock(&gpl_mtx_);
+            if (bdl.has_task) {
+                const bool tc = (gpl_mesh_cs_cache_.find(tk1) != gpl_mesh_cs_cache_.end()) ||
+                                (eff_t0 && gpl_mesh_cs_cache_.find(tk0) != gpl_mesh_cs_cache_.end());
+                if (!tc && seen_cs.insert(eff_t0 ? tk0 : tk1).second) need_t = true;
+            }
+            const bool mc = (gpl_mesh_cs_cache_.find(mk1) != gpl_mesh_cs_cache_.end()) ||
+                            (eff_t0 && gpl_mesh_cs_cache_.find(mk0) != gpl_mesh_cs_cache_.end());
+            if (!mc && seen_cs.insert(eff_t0 ? mk0 : mk1).second) need_m = true;
+            const bool vc = (gpl_vs_libs_.find(vk1) != gpl_vs_libs_.end()) ||
+                            (eff_t0 && gpl_vs_libs_.find(vk0) != gpl_vs_libs_.end());
+            if (!vc && seen_vs.insert(eff_t0 ? vk0 : vk1).second) need_v = true;
+            const bool fc = (gpl_fs_libs_.find(fk1) != gpl_fs_libs_.end()) ||
+                            (eff_t0 && gpl_fs_libs_.find(fk0) != gpl_fs_libs_.end());
+            if (!fc && seen_fs.insert(eff_t0 ? fk0 : fk1).second) need_f = true;
+            pthread_mutex_unlock(&gpl_mtx_);
+
+            if (need_t) out_tasks->push_back({2u, ji, static_cast<uint32_t>(bdl.task_cs_spirv.size()), task_dsl, task_pl, task_sg32, with_heap, false, false, eff_t0, 1u});
+            if (need_m) out_tasks->push_back({3u, ji, static_cast<uint32_t>(bdl.mesh_cs_spirv.size()), mesh_dsl, mesh_pl, mesh_sg32, with_heap, false, false, eff_t0, 1u});
+            if (need_v) out_tasks->push_back({4u, ji, static_cast<uint32_t>(bdl.emul_vs_spirv.size()), vs_dsl, vs_pl, false, with_heap, false, false, eff_t0, 1u});
+            if (need_f) out_tasks->push_back({5u, ji, static_cast<uint32_t>(bdl.fs_spirv.size()), fs_dsl, fs_pl, fs_sg32, with_heap, false, true, eff_t0, job.msaa_samples});
+        }
+    }
+    // LPT (Longest Processing Time First): largest SPIR-V stages start immediately on Worker 0.
+    std::stable_sort(out_tasks->begin(), out_tasks->end(),
+                     [](const GplStageTask& a, const GplStageTask& b) { return a.spirv_words > b.spirv_words; });
+}
+
+bool PipelineCache::ExecuteGplStageTask(const GplStageTask& task, const PendingAcoJob& job,
+                                        bool* out_transient_oom) const {
+    if (out_transient_oom) *out_transient_oom = false;
+    switch (task.kind) {
+    case 0u:
+        return GetOrCreateGplVsLib(job.gfx_pair.vs_spirv, task.dsl, task.layout,
+                                   out_transient_oom, task.allow_tier0, nullptr,
+                                   task.with_bindless, task.prov_last) != VK_NULL_HANDLE;
+    case 1u:
+        return GetOrCreateGplFsLib(job.gfx_pair.fs_spirv, task.has_fs, task.use_sg32,
+                                   task.dsl, task.layout, out_transient_oom,
+                                   task.allow_tier0, nullptr, task.with_bindless,
+                                   task.msaa_samples) != VK_NULL_HANDLE;
+    case 2u:
+        return GetOrCreateCachedMeshCompute(job.mesh_bundle.task_cs_spirv, task.layout,
+                                            out_transient_oom, task.allow_tier0, nullptr) != VK_NULL_HANDLE;
+    case 3u:
+        return GetOrCreateCachedMeshCompute(job.mesh_bundle.mesh_cs_spirv, task.layout,
+                                            out_transient_oom, task.allow_tier0, nullptr) != VK_NULL_HANDLE;
+    case 4u:
+        return GetOrCreateGplVsLib(job.mesh_bundle.emul_vs_spirv, task.dsl, task.layout,
+                                   out_transient_oom, task.allow_tier0, nullptr,
+                                   task.with_bindless, false) != VK_NULL_HANDLE;
+    case 5u:
+        return GetOrCreateGplFsLib(job.mesh_bundle.fs_spirv, true, task.use_sg32,
+                                   task.dsl, task.layout, out_transient_oom,
+                                   task.allow_tier0, nullptr, task.with_bindless,
+                                   task.msaa_samples) != VK_NULL_HANDLE;
+    default:
+        return false;
+    }
+}
+
 bool PipelineCache::IsGplFastLinkReady(const PendingAcoJob& job) const {
-    if (job.kind != PendingAcoKind::Graphics || !job.gfx_pair.split_descriptor_sets ||
-        ctx_ == nullptr || !ctx_->has_gpl_fast_link) {
+    if (ctx_ == nullptr || !ctx_->has_gpl_fast_link) return false;
+    auto map_dtype = [](uint8_t t) -> VkDescriptorType {
+        if (t == 0u) return VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        if (t == 1u) return VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        if (t == 2u) return VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        if (t == 4u) return VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        if (t == 5u) return VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        return VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    };
+    if (job.kind == PendingAcoKind::Mesh) {
+        const auto& bdl = job.mesh_bundle;
+        if (!bdl.split_descriptor_sets || (bdl.has_task && !has_shared_dist_pipe_)) return false;
+        const uint32_t aux_cnt = bdl.has_task ? 4u : 1u;
+        uint32_t task_cnt = 0u, mesh_cnt = 0u, fs_cnt = 0u;
+        for (const auto& b : bdl.bindings) {
+            if ((b.stage_mask & 2u) != 0u) ++fs_cnt;
+            else if (bdl.has_task && (b.stage_mask & 1u) != 0u) ++task_cnt;
+            else ++mesh_cnt;
+        }
+        GplHash128 h_task_dsl{}, h_mesh_dsl{}, h_vs_dsl{}, h_fs_dsl{};
+        h_task_dsl.MixPod(uint32_t{5u});
+        h_task_dsl.MixPod(task_cnt + 1u);
+        h_mesh_dsl.MixPod(uint32_t{5u});
+        h_mesh_dsl.MixPod(mesh_cnt + aux_cnt);
+        h_vs_dsl.MixPod(uint32_t{1u});
+        h_vs_dsl.MixPod(bdl.has_task ? 2u : 1u);
+        h_fs_dsl.MixPod(uint32_t{2u});
+        h_fs_dsl.MixPod(fs_cnt);
+        for (const auto& b : bdl.bindings) {
+            const VkDescriptorType dtype = map_dtype(b.type);
+            const uint32_t dcnt = b.count > 0 ? b.count : 1u;
+            if ((b.stage_mask & 2u) != 0u) {
+                const VkShaderStageFlags sf = VK_SHADER_STAGE_FRAGMENT_BIT;
+                h_fs_dsl.MixPod(b.binding); h_fs_dsl.MixPod(dtype); h_fs_dsl.MixPod(dcnt); h_fs_dsl.MixPod(sf);
+            } else if (bdl.has_task && (b.stage_mask & 1u) != 0u) {
+                const VkShaderStageFlags sf = VK_SHADER_STAGE_COMPUTE_BIT;
+                h_task_dsl.MixPod(b.binding); h_task_dsl.MixPod(dtype); h_task_dsl.MixPod(dcnt); h_task_dsl.MixPod(sf);
+            } else {
+                const VkShaderStageFlags sf = VK_SHADER_STAGE_COMPUTE_BIT;
+                h_mesh_dsl.MixPod(b.binding); h_mesh_dsl.MixPod(dtype); h_mesh_dsl.MixPod(dcnt); h_mesh_dsl.MixPod(sf);
+            }
+        }
+        if (bdl.has_task) {
+            const VkDescriptorType ssbo_t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            const uint32_t one = 1u;
+            const VkShaderStageFlags csf = VK_SHADER_STAGE_COMPUTE_BIT;
+            h_task_dsl.MixPod(task_cnt); h_task_dsl.MixPod(ssbo_t); h_task_dsl.MixPod(one); h_task_dsl.MixPod(csf);
+        }
+        for (uint32_t a = 0; a < aux_cnt; ++a) {
+            const uint32_t ab = bdl.output_binding + a;
+            const VkDescriptorType ssbo_t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            const uint32_t one = 1u;
+            const VkShaderStageFlags csf = VK_SHADER_STAGE_COMPUTE_BIT;
+            h_mesh_dsl.MixPod(ab); h_mesh_dsl.MixPod(ssbo_t); h_mesh_dsl.MixPod(one); h_mesh_dsl.MixPod(csf);
+        }
+        for (uint32_t a = 0; a < (bdl.has_task ? 2u : 1u); ++a) {
+            const VkDescriptorType ssbo_t = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            const uint32_t one = 1u;
+            const VkShaderStageFlags vsf = VK_SHADER_STAGE_VERTEX_BIT;
+            h_vs_dsl.MixPod(a); h_vs_dsl.MixPod(ssbo_t); h_vs_dsl.MixPod(one); h_vs_dsl.MixPod(vsf);
+        }
+        const bool fs_use_sg32 = ctx_->has_subgroup_size_control &&
+                                 (ctx_->subgroup_size_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u &&
+                                 GplSpirvUsesSubgroup(bdl.fs_spirv);
+        const bool mesh_use_sg32 = ctx_->has_subgroup_size_control &&
+                                   (ctx_->subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+                                   GplSpirvUsesSubgroup(bdl.mesh_cs_spirv);
+        const bool task_use_sg32 = bdl.has_task && ctx_->has_subgroup_size_control &&
+                                   (ctx_->subgroup_size_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+                                   GplSpirvUsesSubgroup(bdl.task_cs_spirv);
+
+        auto hash_single_layout = [](VkDescriptorSetLayout dsl) -> GplKey128 {
+            GplHash128 h{};
+            h.MixPod(uint32_t{0x534C4159u});
+            const uint64_t dsl_u = reinterpret_cast<uint64_t>(dsl);
+            h.MixPod(dsl_u);
+            h.MixPod(uint32_t{48u});
+            const VkShaderStageFlags sf = VK_SHADER_STAGE_COMPUTE_BIT;
+            h.MixPod(sf);
+            return {h.k0, h.k1};
+        };
+        auto hash_mesh_cs = [](const std::vector<uint32_t>& spv, VkPipelineLayout pl, bool sg32) -> GplKey128 {
+            GplHash128 h{};
+            h.MixPod(uint32_t{0x4D435350u});
+            const uint64_t pl_u = reinterpret_cast<uint64_t>(pl);
+            h.MixPod(pl_u);
+            h.MixPod(static_cast<uint8_t>(sg32 ? 1u : 0u));
+            h.MixPod(static_cast<uint32_t>(spv.size()));
+            h.MixBytes(spv.data(), spv.size() * sizeof(uint32_t));
+            return {h.k0, h.k1};
+        };
+
+        pthread_mutex_lock(&gpl_mtx_);
+        auto it_md = gpl_dsl_cache_.find({h_mesh_dsl.k0, h_mesh_dsl.k1});
+        auto it_vd = gpl_dsl_cache_.find({h_vs_dsl.k0, h_vs_dsl.k1});
+        auto it_fd = gpl_dsl_cache_.find({h_fs_dsl.k0, h_fs_dsl.k1});
+        bool ready = (it_md != gpl_dsl_cache_.end() && it_vd != gpl_dsl_cache_.end() && it_fd != gpl_dsl_cache_.end());
+        if (ready && bdl.has_task) {
+            auto it_td = gpl_dsl_cache_.find({h_task_dsl.k0, h_task_dsl.k1});
+            if (it_td == gpl_dsl_cache_.end()) {
+                ready = false;
+            } else {
+                auto it_tpl = gpl_single_layout_cache_.find(hash_single_layout(it_td->second));
+                ready = (it_tpl != gpl_single_layout_cache_.end()) &&
+                        (gpl_mesh_cs_cache_.find(hash_mesh_cs(bdl.task_cs_spirv, it_tpl->second, task_use_sg32)) !=
+                         gpl_mesh_cs_cache_.end());
+            }
+        }
+        if (ready) {
+            auto it_mpl = gpl_single_layout_cache_.find(hash_single_layout(it_md->second));
+            ready = (it_mpl != gpl_single_layout_cache_.end()) &&
+                    (gpl_mesh_cs_cache_.find(hash_mesh_cs(bdl.mesh_cs_spirv, it_mpl->second, mesh_use_sg32)) !=
+                     gpl_mesh_cs_cache_.end());
+        }
+        if (ready) {
+            const uint64_t vs_dsl_u = reinterpret_cast<uint64_t>(it_vd->second);
+            GplHash128 hv{};
+            hv.MixPod(uint32_t{0x56534C49u});
+            hv.MixPod(vs_dsl_u);
+            hv.MixPod(static_cast<uint32_t>(bdl.emul_vs_spirv.size()));
+            hv.MixBytes(bdl.emul_vs_spirv.data(), bdl.emul_vs_spirv.size() * sizeof(uint32_t));
+            const uint64_t fs_dsl_u = reinterpret_cast<uint64_t>(it_fd->second);
+            GplHash128 hf{};
+            hf.MixPod(uint32_t{0x46534C49u});
+            hf.MixPod(fs_dsl_u);
+            const uint8_t flags = 1u | (fs_use_sg32 ? 2u : 0u);
+            hf.MixPod(flags);
+            const uint8_t eff_msaa = (job.msaa_samples == 2u || job.msaa_samples == 4u || job.msaa_samples == 8u) ? job.msaa_samples : 1u;
+            if (eff_msaa > 1u) hf.MixPod(eff_msaa);
+            hf.MixPod(static_cast<uint32_t>(bdl.fs_spirv.size()));
+            hf.MixBytes(bdl.fs_spirv.data(), bdl.fs_spirv.size() * sizeof(uint32_t));
+            ready = (gpl_vs_libs_.find({hv.k0, hv.k1}) != gpl_vs_libs_.end()) &&
+                    (gpl_fs_libs_.find({hf.k0, hf.k1}) != gpl_fs_libs_.end());
+        }
+        pthread_mutex_unlock(&gpl_mtx_);
+        return ready;
+    }
+    if (job.kind != PendingAcoKind::Graphics || !job.gfx_pair.split_descriptor_sets) {
         return false;
     }
     const auto& pair = job.gfx_pair;
@@ -3461,9 +4711,11 @@ bool PipelineCache::IsGplFastLinkReady(const PendingAcoJob& job) const {
     }
     const uint64_t vs_dsl_u = reinterpret_cast<uint64_t>(it_vd->second);
     const uint64_t fs_dsl_u = reinterpret_cast<uint64_t>(it_fd->second);
+    const bool with_heap = pair.uses_bindless_tic_heap && bindless_heap_dsl_ != VK_NULL_HANDLE;
     GplHash128 hv{};
     hv.MixPod(uint32_t{0x56534C49u});
     hv.MixPod(vs_dsl_u);
+    if (with_heap) hv.MixPod(uint8_t{0xB2u});
     hv.MixPod(static_cast<uint32_t>(pair.vs_spirv.size()));
     hv.MixBytes(pair.vs_spirv.data(), pair.vs_spirv.size() * sizeof(uint32_t));
     const GplKey128 vs_key{hv.k0, hv.k1};
@@ -3471,8 +4723,10 @@ bool PipelineCache::IsGplFastLinkReady(const PendingAcoJob& job) const {
     GplHash128 hf{};
     hf.MixPod(uint32_t{0x46534C49u});
     hf.MixPod(fs_dsl_u);
-    const uint8_t flags = (has_fs ? 1u : 0u) | (fs_use_sg32 ? 2u : 0u);
+    const uint8_t flags = (has_fs ? 1u : 0u) | (fs_use_sg32 ? 2u : 0u) | (with_heap ? 8u : 0u);
     hf.MixPod(flags);
+    const uint8_t eff_msaa = (job.msaa_samples == 2u || job.msaa_samples == 4u || job.msaa_samples == 8u) ? job.msaa_samples : 1u;
+    if (eff_msaa > 1u) hf.MixPod(eff_msaa);
     if (has_fs) {
         hf.MixPod(static_cast<uint32_t>(pair.fs_spirv.size()));
         hf.MixBytes(pair.fs_spirv.data(), pair.fs_spirv.size() * sizeof(uint32_t));

@@ -12,11 +12,14 @@
 #include "kernel/microkernel.h"
 #include "kernel/frame_timeline.h"
 #include "keyboard_playback.h"
+#include "sol_playback.h"
+#include "checkpoint_playback.h"
+#include "live_vulkan_playback.h"
 #include "loader/nro_loader.h"
 #include "loader/pfs0_romfs.h"
 #include "memory/guest_memory.h"
 #include "platform/ps5/log.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
 
 #include <ps5platform/kernel.h>
 
@@ -39,6 +42,7 @@
 #include <vector>
 
 using namespace mariachii;
+extern "C" void mariachii_host_set_mock_pad(uint32_t, int32_t, int32_t, const void*, bool);
 
 namespace {
 
@@ -128,6 +132,7 @@ int RunMultiPadSelfTest();
 int RunKeyboardSelfTest();
 int RunLocalContentSelfTest();
 int RunGameLanguageSelfTest();
+int RunBatchCIpcSelfTest();
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--core-sched-self-test") == 0) {
@@ -145,10 +150,15 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--game-language-self-test") == 0) {
         return RunGameLanguageSelfTest();
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--batch-c-ipc-self-test") == 0) {
+        return RunBatchCIpcSelfTest();
+    }
     if (argc < 2) {
         std::fprintf(stderr,
                      "Usage: %s <path.nro> [--frames N] [--out out.png] [--timeline path.bin] [--capture-first path.mframe [--capture-frame N]] [--capture-seq path.mseq N [--capture-frame F]] [--sdmc dir] [--heap-mib M]\n"
-                     "       [--dm-mib M] [--shared-dm [--dm-reserve-mib M]] [--timeout-ms T] [--arg str] [--expect-nonblack]\n"
+                     "       [--pair-native] [--console-output] [--sol-vulkan save|restore|select|load|park|continue]\n"
+                     "       [--dm-mib M] [--shared-dm [--dm-reserve-mib M]]\n"
+                     "       [--timeout-ms T] [--arg str] [--expect-nonblack]\n"
                      "       [--expect-varies] [--expect-rgb x,y,r,g,b[,tol]] [--expect-exit]\n"
                      "       [--expect-sdmc-file rel:needle] [--expect-scene-transition]\n"
                      "       [--expect-zero-swap] [--expect-min-compacted N] [--expect-min-unpacks N] [--pass-dump]\n",
@@ -162,6 +172,9 @@ int main(int argc, char** argv) {
     const char* capture_path = nullptr;
     uint64_t capture_frame = 1;
     uint32_t capture_seq_frames = 1;
+    bool pair_native = false;
+    bool console_output = false;
+    std::string live_mode;
     std::string sdmc_dir;
     std::string custom_arg;
     uint64_t max_frames = 4;
@@ -176,6 +189,9 @@ int main(int argc, char** argv) {
     bool expect_varies = false;
     bool expect_exit = false;
     bool keyboard_playback = false;
+    bool sol_input = false;
+    const char* checkpoint_in = nullptr;
+    const char* checkpoint_out = nullptr;
     bool expect_transition = false;
     bool expect_zero_swap = false;
     uint64_t expect_min_compacted = 0;
@@ -188,6 +204,14 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             max_frames = std::strtoull(argv[++i], nullptr, 10);
             explicit_frames = true;
+        } else if (std::strcmp(argv[i], "--sol-vulkan") == 0 && i + 1 < argc) {
+            live_mode = argv[++i];
+            if (live_mode != "save" && live_mode != "restore" && live_mode != "select" &&
+                live_mode != "load" && live_mode != "park" && live_mode != "continue") return 2;
+        } else if (std::strcmp(argv[i], "--console-output") == 0) {
+            console_output = true;
+        } else if (std::strcmp(argv[i], "--pair-native") == 0) {
+            pair_native = true;
         } else if (std::strcmp(argv[i], "--capture-first") == 0 && i + 1 < argc) {
             capture_path = argv[++i];
             capture_seq_frames = 1;
@@ -233,6 +257,12 @@ int main(int argc, char** argv) {
             expect_varies = true;
         } else if (std::strcmp(argv[i], "--expect-exit") == 0) {
             expect_exit = true;
+        } else if (std::strcmp(argv[i], "--sol-input") == 0) {
+            sol_input = true;
+        } else if (std::strcmp(argv[i], "--test-cpu-ram-in") == 0 && i + 1 < argc) {
+            checkpoint_in = argv[++i];
+        } else if (std::strcmp(argv[i], "--test-cpu-ram-out") == 0 && i + 1 < argc) {
+            checkpoint_out = argv[++i];
         } else if (std::strcmp(argv[i], "--keyboard-playback") == 0) {
             keyboard_playback = true;
         } else if (std::strcmp(argv[i], "--expect-scene-transition") == 0) {
@@ -279,6 +309,22 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    const bool sol_restart = live_mode == "select" || live_mode == "park";
+    const unsigned sol_first = live_mode == "continue" ? 5 : 3;
+    const unsigned sol_last = sol_restart ? 4 : 6;
+    if (!live_mode.empty() &&
+        (std::filesystem::path(nro_path).filename() != "dm_scene_transition.nro" ||
+         custom_arg != "dm_scene_transition.nro --sol-frames" || sdmc_dir.empty() ||
+         expect_exit == sol_restart || !pair_native || !capture_path || max_frames != sol_last ||
+         capture_frame != sol_first || capture_seq_frames != sol_last - sol_first + 1)) {
+        std::fprintf(stderr, "run-nro: Vulkan checkpoint requires its matching paired Sol fixture\n");
+        return 2;
+    }
+    if ((checkpoint_in || checkpoint_out) &&
+        ((checkpoint_in && checkpoint_out) || std::filesystem::path(nro_path).filename() != "sol_state.nro")) {
+        std::fprintf(stderr, "run-nro: CPU/RAM checkpoints are restricted to the sol_state test fixture\n");
+        return 2;
+    }
     if (expect_exit && !explicit_frames) {
         max_frames = 0;
     }
@@ -355,7 +401,12 @@ int main(int argc, char** argv) {
     shader::SetHostShaderProfile(sg, is_radv);
 
     auto recorder = std::make_unique<gpu::ParallelRecorder>();
-    if (!recorder->Init(vk.get())) {
+    // Allocate console output textures for the regression fixture. Rendering
+    // stays headless, so this cannot acquire or present a physical image.
+    vk->has_swapchain = console_output;
+    const bool initialized = recorder->Init(vk.get());
+    vk->has_swapchain = false;
+    if (!initialized || (console_output && recorder->ReadbackFormat() != VK_FORMAT_B8G8R8A8_UNORM)) {
         std::fprintf(stderr, "run-nro: ParallelRecorder::Init failed\n");
         vk->Shutdown();
         jit->Shutdown();
@@ -378,6 +429,14 @@ int main(int argc, char** argv) {
     auto kernel_ptr = std::make_unique<kernel::Microkernel>();
     auto& kernel = *kernel_ptr;
     auto& recorder_ref = *recorder;
+    if (sol_input) {
+        auto sample = platform::NeutralPadSample();
+        sample.connected = 1;
+        sample.quaternion[3] = 1;
+        sample.angular_velocity[0] = 3.14159265f;
+        sample.acceleration[1] = 1;
+        mariachii_host_set_mock_pad(0, 100, platform::kPadPortStandard, &sample, true);
+    }
     if (!kernel.Init(jit.get(), mem.FastmemBase(), nullptr, stage1.get(), recorder.get(), &mem)) {
         std::fprintf(stderr, "run-nro: Microkernel::Init failed\n");
         recorder->Shutdown();
@@ -387,7 +446,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    kernel.SetIsNro(true);
     kernel.SetProgramId(loaded.meta.program_id);
+    if (sol_input) {
+        ui::sol::Preferences prefs;
+        prefs.touch = ui::sol::Touch::Mouse;
+        kernel.Ipc().SetQuickPreferences(prefs, true);
+    }
     gpu::DebugControlState capture;
     if (keyboard_playback) {
         // Exercise a saved layout with A on Cross and B on Circle through both applet modes.
@@ -397,12 +462,18 @@ int main(int argc, char** argv) {
     if (capture_path) {
         capture.capture_at = capture_frame;
         capture.capture_seq_frames = capture_seq_frames;
+        if (pair_native) {
+            if (capture_seq_frames > gpu::DebugControlState::kMaxPairedFrames) return 2;
+            capture.paired_native_request = (1u << gpu::DebugControlState::kNativeCountBits) | capture_seq_frames;
+            recorder->SetDebugState(&capture);
+        }
         capture.req_mframe.store(1u);
         kernel.Ipc().SetDebugState(&capture);
     }
     kernel.Ipc().SetSdmcDir(sdmc_dir.c_str());
     kernel.Ipc().SetHeadlessFastPresent(true);
     kernel.Ipc().SetOunceHomebrewMode(loaded.is_ounce);
+    recorder->SetOpenSourceDriver(loaded.is_ounce);
     kernel.Ipc().SetSupportedLanguages(loaded.meta.supported_languages);
     (void)kernel.ConfigureHeapOverride(heap_bytes);
 
@@ -423,6 +494,13 @@ int main(int argc, char** argv) {
     kernel.RegisterMemoryRegion(loader::NroLoader::kDefaultEnvVa, memory::kUnitSize, 3, 5);
     kernel.RegisterMemoryRegion(loader::NroLoader::kDefaultStackVa, loader::NroLoader::kDefaultStackSize, 11, 3);
 
+    cpu::CpuState st{};
+    jit->InitState(st, 0, loaded.entry_pc, loaded.stack_top);
+    st.tpidrro_el0 = loaded.tls_va;
+    st.x[0] = loaded.env_context_va;
+    st.x[1] = UINT64_MAX;
+    st.x[30] = loaded.exit_trampoline_va;
+
     struct WatchdogCtx {
         kernel::Microkernel* kern = nullptr;
         uint64_t stop_at_frames = 0;
@@ -431,8 +509,21 @@ int main(int argc, char** argv) {
         std::atomic<bool> timed_out{false};
         gpu::DebugControlState* keyboard_pad = nullptr;
         KeyboardPlayback typing{};
-    } wd{&kernel, expect_exit ? 0ull : max_frames, platform::NowNs() + timeout_ms * 1'000'000ull, false, false};
+        SolPlayback sol{};
+        CheckpointPlayback checkpoint{};
+        LiveVulkanPlayback live{};
+    } wd{&kernel, expect_exit || sol_restart ? 0ull : max_frames, platform::NowNs() + timeout_ms * 1'000'000ull, false, false};
     if (keyboard_playback) wd.keyboard_pad = &capture;
+    if (sol_input) wd.sol.main = &st;
+    if (!wd.checkpoint.Init(mem, kernel, st, checkpoint_in, checkpoint_out, 110) ||
+        !wd.live.Init(mem, kernel, st, *recorder, *stage1, sdmc_dir, live_mode)) {
+        kernel.Shutdown();
+        recorder->Shutdown();
+        vk->Shutdown();
+        jit->Shutdown();
+        mem.Shutdown();
+        return 1;
+    }
 
     pthread_t wd_thread{};
     const bool wd_started = (pthread_create(
@@ -441,7 +532,10 @@ int main(int argc, char** argv) {
             auto* c = static_cast<WatchdogCtx*>(arg);
             while (!c->done.load(std::memory_order_acquire)) {
                 if (c->keyboard_pad) c->typing.Tick(c->kern->Ipc().Keyboard(), *c->keyboard_pad);
-                c->kern->Ipc().TickVsync();
+                if (!c->sol.Tick(*c->kern) && !c->checkpoint.Tick(*c->kern)) {
+                    c->kern->Ipc().TickVsync();
+                    c->live.Tick(*c->kern);
+                }
                 if (c->stop_at_frames > 0 && c->kern->Ipc().PresentCount() >= c->stop_at_frames) {
                     c->kern->RequestStop();
                     break;
@@ -456,13 +550,6 @@ int main(int argc, char** argv) {
             return nullptr;
         },
         &wd) == 0);
-
-    cpu::CpuState st{};
-    jit->InitState(st, 0, loaded.entry_pc, loaded.stack_top);
-    st.tpidrro_el0 = loaded.tls_va;
-    st.x[0] = loaded.env_context_va;
-    st.x[1] = UINT64_MAX;
-    st.x[30] = loaded.exit_trampoline_va;
 
     const uint64_t t_run0 = platform::NowNs();
     const auto halt = kernel.RunGuestThread(st);
@@ -507,6 +594,14 @@ int main(int argc, char** argv) {
     }
 
     int rc = 0;
+    if (checkpoint_out && !wd.checkpoint.completed) {
+        std::fprintf(stderr, "run-nro: FAIL | checkpoint was not written\n");
+        rc = 1;
+    }
+    if (sol_input && (wd.sol.failed || wd.sol.stage != 3)) {
+        std::fprintf(stderr, "run-nro: FAIL | freeze or counter rate at stage %u\n", wd.sol.stage);
+        rc = 1;
+    }
     if (keyboard_playback && wd.typing.step != 13) {
         std::fprintf(stderr, "run-nro: FAIL | keyboard playback stopped at step %u\n", wd.typing.step);
         rc = 1;
@@ -517,6 +612,24 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::ofstream stream(capture_path, std::ios::binary);
+        if (pair_native) {
+            const auto& batch = capture.native_result;
+            if (!capture.native_done || !batch || !batch->pixels || batch->count != capture_seq_frames ||
+                batch->width != 1920 || batch->height != 1080) {
+                std::fprintf(stderr, "run-nro: missing paired native capture\n");
+                return 1;
+            }
+            std::ofstream file(std::string(capture_path) + ".native", std::ios::binary);
+            file.write(reinterpret_cast<const char*>(&batch->bgra), sizeof(batch->bgra));
+            for (unsigned i = 0; i < capture_seq_frames; ++i) {
+                if (batch->ids[i] != capture_frame + i || batch->ids[i] != capture.paired_present_ids[i])
+                    return 1;
+                file.write(reinterpret_cast<const char*>(&batch->ids[i]), sizeof(batch->ids[i]));
+            }
+            file.write(reinterpret_cast<const char*>(batch->pixels), batch->width * batch->height * batch->count * 4);
+            if (!file.flush()) return 1;
+            std::fprintf(stderr, "run-nro: paired %u full-resolution pre-overlay frames\n", capture_seq_frames);
+        }
         for (const auto& chunk : capture.mframe_chunks) {
             stream.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
         }
@@ -630,6 +743,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!live_mode.empty() && !wd.live.Finish(rc == 0 && presents == sol_last)) {
+        std::fprintf(stderr, "run-nro: incomplete Vulkan state journey\n");
+        rc = 1;
+    }
     const auto fstats = mem.GetFaultStats();
     if (expect_zero_swap && (fstats.packed_swap_units || fstats.swap_reads || fstats.swap_writes)) {
         std::fprintf(stderr, "run-nro: FAIL | expected no disk swap, got swap=%llu reads=%llu writes=%llu\n",

@@ -34,16 +34,23 @@ struct CachedTexture {
     mutable uint64_t cached_contig = 0;
     mutable uint64_t cached_tlb_epoch = 0;
     uint64_t content_hash = 0;
+    uint64_t fast_probe_hash = 0;
     size_t hash_bytes = 0;
     uint32_t created_frame = 0;
     bool track_cpu_dirty = false;
     bool shadow_is_mmap = false;
     bool shadow_is_stripe_hash = false;
+    bool pitch_non_contig = false;
     bool has_content_hash = false;
+    bool is_static_compressed = false;
+    bool in_place_linear = false;
     bool view_is_2d = false;
     mutable uint8_t cpu_dirty_pending = 0;
+    mutable uint8_t inplace_queued = 0;
+    mutable uint8_t clean_dirty_streak = 0;
     uint8_t min_lod_clamp = 0;
     uint32_t pitch_bytes = 0;
+    uint32_t pitch_row_bytes = 0;
     mutable uint32_t last_dirty_check_frame = UINT32_MAX;
     uint8_t* cpu_shadow_ptr = nullptr;
     size_t cpu_shadow_bytes = 0;
@@ -100,9 +107,10 @@ public:
         staging_.FlushWritten();
         if (gpu_astc_ready_) astc_desc_buf_.FlushWritten();
     }
-    void ReapCompletedStaging() {
-        staging_.ReapCompletedChunks();
-        if (gpu_astc_ready_) astc_desc_buf_.ReapCompletedChunks();
+    size_t ReapCompletedStaging() {
+        size_t freed = staging_.ReapCompletedChunks();
+        if (gpu_astc_ready_) freed += astc_desc_buf_.ReapCompletedChunks();
+        return freed;
     }
     void BeginStagingSubmit(uint64_t serial) {
         staging_.SetCurrentFrame(serial);
@@ -383,8 +391,11 @@ public:
     }
 
     // Invalidate any cached textures whose GPU VA falls within [va, va + size) (safe deferred GPU free).
+    // When keep_dirty_pitch_r8 is true (in-place DMA pixel overwrite, not GMMU remap/unmap), tracked
+    // pitch-R8 shadow entries are flagged cpu_dirty_pending instead of retiring their VkImage.
     // Returns the number of non-sparse entries evicted (0 when no descriptor cache invalidation is needed).
-    uint32_t InvalidateRanges(const std::pair<uint64_t, uint64_t>* ranges, size_t count);
+    uint32_t InvalidateRanges(const std::pair<uint64_t, uint64_t>* ranges, size_t count,
+                              bool keep_dirty_pitch_r8 = false);
 
     // Notify sparse 2D texture arrays when new guest pages are mapped into previously unmapped virtual
     // texture holes so newly streamed layers upload on the very next frame without evicting 2D textures.
@@ -399,6 +410,7 @@ public:
     }
 
     using IsDirtyRangeFn = bool (*)(uint64_t cpu_va, uint64_t bytes, bool cur_only, void* user);
+    using TranslateSpanFn = uint64_t (*)(uint64_t gpu_va, uint64_t* out_contig, void* user);
     using TranslateSpanWorkerFn = uint64_t (*)(uint64_t gpu_va, uint64_t* out_contig, uint32_t wid, void* user);
     using ParallelForFn = void (*)(uint32_t count,
                                    void (*body)(uint32_t begin, uint32_t end, uint32_t wid, void* user),
@@ -421,11 +433,19 @@ public:
                                     uint64_t (*translate_span)(uint64_t gpu_va, uint64_t* out_contig, void* user),
                                     uint64_t (*translate_va)(uint64_t gpu_va, void* user), void* user,
                                     bool defer_rehash = false);
+    // Fast 3x64B probe + staggered 16-frame verify for static block-linear compressed (BC/ASTC) textures
+    // demoted after 2 consecutive clean false-positive dirty hits. Updates last_dirty_check_frame on pass.
+    bool CheckDemotedDirtyFast(const CachedTexture* tex, uint32_t frame_id,
+                               const uint8_t* fastmem_base, uint64_t tlb_epoch) const;
 
-    // Fast once-per-frame dirty check & sub-rect re-upload for CPU-updated pitch R8 font atlases.
-    bool CheckDirtyPitchR8(const CachedTexture& tex, const uint8_t* src, uint32_t* out_y0, uint32_t* out_y1) const;
+    // Fast once-per-frame dirty check & sub-rect re-upload for CPU-updated pitch R8/RGBA8/R16 atlases.
+    bool CheckDirtyPitchR8(const CachedTexture& tex, const uint8_t* src, uint32_t* out_y0, uint32_t* out_y1,
+                           const uint8_t* fastmem_base = nullptr,
+                           TranslateSpanFn translate_span = nullptr, void* tr_user = nullptr) const;
     bool UploadDirtyPitchR8(VkCommandBuffer cb, const CachedTexture& tex, const uint8_t* src,
-                            uint32_t y0, uint32_t y1, bool* out_staging_full = nullptr);
+                            uint32_t y0, uint32_t y1, bool* out_staging_full = nullptr,
+                            const uint8_t* fastmem_base = nullptr,
+                            TranslateSpanFn translate_span = nullptr, void* tr_user = nullptr);
     // Uploads uncompressed 2D guest memory (block-linear or pitch-linear) directly into an existing
     // Vulkan image (e.g. a compute storage image read via OpImageRead from CPU-written guest RAM).
     bool UploadGuest2DToImage(VkCommandBuffer cb, VkImage dst_image, VkImageLayout* in_out_layout,
@@ -444,23 +464,43 @@ public:
         uint32_t pitch_bytes = 0;
         const uint8_t* shadow = nullptr;
         bool shadow_is_stripe_hash = false;
+        uint32_t row_bytes = 0;
+        uint64_t gpu_va = 0;
+        bool non_contig = false;
+        const uint8_t* fastmem = nullptr;
+        TranslateSpanFn translate_span = nullptr;
+        TranslateSpanWorkerFn translate_span_ts = nullptr;
+        void* tr_user = nullptr;
     };
     uint32_t CollectActiveDirtyPitchR8(ActiveDirtyPitchJob* out_jobs, uint32_t max_jobs,
                                        const uint8_t* fastmem_base,
                                        uint64_t (*translate_va)(uint64_t gpu_va, void* user), void* user,
-                                       bool has_dirty_pages = false);
+                                       uint64_t (*translate_span)(uint64_t gpu_va, uint64_t* out_contig, void* user) = nullptr,
+                                       bool (*is_dirty_range)(uint64_t cpu_va, uint64_t sz, void* user) = nullptr,
+                                       void* dirty_user = nullptr,
+                                       TranslateSpanWorkerFn translate_span_ts = nullptr);
     static void CheckDirtyPitchR8Slice(const ActiveDirtyPitchJob& job, uint32_t y_start, uint32_t y_end,
-                                       uint32_t* out_min_y, uint32_t* out_max_y);
+                                       uint32_t* out_min_y, uint32_t* out_max_y, uint32_t wid = 0u);
     bool FinishDirtyPitchR8(uint32_t entry_idx, const uint8_t* src, uint32_t min_y, uint32_t max_y,
                             VkCommandBuffer (*get_cb)(void* cb_user), void* cb_user,
-                            bool* out_staging_full = nullptr);
+                            bool* out_staging_full = nullptr,
+                            const uint8_t* fastmem_base = nullptr,
+                            TranslateSpanFn translate_span = nullptr, void* tr_user = nullptr);
     // Pre-checks all active tracked pitch-R8 textures once per frame using a lazy CB getter
     // so parallel workers never fall back to serial for HUD fonts and clean/dirty scans run at most ONCE.
     uint32_t RefreshAllDirtyPitchR8(VkCommandBuffer (*get_cb)(void* cb_user), void* cb_user,
                                     const uint8_t* fastmem_base,
                                     uint64_t (*translate_va)(uint64_t gpu_va, void* user), void* user,
-                                    bool* out_staging_full = nullptr);
+                                    bool* out_staging_full = nullptr,
+                                    TranslateSpanFn translate_span = nullptr);
     bool HasDirtyPitchTracked() const { return !dirty_pitch_slots_.empty(); }
+    bool HasPendingInPlaceLinear() const { return !pending_inplace_linear_.empty(); }
+    // Batched in-place re-upload for CPU-updated uncompressed linear textures (1D/2D TBOs)
+    // without retiring VkImage/VkImageView or bumping desc_cache_epoch_.
+    uint32_t UploadDirtyLinearInPlace(VkCommandBuffer cb, const uint8_t* fastmem_base,
+                                      TranslateSpanFn translate_span,
+                                      uint64_t (*translate_va)(uint64_t gpu_va, void* user),
+                                      void* trans_user, bool* out_staging_full = nullptr);
 
     // Uploads a Tegra block-linear RGBA8 texture into the cache (recording copy/barriers on `cb`).
     const CachedTexture* UploadBlockLinearRgba8(VkCommandBuffer cb, uint64_t gpu_va,
@@ -481,7 +521,6 @@ public:
                                        size_t src_contig_bytes = 0, bool maxwell_gob = false,
                                        TextureMapping mapping = {});
 
-    using TranslateSpanFn = uint64_t (*)(uint64_t gpu_va, uint64_t* out_contig, void* user);
     static bool IsAstcTicFormat(uint32_t tic_format);
     static bool EstimateVolumeBytes(uint32_t width, uint32_t height, uint32_t depth,
                                     uint32_t tic_format, uint32_t comp_type, bool srgb,
@@ -561,6 +600,17 @@ public:
     size_t Count() const { return entries_.size(); }
     uint32_t Generation() const { return generation_; }
     uint32_t ViewDestroyEpoch() const { return view_destroy_epoch_; }
+    uint32_t EvictEpoch() const { return evict_epoch_; }
+    static constexpr uint32_t kInvalViewRing = 64u;
+    uint64_t InvalViewSeq() const { return inval_view_seq_; }
+    VkImageView InvalViewAt(uint64_t seq) const { return inval_view_ring_[seq & (kInvalViewRing - 1u)]; }
+    VkImageViewType ViewTypeOf(const CachedTexture* tex) const {
+        if (tex && tex >= entries_.data() && tex < entries_.data() + entries_.size()) {
+            const size_t idx = static_cast<size_t>(tex - entries_.data());
+            if (idx < views_.size()) return static_cast<VkImageViewType>(views_[idx].type);
+        }
+        return (tex && tex->view_is_2d) ? VK_IMAGE_VIEW_TYPE_2D : VK_IMAGE_VIEW_TYPE_MAX_ENUM;
+    }
 
 private:
     friend class ParallelRecorder;
@@ -820,6 +870,8 @@ private:
         uint32_t mw = 1;
         uint32_t mh = 1;
         bool as_bc3 = false;
+        bool srgb = false;
+        bool wide = false;
         uint32_t bc3_off = 0;
     };
     struct AstcFinalizeImg {
@@ -842,10 +894,11 @@ private:
                             uint32_t block_w, uint32_t block_h,
                             uint32_t mw, uint32_t mh, uint32_t mbw, uint32_t mbh,
                             VkImage dst_image, uint32_t dst_mip,
-                            uint32_t base_layer, uint32_t layer_count, bool as_bc3,
+                            uint32_t base_layer, uint32_t layer_count, bool as_bc3, bool srgb, bool wide,
                             VkOffset3D image_offset = {});
     bool gpu_astc_ready_ = false;
     bool astc_workspace_claimed_ = false;
+    uint32_t astc_last_used_frame_ = 0u;
     bool astc_scratch_init_ = false;
     VkImage astc_scratch_img_ = VK_NULL_HANDLE;
     VkDeviceMemory astc_scratch_mem_ = VK_NULL_HANDLE;
@@ -861,6 +914,7 @@ private:
     VkDeviceSize astc_dset_size_ = 0;
     VkDeviceSize astc_off_b0_ = 0;
     VkDeviceSize astc_off_b1_ = 0;
+    VkDeviceSize astc_off_b2_ = 0;
     VkDescriptorSetLayout bc3_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout bc3_pl_ = VK_NULL_HANDLE;
     VkPipeline bc3_pipe_ = VK_NULL_HANDLE;
@@ -925,11 +979,32 @@ private:
     std::vector<int32_t> hash_slots_;
     std::vector<uint32_t> free_slots_;
     std::vector<uint32_t> pending_free_slots_;
+    std::vector<uint32_t> verify_list_;
+    std::vector<uint8_t> verify_res_;
+    std::vector<uint64_t> verify_hashes_;
+    std::vector<uint32_t> pending_inplace_linear_;
+    std::vector<VkImageMemoryBarrier> inplace_barriers_;
+    struct InPlaceLinearCopy {
+        VkImage image = VK_NULL_HANDLE;
+        VkBufferImageCopy region{};
+    };
+    std::vector<InPlaceLinearCopy> inplace_copies_;
     size_t active_count_ = 0;
     uint32_t cur_frame_ = 0;
     uint32_t last_evict_frame_ = UINT32_MAX;
     uint32_t generation_ = 1;
     uint32_t view_destroy_epoch_ = 1;
+    uint32_t evict_epoch_ = 1;
+    VkImageView inval_view_ring_[kInvalViewRing]{};
+    uint64_t inval_view_seq_ = 0;
+    void RecordInvalidatedView(VkImageView view, VkImageView view_2d_array = VK_NULL_HANDLE) {
+        if (view != VK_NULL_HANDLE) {
+            inval_view_ring_[inval_view_seq_++ & (kInvalViewRing - 1u)] = view;
+        }
+        if (view_2d_array != VK_NULL_HANDLE && view_2d_array != view) {
+            inval_view_ring_[inval_view_seq_++ & (kInvalViewRing - 1u)] = view_2d_array;
+        }
+    }
     size_t vram_bytes_ = 0;
     uint64_t soft_vram_budget_bytes_ = 2750ull * 1024 * 1024;
     platform::GuestParallelForFn pfor_fn_ = nullptr;

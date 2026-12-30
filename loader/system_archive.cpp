@@ -21,8 +21,10 @@ namespace {
 constexpr uint64_t kSysDataBase = 0x0100000000000800ull;
 constexpr uint64_t kSysDataEnd = 0x01000000000008FFull;
 constexpr uint64_t kIdMiiModel = 0x0100000000000802ull;
+constexpr uint64_t kIdMiiModelNx2 = 0x0100000000000849ull;
 constexpr uint64_t kIdNgWord1 = 0x0100000000000806ull;
 constexpr uint64_t kIdNgWord2 = 0x0100000000000823ull;
+constexpr uint64_t kIdTimeZoneBinary = 0x010000000000080Eull;
 
 void WriteU16Le(std::vector<uint8_t>& buf, size_t off, uint16_t v) {
     buf[off] = static_cast<uint8_t>(v & 0xFFu);
@@ -65,29 +67,25 @@ std::vector<uint8_t> BuildBlankTextures() {
     constexpr uint32_t kDataBytes = 0x200u;
     constexpr uint32_t kZlibOverhead = 11u;
 
-    struct KindDesc {
-        uint16_t count;
-        uint8_t format;
-    };
-    constexpr std::array<KindDesc, 11> kKinds{{
-        {132, 4}, {62, 8}, {24, 8}, {2, 10}, {12, 10}, {12, 10},
-        {20, 1}, {2, 8}, {37, 8}, {6, 9}, {18, 1},
+    constexpr std::array<uint16_t, 11> kKindCounts{{
+        132u, 62u, 24u, 2u, 12u, 12u, 20u, 2u, 37u, 6u, 18u,
     }};
     static_assert(0x64u + 327u * 0x1Cu <= kDataOffset);
 
     std::vector<uint8_t> data(kDataOffset + kDataBytes + kZlibOverhead, 0u);
-    WriteArchiveHeader(data, "NFTR", kKinds.size());
+    WriteArchiveHeader(data, "NFTR", kKindCounts.size());
     size_t entry = 0x64u;
-    for (const auto& kind : kKinds) {
-        for (uint16_t i = 0; i < kind.count; ++i, entry += 0x1Cu) {
+    for (uint16_t count : kKindCounts) {
+        for (uint16_t i = 0; i < count; ++i, entry += 0x1Cu) {
             WriteU32Le(data, entry, static_cast<uint32_t>(kDataOffset));
             WriteU32Le(data, entry + 4u, kDataBytes);
             WriteU32Le(data, entry + 8u, kDataBytes + kZlibOverhead);
             WriteU32Le(data, entry + 0x10u, kDataBytes);
             WriteU16Le(data, entry + 0x14u, 8u);
             WriteU16Le(data, entry + 0x16u, 8u);
-            data[entry + 0x18u] = 1u;
-            data[entry + 0x19u] = kind.format;
+            data[entry + 0x18u] = 2u; // R8_G8_B8_A8 (8x8 RGBA8 = 0x200 B = 1 GOB, alpha=0 transparent)
+            data[entry + 0x19u] = 1u; // mip_count
+            data[entry + 0x1au] = 0u; // block-linear
         }
     }
     WriteBlankZlib(data, kDataOffset, static_cast<uint16_t>(kDataBytes));
@@ -121,9 +119,12 @@ std::unique_ptr<VirtualRomFs> BuildMiiModelArchive() {
     const std::vector<uint8_t> shapes = BuildBlankShapes();
 
     std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
-    files.reserve(6u);
+    files.reserve(12u);
     for (const char* name : {"NXTextureLowLinear.dat", "NXTextureLowSRGB.dat",
-                             "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat"}) {
+                             "NXTextureMidLinear.dat", "NXTextureMidSRGB.dat",
+                             "OunceTextureLowLinear.dat", "OunceTextureLowSRGB.dat",
+                             "OunceTextureMidLinear.dat", "OunceTextureMidSRGB.dat",
+                             "OunceTextureHighLinear.dat", "OunceTextureHighSRGB.dat"}) {
         files.emplace_back(name, textures);
     }
     for (const char* name : {"ShapeHigh.dat", "ShapeMid.dat"}) {
@@ -191,6 +192,29 @@ std::unique_ptr<VirtualRomFs> BuildNgWord2Archive() {
     return fs;
 }
 
+std::unique_ptr<VirtualRomFs> BuildTimeZoneBinaryArchive() {
+    // Minimal RFC 8536 TZif2 record for UTC (44B header + 6B ttinfo + 4B "UTC\0" + 6B "\nUTC0\n").
+    static constexpr uint8_t kTzif2Utc[60] = {
+        0x54u, 0x5Au, 0x69u, 0x66u, 0x32u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x04u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x55u, 0x54u, 0x43u, 0x00u, 0x0Au, 0x55u, 0x54u, 0x43u, 0x30u, 0x0Au,
+    };
+    static constexpr char kVersionTxt[] = "230326\n";
+    static constexpr char kBinaryListTxt[] = "Etc/UTC\nUTC\n";
+
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
+    files.emplace_back("version.txt", std::vector<uint8_t>(kVersionTxt, kVersionTxt + sizeof(kVersionTxt) - 1u));
+    files.emplace_back("binaryList.txt", std::vector<uint8_t>(kBinaryListTxt, kBinaryListTxt + sizeof(kBinaryListTxt) - 1u));
+    files.emplace_back("zoneinfo/UTC", std::vector<uint8_t>(kTzif2Utc, kTzif2Utc + sizeof(kTzif2Utc)));
+    files.emplace_back("zoneinfo/Etc/UTC", std::vector<uint8_t>(kTzif2Utc, kTzif2Utc + sizeof(kTzif2Utc)));
+
+    auto fs = std::make_unique<VirtualRomFs>();
+    if (!fs->MountMemoryFiles(files)) return nullptr;
+    return fs;
+}
+
 void LogUnknownSystemArchiveOnce(uint64_t data_id) {
     static pthread_mutex_t s_mtx = PTHREAD_MUTEX_INITIALIZER;
     static std::unordered_set<uint64_t> s_seen;
@@ -212,6 +236,7 @@ std::unique_ptr<VirtualRomFs> SynthesizeSystemArchive(uint64_t data_id) {
                                  : data_id;
     switch (norm_id) {
     case kIdMiiModel:
+    case kIdMiiModelNx2:
         if (auto fs = BuildMiiModelArchive()) {
             platform::Log("sysdata: synthesized clean-room model archive for %016llX (%zu files)",
                           static_cast<unsigned long long>(data_id), fs->FileCount());
@@ -228,6 +253,13 @@ std::unique_ptr<VirtualRomFs> SynthesizeSystemArchive(uint64_t data_id) {
     case kIdNgWord2:
         if (auto fs = BuildNgWord2Archive()) {
             platform::Log("sysdata: synthesized clean-room word-filter v2 archive for %016llX (%zu files)",
+                          static_cast<unsigned long long>(data_id), fs->FileCount());
+            return fs;
+        }
+        return nullptr;
+    case kIdTimeZoneBinary:
+        if (auto fs = BuildTimeZoneBinaryArchive()) {
+            platform::Log("sysdata: synthesized clean-room timezone archive for %016llX (%zu files)",
                           static_cast<unsigned long long>(data_id), fs->FileCount());
             return fs;
         }

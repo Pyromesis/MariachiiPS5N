@@ -367,7 +367,7 @@ struct Harness {
         native.ClearDmaFifo();
         bus.specialized = 0;
         saved[0x230] = saved[0x231] = 1;
-        jit.GetSlot(slot)(&ctx);
+        jit.GetSlot(slot)(&ctx, ctx.params, ctx.param_count);
         bus.ctx = nullptr;
         const bool linear = jit.SlotIsLinear(slot);
         return bus.specialized == (linear ? 4u : 11u) && ctx.state_dirty_mask == 3 &&

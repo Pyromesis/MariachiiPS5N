@@ -9,6 +9,135 @@
 
 namespace mariachii::gpu {
 
+// Computes the exact guest byte span required to upload a vertex stream.
+// Instanced streams depend strictly on instance count (never max vertex index).
+inline uint64_t ComputeStreamUploadBytes(uint32_t stride,
+                                       bool is_instanced,
+                                       uint32_t divisor,
+                                       uint64_t first_instance,
+                                       uint64_t instance_count,
+                                       uint64_t mv,
+                                       uint64_t bias_elems,
+                                       uint64_t vertex_count,
+                                       bool is_indirect,
+                                       uint32_t vblim,
+                                       uint64_t zero_stride_bytes) noexcept {
+    if (stride == 0u) {
+        const uint64_t bias_bytes = bias_elems * stride;
+        const uint64_t vblim_eff = (vblim > bias_bytes) ? (static_cast<uint64_t>(vblim) - bias_bytes) : 0ull;
+        uint64_t vbytes = zero_stride_bytes;
+        if (vblim_eff > 0u && vbytes > vblim_eff) vbytes = vblim_eff;
+        return vbytes;
+    }
+    const uint64_t bias_bytes = bias_elems * stride;
+    const uint64_t vblim_eff = (vblim > bias_bytes) ? (static_cast<uint64_t>(vblim) - bias_bytes) : 0ull;
+    uint64_t elem_cnt = 0ull;
+    if (is_instanced) {
+        uint64_t inst_cnt = first_instance + instance_count;
+        if (divisor == 0u) {
+            inst_cnt = first_instance + 1ull;
+        } else if (divisor > 1u) {
+            inst_cnt = first_instance + ((instance_count + static_cast<uint64_t>(divisor) - 1ull) /
+                                         static_cast<uint64_t>(divisor));
+        }
+        if (is_indirect && vblim == 0u) {
+            const uint64_t min_ind_inst = first_instance + 2048ull;
+            if (min_ind_inst > inst_cnt) inst_cnt = min_ind_inst;
+        }
+        elem_cnt = (inst_cnt > 0ull) ? inst_cnt : 1ull;
+    } else {
+        elem_cnt = (mv > bias_elems) ? (mv - bias_elems) : 0ull;
+    }
+    uint64_t vbytes = static_cast<uint64_t>(stride) * elem_cnt;
+    if (is_indirect) {
+        if (vblim > 0u) {
+            vbytes = vblim_eff;
+        } else {
+            if (vertex_count == 0u) vbytes = 0ull;
+            if (!is_instanced && vbytes < 65536ull) vbytes = 65536ull;
+            if (is_instanced && vbytes > 262144ull) vbytes = 262144ull;
+        }
+    } else {
+        if (vblim > 0u && vbytes > vblim_eff) {
+            vbytes = vblim_eff;
+        }
+        if (vbytes == 0ull) {
+            vbytes = static_cast<uint64_t>(stride) * 64ull;
+        }
+    }
+    return vbytes;
+}
+
+struct SpanCache1 {
+    uint64_t last_gva = 0ull;
+    uint64_t last_end = 0ull;
+    uint64_t last_cpu = 0ull;
+};
+
+template <typename TranslateSpanFn, typename DirtyRangeFn>
+inline bool IsDiscontinuousRangeCpuDirty(uint64_t gva,
+                                         uint32_t size,
+                                         TranslateSpanFn&& translate_span,
+                                         DirtyRangeFn&& is_dirty,
+                                         SpanCache1& cache,
+                                         uint64_t* out_cpu0 = nullptr,
+                                         uint64_t* out_contig0 = nullptr) {
+    if (out_cpu0) *out_cpu0 = 0ull;
+    if (out_contig0) *out_contig0 = 0ull;
+    if (size == 0u) return false;
+    uint64_t off = 0ull;
+    while (off < size) {
+        const uint64_t cur = gva + off;
+        uint64_t cva = 0ull;
+        uint64_t contig = 0ull;
+        if (cur >= cache.last_gva && cur < cache.last_end) {
+            const uint64_t delta = cur - cache.last_gva;
+            cva = cache.last_cpu + delta;
+            contig = cache.last_end - cur;
+        } else {
+            cva = translate_span(cur, &contig);
+            if (cva >= 0x100000ull && cva < 0x4000000000ull && contig > 0ull) {
+                cache.last_gva = cur;
+                cache.last_end = cur + contig;
+                cache.last_cpu = cva;
+            }
+        }
+        if (off == 0ull) {
+            if (out_cpu0) *out_cpu0 = cva;
+            if (out_contig0) *out_contig0 = contig;
+        }
+        const uint64_t rem = static_cast<uint64_t>(size) - off;
+        const uint64_t step = (contig > 0ull)
+                                  ? ((rem < contig) ? rem : contig)
+                                  : (0x1000ull - (cur & 0xFFFull));
+        if (cva >= 0x100000ull && cva < 0x4000000000ull && contig > 0ull && is_dirty(cva, step)) {
+            return true;
+        }
+        off += (step > 0ull) ? step : 0x1000ull;
+    }
+    return false;
+}
+
+using SafeReadGuestCpuFn = bool (*)(uint64_t cpu_va, void* dst, size_t bytes, void* user);
+
+inline bool SafeReadGuestCpuBytes(const uint8_t* fastmem_base,
+                                  uint64_t cpu_va,
+                                  void* dst,
+                                  size_t bytes,
+                                  SafeReadGuestCpuFn safe_fn,
+                                  void* safe_user) noexcept {
+    if (dst == nullptr || bytes == 0u) return true;
+    if (safe_fn != nullptr) {
+        return safe_fn(cpu_va, dst, bytes, safe_user);
+    }
+    if (fastmem_base == nullptr || cpu_va < 0x100000ull || cpu_va >= 0x4000000000ull ||
+        bytes > 0x4000000000ull - cpu_va) {
+        return false;
+    }
+    std::memcpy(dst, fastmem_base + cpu_va, bytes);
+    return true;
+}
+
 // CPU-only side of one sealed frame. The planner consumes compact geometry
 // records and final pipeline IDs. It never dereferences guest memory, the
 // pipeline cache, or any host ring while the resource lane is resolving.
@@ -26,25 +155,25 @@ struct GeometryPlan {
     };
     static_assert(sizeof(VbDedupSlot) == 32);
     struct CachedDrawVb {
-        uint64_t vb_cpu[16];
-        uint32_t vb_bytes[16];
-        uint16_t vb_sub_off[16];
-        uint16_t vb_dedup_slot[16];
-        uint64_t ib_cpu;
-        uint64_t ib_cpu_off;
-        uint64_t mv;
-        uint32_t ib_bytes;
-        int32_t vb_vertex_bias;
-        int32_t cand_vb_bias;
-        uint16_t ib_dedup_slot;
         uint16_t vb_mask;
         uint16_t vb_split_mask;
         uint16_t vb_presnap_mask; // bit s = stream s has pre-snapshotted bytes (never dedup by cpu_va)
+        uint16_t ib_dedup_slot;
+        uint32_t ib_bytes;
         uint8_t ib_in_span;
         uint8_t ib_u8_widen;
         uint8_t ib_presnap;       // 1 = IB has pre-snapshotted bytes (never dedup by ib_cpu_off)
         uint8_t needs_serial;
         uint8_t ib_has_minmax;
+        uint64_t ib_cpu_off;
+        uint64_t ib_cpu;
+        uint64_t mv;
+        int32_t vb_vertex_bias;
+        int32_t cand_vb_bias;
+        uint64_t vb_cpu[16];
+        uint32_t vb_bytes[16];
+        uint16_t vb_dedup_slot[16];
+        uint16_t vb_sub_off[16];
     };
     struct VbSpan {
         uint64_t cpu_va;
@@ -52,10 +181,10 @@ struct GeometryPlan {
         uint32_t slot;
     };
 
-    static constexpr uint32_t kSlots = 16384u;
+    static constexpr uint32_t kSlots = 32768u;
     static constexpr uint32_t kMask = kSlots - 1u;
     static uint32_t Hash(uint64_t va) {
-        return static_cast<uint32_t>((((va >> 4) * 0x9e3779b9u) >> 18) & kMask);
+        return static_cast<uint32_t>((((va >> 4) * 0x9e3779b9u) >> 17) & kMask);
     }
 
     VbDedupSlot table[kSlots]{};
@@ -71,7 +200,7 @@ struct GeometryPlan {
         serial.reserve(kSlots);
         spans.reserve(kSlots);
         spans_tmp.reserve(kSlots);
-        records.reserve(kSlots);
+        records.reserve(32768u);
     }
 
     void Build(const std::vector<DrawPacket>& draws) {
@@ -90,18 +219,31 @@ struct GeometryPlan {
         }
         uint64_t last_ib_va = UINT64_MAX;
         uint16_t last_ib_sl = UINT16_MAX;
+        struct MiniDedup { uint64_t va; uint32_t sz; uint16_t slot; uint16_t pad; };
+        MiniDedup mini[128]{};
         auto reserve_vb_max = [&](uint64_t cpu_va, uint32_t sz) -> uint16_t {
             if (cpu_va > UINT64_MAX - sz) return UINT16_MAX;
+            const uint32_t mi = static_cast<uint32_t>(((cpu_va >> 4) ^ (cpu_va >> 13)) & 127u);
+            auto& ms = mini[mi];
+            if (ms.va == cpu_va) {
+                if (sz > ms.sz) {
+                    ms.sz = sz;
+                    if (sz > table[ms.slot].sz) table[ms.slot].sz = sz;
+                }
+                return ms.slot;
+            }
             const uint32_t slot = Hash(cpu_va);
             for (uint32_t p = 0; p < 16u; ++p) {
                 const uint32_t i = (slot + p) & kMask;
                 if (table[i].epoch == epoch && table[i].cpu_va == cpu_va) {
                     if (sz > table[i].sz) table[i].sz = sz;
+                    ms = {cpu_va, table[i].sz, static_cast<uint16_t>(i), 0u};
                     return static_cast<uint16_t>(i);
                 }
                 if (table[i].epoch != epoch) {
                     table[i] = {cpu_va, 0ull, sz, 0u, epoch, kNoParent, 0u, 0u};
                     unique.push_back(i);
+                    ms = {cpu_va, sz, static_cast<uint16_t>(i), 0u};
                     return static_cast<uint16_t>(i);
                 }
             }
@@ -109,8 +251,30 @@ struct GeometryPlan {
         };
         const size_t n_draws = draws.size();
         for (size_t di = 0; di < n_draws; ++di) {
+            if (di + 8u < n_draws) {
+                __builtin_prefetch(&draws[di + 8u], 0, 1);
+            }
             if (di + 4u < n_draws) {
-                __builtin_prefetch(&records[di + 4u], 0, 1);
+                const char* rp = reinterpret_cast<const char*>(&records[di + 4u]);
+                __builtin_prefetch(rp, 0, 1);
+                __builtin_prefetch(rp + 64, 0, 1);
+                __builtin_prefetch(rp + 128, 0, 1);
+            }
+            if (di + 2u < n_draws && draws[di + 2u].pipeline_id != 0) {
+                const auto& nc = records[di + 2u];
+                uint32_t nvm = nc.vb_mask & static_cast<uint16_t>(~(nc.vb_split_mask | nc.vb_presnap_mask));
+                if (nvm != 0u) {
+                    const uint32_t s0 = static_cast<uint32_t>(__builtin_ctz(nvm));
+                    __builtin_prefetch(&table[Hash(nc.vb_cpu[s0])], 1, 1);
+                    nvm &= nvm - 1u;
+                    if (nvm != 0u) {
+                        const uint32_t s1 = static_cast<uint32_t>(__builtin_ctz(nvm));
+                        __builtin_prefetch(&table[Hash(nc.vb_cpu[s1])], 1, 1);
+                    }
+                }
+                if (nc.ib_bytes > 0u && nc.ib_presnap == 0u) {
+                    __builtin_prefetch(&table[Hash(nc.ib_cpu_off)], 1, 1);
+                }
             }
             if (draws[di].pipeline_id == 0) continue;
             auto& cdv = records[di];
@@ -174,7 +338,12 @@ struct GeometryPlan {
         if (unique.size() >= 2u) {
             uint64_t first_va = 0ull;
             uint64_t diff_bits = 0ull;
-            for (uint32_t sl : unique) {
+            const size_t n_uniq = unique.size();
+            for (size_t ui = 0u; ui < n_uniq; ++ui) {
+                if (ui + 8u < n_uniq) {
+                    __builtin_prefetch(&table[unique[ui + 8u]], 0, 1);
+                }
+                const uint32_t sl = unique[ui];
                 const auto& ds = table[sl];
                 if (ds.sz > 0u) {
                     if (spans.empty()) first_va = ds.cpu_va;
@@ -190,7 +359,10 @@ struct GeometryPlan {
                 VbSpan* src = spans.data();
                 VbSpan* dst = spans_tmp.data();
                 uint32_t passes_done = 0u;
-                for (uint32_t shift = 0u; shift < 64u; shift += 10u) {
+                const uint32_t start_shift = (diff_bits != 0ull)
+                                                 ? static_cast<uint32_t>(__builtin_ctzll(diff_bits))
+                                                 : 0u;
+                for (uint32_t shift = start_shift; shift < 64u; shift += 10u) {
                     if (((diff_bits >> shift) & 1023ull) == 0ull) continue;
                     uint32_t counts[1024]{};
                     for (size_t k = 0; k < n_spans; ++k) {
@@ -221,6 +393,7 @@ struct GeometryPlan {
                 uint64_t cur_lo = spans[0].cpu_va;
                 uint64_t cur_hi = spans[0].cpu_va + spans[0].sz;
                 uint32_t cur_root = spans[0].slot;
+                bool cur_merged = false;
                 for (size_t k = 1; k < n_spans; ++k) {
                     const auto& sp = spans[k];
                     const uint64_t sp_end = sp.cpu_va + sp.sz;
@@ -229,20 +402,41 @@ struct GeometryPlan {
                         cur_hi = cand_hi;
                         table[sp.slot].parent_slot = static_cast<uint16_t>(cur_root);
                         table[sp.slot].parent_off = static_cast<uint32_t>(sp.cpu_va - cur_lo);
+                        cur_merged = true;
                         ++merged;
                     } else {
-                        table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                        if (__builtin_expect(cur_merged, 0)) {
+                            table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                        }
                         roots.push_back(cur_root);
                         cur_lo = sp.cpu_va;
                         cur_hi = sp_end;
                         cur_root = sp.slot;
+                        cur_merged = false;
                     }
                 }
-                table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                if (__builtin_expect(cur_merged, 0)) {
+                    table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                }
                 roots.push_back(cur_root);
             }
         } else {
             roots = unique;
+        }
+    }
+
+    void FlattenMergedChildren() {
+        if (merged == 0u) return;
+        for (uint32_t sl : unique) {
+            auto& ds = table[sl];
+            if (ds.parent_slot != kNoParent) {
+                const auto& root = table[ds.parent_slot];
+                if (root.copied) {
+                    ds.host_off = root.host_off + ds.parent_off;
+                    ds.copied = 1u;
+                    ds.static_hit = root.static_hit;
+                }
+            }
         }
     }
 };

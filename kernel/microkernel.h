@@ -14,9 +14,11 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <pthread.h>
 #include <vector>
 
+namespace mariachii::state { class Ram; class Process; }
 namespace mariachii::kernel {
 
 // Horizon SVCs implemented for Switch / Switch 2 titles
@@ -53,6 +55,7 @@ constexpr uint32_t kSvcGetSystemTick = 0x1e;
 constexpr uint32_t kSvcConnectToNamedPort = 0x1f;
 constexpr uint32_t kSvcSendSyncRequest = 0x21;
 constexpr uint32_t kSvcSendSyncRequestWithUserBuffer = 0x22;
+constexpr uint32_t kSvcGetProcessId = 0x24;
 constexpr uint32_t kSvcGetThreadId = 0x25;
 constexpr uint32_t kSvcBreak = 0x26;
 constexpr uint32_t kSvcOutputDebugString = 0x27;
@@ -119,6 +122,9 @@ public:
     void Shutdown();
     void RegisterMemoryRegion(uint64_t base, uint64_t size, uint32_t type, uint32_t perm);
     bool LookupTransferMemory(uint32_t handle, uint64_t* out_va, uint64_t* out_size);
+    uint32_t CopyTransferMemory(uint32_t handle, size_t required);
+    void ReleaseTransferMemory(uint32_t handle);
+    bool ReadGuestBuffer(uint64_t va, void* dst, size_t size);
     uint64_t MapManualLoadModule(uint64_t nro_addr, uint64_t nro_size, uint64_t bss_addr,
                                  uint64_t bss_size, uint64_t* out_load_addr);
     uint64_t UnmapManualLoadModule(uint64_t load_addr);
@@ -126,9 +132,14 @@ public:
     // Application identity from main.npdm (uses synthetic homebrew ID when main.npdm is absent).
     void SetProgramId(uint64_t program_id) { program_id_ = program_id; ipc_.SetProgramId(program_id); }
     uint64_t ProgramId() const { return program_id_; }
+    void SetIsNro(bool is_nro) { is_nro_ = is_nro; }
     void SetMainThreadPriority(int32_t prio) { main_thread_prio_ = prio; }
     // TotalMemorySize reported to the guest (GetInfo 6; GetInfo 21 = this minus 128 MiB system part).
     static constexpr uint64_t kDefaultGuestTotalMem = 9809ull * 1024 * 1024; // Switch 2 app pool
+    static constexpr uint64_t kAliasBaseVa = 0x100000000ull;
+    static constexpr uint64_t kAliasRegionSize = 0x2000000000ull; // 128 GiB (matches Switch 2 InfoType 3)
+    static constexpr uint64_t kHeapBaseVa = 0x2200000000ull;      // 136 GiB (non-overlapping, inside 256 GiB fastmem)
+    static constexpr uint64_t kHeapRegionSize = 0x280000000ull;   // 10 GiB (fits Switch 2 9809 MiB titles)
     static constexpr uint64_t HeapBaseVa() { return kHeapBaseVa; }
     static constexpr uint64_t kStackRegionVa = loader::MultiNsoLoader::kStackRegionVa;
     static constexpr uint64_t kStackRegionSize = loader::MultiNsoLoader::kStackRegionSize;
@@ -147,6 +158,7 @@ public:
     size_t HeapFirstUnit() const { return kHeapFirstUnit; }
     bool ConfigureHeapOverride(uint64_t bytes);
     bool GuestExitedProcess() const { return guest_exited_process_.load(std::memory_order_acquire); }
+    void SetCaptureExitProcessMcrash(bool enable) { capture_exit_process_mcrash_ = enable; }
     void SetGuestTotalMemory(uint64_t bytes) { guest_total_mem_ = bytes; }
     uint64_t GuestTotalMemory() const { return guest_total_mem_; }
     void SetSystemResourceSize(uint64_t bytes) {
@@ -161,6 +173,23 @@ public:
     // Executes a guest thread loop synchronously on the current host thread.
     cpu::HaltReason RunGuestThread(cpu::CpuState& state);
     cpu::HaltReason RunGuestBatch(cpu::CpuState& state);
+    // Only the display owner freezes and resumes time. A producer may request
+    // parking at a frame boundary without taking a scheduler or renderer lock.
+    void RequestPause() { pause_requested_.store(true, std::memory_order_release); }
+    bool Pausing() const { return pause_requested_.load(std::memory_order_acquire); }
+    bool TryFreeze(cpu::CpuState& main);
+    bool FrozenInBsdWait();
+    // Ticker only, after cancelling the display request. Retry next tick if busy.
+    bool TryAbortPause();
+    bool FreezeQuiescentAtBoot(cpu::CpuState& main);
+    void UnfreezeQuiescentAtBoot();
+    void ParkDispatcher(cpu::CpuState& state);
+    void ResumeGuest(unsigned speed = 1);
+    void ContinueLoadedWait(cpu::CpuState& state);
+    bool IsStateActivityPaused(const cpu::CpuState& state) const noexcept;
+    void WaitWhileActivityPaused(uint32_t slot);
+    unsigned GuestRate() const { return guest_rate_.load(std::memory_order_acquire); }
+    bool Frozen() const { return frozen_.load(std::memory_order_acquire); }
     bool HandleSvc(cpu::CpuState& state);
     // Handles non-blocking SVCs and uncontended fast paths without releasing CoreSched.
     bool TryHandleFastSvc(cpu::CpuState& state, uint32_t cur_core);
@@ -240,6 +269,12 @@ public:
 #endif
 
 private:
+    friend class state::Ram;
+    friend class state::Process;
+    friend class DisplayHandoffTest;
+    friend void IpcHle::TickVsync();
+    friend uint64_t IpcHle::SendSyncRequest(uint32_t, uint64_t, uint32_t, uint32_t, cpu::CpuState*);
+    friend class IpcHle;
     struct alignas(64) ArbBucket {
         struct Waiter {
             uint64_t addr = 0;
@@ -266,6 +301,7 @@ private:
 
     static bool FastSvcCallback(cpu::CpuState* state, uint32_t svc_num, void* user);
     static void* GuestThreadEntry(void* arg);
+    bool StartHostThread(GuestThreadHandle& handle);
     uint64_t SvcWaitForAddress(uint64_t addr, uint32_t arb_type, int64_t value, int64_t timeout_ns,
                                int32_t priority, const cpu::CpuState& state);
     uint64_t SvcSignalToAddress(uint64_t addr, uint32_t sig_type, int32_t value, int32_t count,
@@ -300,10 +336,6 @@ private:
     size_t hw_alias_count_ = 0;
 
     // Guest heap & guest-created threads (SVC 0x01 / 0x08 / 0x09 / 0x18 / 0x2c)
-    static constexpr uint64_t kAliasBaseVa = 0x100000000ull;
-    static constexpr uint64_t kAliasRegionSize = 0x1000000000ull; // 64 GiB (upper 32 GiB = NX2 VAMM)
-    static constexpr uint64_t kHeapBaseVa = 0x1200000000ull;      // 72 GiB (non-overlapping, inside 256 GiB fastmem)
-    static constexpr uint64_t kHeapRegionSize = 0x280000000ull;   // 10 GiB (fits Switch 2 9809 MiB titles)
     static_assert(loader::MultiNsoLoader::kCodeRegionEndVa <= kAliasBaseVa);
     static_assert(kAliasBaseVa + kAliasRegionSize <= kHeapBaseVa);
     static_assert(kHeapBaseVa + kHeapRegionSize <= kStackRegionVa);
@@ -332,6 +364,7 @@ private:
     pthread_cond_t main_mutex_cv_ = PTHREAD_COND_INITIALIZER;
     pthread_cond_t main_addr_cv_ = PTHREAD_COND_INITIALIZER;
     uint64_t program_id_ = 0x0100000000010000ull;
+    bool is_nro_ = false;
     uint64_t guest_total_mem_ = kDefaultGuestTotalMem;
     uint64_t system_resource_size_ = 0x8000000ull;
     int32_t main_thread_ideal_core_ = 0;
@@ -428,10 +461,12 @@ private:
         uint64_t prio_starve_gen[64]{};
         uint64_t prio_starve_since_ns[64]{};
         uint64_t rr_expired_mask = 0;
-        std::atomic<uint64_t> active_alt_mask{0};
+        uint64_t prio_waiter_mask = 0;
+        uint64_t starve_armed_mask = 0;
         uint64_t starve_grace_until_ns = 0;
         uint32_t starve_rescue_budget = 0;
         int32_t starve_rescue_min_prio = 64;
+        uint32_t active_slot = kMaxGuestThreads + 1u;
         uint32_t multi_wait_cnt[6]{};
         // Stack-owned hints, linked and consumed only under mtx. They never
         // confer guest eligibility or move a thread between run queues.
@@ -442,13 +477,17 @@ private:
         };
         SleepHint* sleepers = nullptr;
         uint64_t armed_sleep_ns = 0;
+        // Cacheline 1: local-core hot JIT/batch/wakeup state.
         alignas(64) std::atomic<uint32_t> preempt_req{0};
         std::atomic<uint32_t> has_waiters{0};
-        std::atomic<uint32_t> is_idle{1};
         std::atomic<int32_t> running_priority{-1};
-        std::atomic<uint64_t> multi_wait_mask{0};
         std::atomic<uint64_t> batch_started_ns{0};
         std::atomic<uint64_t> ready_priorities{0};
+        // Cacheline 2: core idle/migration visibility across peers.
+        alignas(64) std::atomic<uint32_t> is_idle{1};
+        std::atomic<uint64_t> active_alt_mask{0};
+        // Cacheline 3: read-mostly multi-core waiter mask (stays Shared across CCXs).
+        alignas(64) std::atomic<uint64_t> multi_wait_mask{0};
     };
     CoreSched core_sched_[8]{};
     // The existing display ticker services short priority-rescue deadlines between ticks.
@@ -531,6 +570,68 @@ private:
                             uint32_t break_reason, uint32_t break_res,
                             bool hit_break, bool hit_exit_svc);
     ManagedThread guest_threads_[kMaxGuestThreads]{};
+    enum class WaitSite : uint8_t { Ready, Sleep, Sync, Address, Condition, Mutex, Bsd };
+    struct LoadedWait {
+        WaitSite site{};
+        uint64_t deadline = 0;
+        bool released = false;
+        uint32_t order = 0;
+        ArbBucket::Waiter address{};
+        CvWaiter condition{};
+        MtxWaiter mutex{};
+    };
+    std::unique_ptr<LoadedWait[]> loaded_waits_;
+    bool installing_state_ = false;
+    uint64_t FinishMutexWait(MtxBucket& mb, MtxWaiter& node, const cpu::CpuState& state, int32_t priority);
+    uint64_t FinishAddressWait(ArbBucket& b, ArbBucket::Waiter& node, const cpu::CpuState& state,
+                               uint64_t deadline, int64_t timeout_ns);
+    bool FinishConditionWait(CvBucket& cb, CvWaiter& node, cpu::CpuState& state,
+                             uint64_t deadline, int64_t timeout_ns);
+    void HandleGetProcessIdSvc(cpu::CpuState& state) const;
+    void HandleGetThreadIdSvc(cpu::CpuState& state) const;
+    void HandleGetInfoSvc(cpu::CpuState& state, bool log_mem) const;
+    struct ParkRecord {
+        const cpu::CpuState* state = nullptr;
+        WaitSite site{};
+        uint64_t deadline = 0;
+        const std::atomic<bool>* granted = nullptr;
+        const bool* signaled = nullptr;
+        const void* waiter = nullptr;
+    };
+    void Park(const cpu::CpuState& state, WaitSite site, uint64_t deadline = 0,
+              pthread_mutex_t* held = nullptr, const std::atomic<bool>* grant = nullptr,
+              const bool* signal = nullptr, const void* waiter = nullptr);
+    bool NotifyPause();
+    void ResumeGuestLocked(unsigned speed);
+    uint64_t GuestDeadline(int64_t timeout_ns) const;
+    uint64_t HostDuration(uint64_t guest_ns) const;
+    ParkRecord parked_[kMaxGuestThreads + 1]{};
+    struct ThreadActivityState {
+        std::atomic<bool> paused{false};
+        std::atomic<bool> on_core{false};
+        std::atomic<cpu::CpuState*> cpu_state{nullptr};
+    };
+    ThreadActivityState thread_activity_[kMaxGuestThreads + 1]{};
+    std::atomic<uint32_t> any_activity_paused_{0};
+    pthread_mutex_t activity_mtx_{};
+    pthread_cond_t activity_cv_{};
+    uint32_t ThreadSlotForState(const cpu::CpuState& state) const noexcept {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(&state);
+        const uintptr_t base = reinterpret_cast<uintptr_t>(&guest_threads_[0]);
+        const uintptr_t end = reinterpret_cast<uintptr_t>(&guest_threads_[kMaxGuestThreads]);
+        if (p >= base && p < end) {
+            const size_t idx = (p - base) / sizeof(ManagedThread);
+            if (idx < kMaxGuestThreads && &guest_threads_[idx].handle.state == &state) {
+                return static_cast<uint32_t>(idx);
+            }
+        }
+        return static_cast<uint32_t>(kMaxGuestThreads);
+    }
+    pthread_mutex_t pause_mtx_{};
+    pthread_cond_t pause_cv_{};
+    std::atomic<bool> pause_requested_{false}, frozen_{false};
+    std::atomic<unsigned> guest_rate_{1};
+    bool pause_announced_ = false;
     static bool IsThreadHandle(uint32_t h) { return (h & 0xFFFF0000u) == 0x30000u; }
     int DecodeThreadHandle(uint32_t h) const;
     // A thread handle is signaled only once its guest thread has started and exited (F19).
@@ -588,11 +689,14 @@ private:
     void ReleaseFastmemRange(uint64_t va, size_t size);
     bool HasOverlappingRegionLocked(uint64_t va, uint64_t size) const;
     bool IsRangeCoveredByTypeLocked(uint64_t va, uint64_t size, uint32_t expected_type) const;
+    bool AccessibleLocked(uint64_t va, size_t n, uint32_t permission) const;
     bool RemoveMemoryRegionRangeLocked(uint64_t va, uint64_t size, uint32_t expected_type);
     bool RemoveMemoryRegionsOfTypeInRangeLocked(uint64_t va, uint64_t size, uint32_t expected_type);
     bool InsertMemoryRegionLocked(uint64_t base, uint64_t size, uint32_t type, uint32_t perm);
     void RemoveHwAliasSubrangeLocked(uint64_t dst, uint64_t size);
     static constexpr size_t kMaxEvents = 4096;
+    static void SignalIpcEvent(void* ctx, uint32_t handle);
+    static void SignalIpcEventLocked(void* ctx, uint32_t handle);
     std::atomic<bool> event_signaled_[kMaxEvents]{};
     bool sync_cancelled_[kMaxGuestThreads + 1]{};
     pthread_mutex_t event_mtx_ = PTHREAD_MUTEX_INITIALIZER;
@@ -661,6 +765,7 @@ private:
 #endif
     std::unique_ptr<gpu::SsboReadWatcher> ssbo_read_watcher_;
     gpu::ParallelRecorder* bound_recorder_ = nullptr;
+    bool capture_exit_process_mcrash_ = false;
     bool initialized_ = false;
 };
 

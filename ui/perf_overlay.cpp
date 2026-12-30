@@ -59,20 +59,6 @@ void PerfOverlay::Configure(UiRenderer* renderer, const MariachiiConfig& cfg, co
     shader_active_until_ns_ = 0;
     recent_shader_compiled_ = 0;
     recent_shader_ms_ = 0.0f;
-    fg_mode_.store(0u, std::memory_order_release);
-    fg_base_fps_x10_.store(0u, std::memory_order_release);
-    fg_output_fps_x10_.store(0u, std::memory_order_release);
-    fg_target_fps_.store(cfg.frame_gen_target_fps, std::memory_order_release);
-}
-
-void PerfOverlay::SetFrameGenStatus(FrameGenMode mode, float base_fps, float output_fps,
-                                    uint32_t target_fps) {
-    fg_mode_.store(static_cast<uint32_t>(mode), std::memory_order_release);
-    const uint32_t bx10 = static_cast<uint32_t>(std::clamp(base_fps, 0.0f, 999.9f) * 10.0f + 0.5f);
-    const uint32_t ox10 = static_cast<uint32_t>(std::clamp(output_fps, 0.0f, 999.9f) * 10.0f + 0.5f);
-    fg_base_fps_x10_.store(bx10, std::memory_order_release);
-    fg_output_fps_x10_.store(ox10, std::memory_order_release);
-    fg_target_fps_.store(target_fps, std::memory_order_release);
 }
 
 void PerfOverlay::CycleMode() {
@@ -131,15 +117,208 @@ bool PerfOverlay::PresentKeyboard(const GameBackdrop& backdrop, std::vector<uint
     return ok;
 }
 
+void PerfOverlay::SetSpeedBadge(unsigned rate, bool held, float achieved) {
+    ScopedPthreadLock lk(&mtx_);
+    if (rate > 3) {
+        if (achieved > 0) std::snprintf(speed_label_, sizeof(speed_label_), "Uncapped · %.1f×", achieved);
+        else std::snprintf(speed_label_, sizeof(speed_label_), "Uncapped");
+    } else {
+        std::snprintf(speed_label_, sizeof(speed_label_), "%u×%s", rate, held ? " · Hold" : "");
+    }
+    speed_.store(rate, std::memory_order_relaxed);
+}
+
 void PerfOverlay::Build() {
     renderer_->BeginBuild();
     const OverlayMode m = Mode();
     if (m != OverlayMode::Off) DrawCounters(m);
+    else last_rect_packed_.store(0ull, std::memory_order_release);
+    if (speed_.load(std::memory_order_relaxed) > 1) {
+        auto& r = *renderer_;
+        const float w = 84 + r.MeasureText(speed_label_, 25, true);
+        const float x = m != OverlayMode::Off && pos_ == OverlayPos::TopRight ? 71 : 1849 - w;
+        const auto gold = Color::Hex(0xffd278);
+        r.DrawRect(x, 54, w, 55, 27, Color::Hex(0x180d2a, .88f), Color::Hex(0xffda9a, .46f), 1.4f);
+        for (float dx : {x + 22, x + 33}) {
+            r.DrawLine(dx, 72, dx + 9, 81, 4, gold);
+            r.DrawLine(dx, 90, dx + 9, 81, 4, gold);
+        }
+        r.DrawText(x + 58, 63, speed_label_, 25, gold, true);
+    }
     if (keyboard_ && keyboard_->Visible()) {
         JardinKeyboard kb;
         if (keyboard_->Snapshot(kb)) DrawJardinKeyboard(*renderer_, kb, platform::NowNs(), interface_language_);
     }
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+    platform::tester::UploadProgress upload_prog;
+    const bool has_upload = HasActiveUploadToast(&upload_prog);
+    if (has_upload) DrawUploadToast(upload_prog, m);
+    platform::tester::UpdateNotice update_notice;
+    if (HasActiveUpdateBanner(&update_notice)) DrawUpdateBanner(update_notice, m, has_upload);
+#endif
 }
+
+#if defined(MARIACHII_TESTER_BUILD) && !defined(MARIACHII_PUBLIC_BUILD)
+bool PerfOverlay::HasActiveUploadToast(platform::tester::UploadProgress* out_prog) const {
+    const auto p = platform::tester::GlobalTesterClient().GetUploadProgress();
+    if (p.state == platform::tester::UploadState::Capturing ||
+        p.state == platform::tester::UploadState::Compressing ||
+        p.state == platform::tester::UploadState::Uploading) {
+        if (out_prog) *out_prog = p;
+        return true;
+    }
+    if (p.state != platform::tester::UploadState::Idle) {
+        const uint64_t now_ns = platform::NowNs();
+        const uint64_t ttl_ns = p.state == platform::tester::UploadState::Done ?
+                                    3'500'000'000ull : 6'000'000'000ull;
+        if (p.updated_ns != 0 && now_ns >= p.updated_ns && (now_ns - p.updated_ns) < ttl_ns) {
+            if (out_prog) *out_prog = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+void PerfOverlay::DrawUploadToast(const platform::tester::UploadProgress& prog, OverlayMode mode) {
+    if (!renderer_) return;
+    auto& r = *renderer_;
+    char short_id[16]{};
+    if (!prog.report_id.empty()) {
+        const size_t n = std::min<size_t>(prog.report_id.size(), 6u);
+        std::memcpy(short_id, prog.report_id.data(), n);
+        short_id[n] = '\0';
+    }
+    char label[128]{};
+    if (prog.needs_review) {
+        std::snprintf(label, sizeof(label), "Receipt unclear · Check with the hub admin");
+    } else if (prog.storage_blocked) {
+        std::snprintf(label, sizeof(label), "Report storage unavailable · Check your storage");
+    } else if (prog.interrupted_capture) {
+        std::snprintf(label, sizeof(label), "Capture interrupted · See Report Status");
+    } else switch (prog.state) {
+    case platform::tester::UploadState::Capturing:
+        std::snprintf(label, sizeof(label), "Capturing bug report...");
+        break;
+    case platform::tester::UploadState::Compressing:
+        std::snprintf(label, sizeof(label), "Preparing report%s%s…",
+                      short_id[0] ? " #" : "", short_id);
+        break;
+    case platform::tester::UploadState::Uploading:
+        if (prog.phase == platform::tester::UploadPhase::Saving) {
+            std::snprintf(label, sizeof(label), "Saving report for retry (%u%%)", prog.percent);
+            break;
+        }
+        std::snprintf(label, sizeof(label), "Sending report%s%s (%u%%)",
+                      short_id[0] ? " #" : "", short_id, prog.percent);
+        break;
+    case platform::tester::UploadState::Done:
+    case platform::tester::UploadState::Partial: {
+        std::string detail = prog.paused_fallback ? "paused picture" :
+            std::to_string(prog.native_frames) + (prog.native_frames == 1 ? " frame" : " frames");
+        if (prog.attachment_count > 0)
+            detail += " · " + std::to_string(prog.attachment_count) + (prog.attachment_count == 1 ? " file" : " files");
+        std::snprintf(label, sizeof(label), "%s%s%s · %s",
+                      prog.state == platform::tester::UploadState::Partial ? "Partial report" : "Uploaded",
+                      short_id[0] ? " #" : "", short_id, detail.c_str());
+        break;
+    }
+    case platform::tester::UploadState::Retryable:
+        std::snprintf(label, sizeof(label), "Report saved · Retry in the Quick Menu");
+        break;
+    case platform::tester::UploadState::Canceled:
+        std::snprintf(label, sizeof(label), "Upload canceled · See Report Status");
+        break;
+    case platform::tester::UploadState::Failed:
+        if (!prog.error.empty()) {
+            std::snprintf(label, sizeof(label), "Bug upload failed: %.48s", prog.error.c_str());
+        } else {
+            std::snprintf(label, sizeof(label), "Bug upload failed");
+        }
+        break;
+    default:
+        return;
+    }
+
+    const float text_w = r.MeasureText(label, 21.f, true);
+    const float w = std::clamp(text_w + 74.f, 200.f, 680.f);
+    const float h = 50.f;
+    const bool hud_bottom_right = (mode != OverlayMode::Off && pos_ == OverlayPos::BottomRight);
+    const float x = 1849.f - w;
+    const float y = hud_bottom_right
+                        ? ((speed_.load(std::memory_order_relaxed) > 1) ? 122.f : 54.f)
+                        : 975.f;
+    const bool is_done = (prog.state == platform::tester::UploadState::Done);
+    const bool is_fail = prog.state == platform::tester::UploadState::Failed;
+    const bool attention = prog.state == platform::tester::UploadState::Partial ||
+                           prog.state == platform::tester::UploadState::Retryable ||
+                           prog.state == platform::tester::UploadState::Canceled;
+    const Color accent = is_done   ? Color::Hex(0x60efaa)
+                       : is_fail   ? Color::Hex(0xff6381)
+                                   : Color::Hex(0xffd275);
+    r.DrawShadow(x, y + 3.f, w, h, 25.f, Color::Hex(0x04091a, 0.35f), 10.f);
+    r.DrawRect(x, y, w, h, 25.f, Color::Hex(0x13162b, 0.90f), accent.WithAlpha(0.55f), 1.4f);
+
+    const uint64_t now = platform::NowNs();
+    if (is_done) {
+        r.DrawIcon(UiIcon::Check, x + 28.f, y + h * 0.5f, 20.f, Color::Hex(0x13162b), accent);
+    } else if (is_fail || attention) {
+        r.DrawIcon(UiIcon::Cross, x + 28.f, y + h * 0.5f, 20.f, Color::Hex(0xffffff), accent);
+    } else {
+        r.DrawIcon(UiIcon::Spinner, x + 28.f, y + h * 0.5f, 22.f, accent, Color{0, 0, 0, 0},
+                   static_cast<float>(now % 1000000000ull) * -6.2831853e-9f);
+    }
+    r.DrawText(x + 50.f, y + 13.f, label, 21.f, Color::Hex(0xfffbec), true, TextAlign::Left, w - 66.f);
+
+    if (prog.state == platform::tester::UploadState::Uploading) {
+        const float frac = std::clamp(static_cast<float>(prog.percent) / 100.f, 0.f, 1.f);
+        const float bar_w = w - 40.f;
+        r.DrawRect(x + 20.f, y + h - 6.f, bar_w, 3.f, 1.5f, Color::Hex(0xffffff, 0.16f));
+        if (frac > 0.f) {
+            r.DrawRect(x + 20.f, y + h - 6.f, std::max(4.f, bar_w * frac), 3.f, 1.5f, accent);
+        }
+    }
+}
+
+bool PerfOverlay::HasActiveUpdateBanner(platform::tester::UpdateNotice* out) const {
+    const auto notice = platform::tester::GlobalTesterClient().GetUpdateNotice();
+    if (!notice.outdated) return false;
+    if (out) *out = notice;
+    return true;
+}
+
+void PerfOverlay::DrawUpdateBanner(const platform::tester::UpdateNotice& notice, OverlayMode mode,
+                                   bool upload_toast_visible) {
+    if (!renderer_ || !notice.outdated) return;
+    auto& r = *renderer_;
+    char label[160]{};
+    if (!notice.required_rev.empty()) {
+        std::snprintf(label, sizeof(label), "Update available · Build %.32s required — restart to update",
+                      notice.required_rev.c_str());
+    } else {
+        std::snprintf(label, sizeof(label), "Update available — restart to update");
+    }
+
+    const float text_w = r.MeasureText(label, 21.f, true);
+    const float w = std::clamp(text_w + 76.f, 260.f, 840.f);
+    const float h = 50.f;
+    const bool hud_bottom_right = (mode != OverlayMode::Off && pos_ == OverlayPos::BottomRight);
+    const float x = 1849.f - w;
+    float y = 975.f;
+    if (hud_bottom_right) {
+        const float top_base = (speed_.load(std::memory_order_relaxed) > 1) ? 122.f : 54.f;
+        y = upload_toast_visible ? (top_base + 62.f) : top_base;
+    } else {
+        y = upload_toast_visible ? (975.f - 62.f) : 975.f;
+    }
+
+    const Color accent = Color::Hex(0xffbd52);
+    r.DrawShadow(x, y + 3.f, w, h, 25.f, Color::Hex(0x04091a, 0.35f), 10.f);
+    r.DrawRect(x, y, w, h, 25.f, Color::Hex(0x1b1526, 0.90f), accent.WithAlpha(0.65f), 1.4f);
+    r.DrawRect(x + 16.f, y + 13.f, 24.f, 24.f, 12.f, accent);
+    r.DrawText(x + 28.f, y + 12.f, "!", 19.f, Color::Hex(0x2a1400), true, TextAlign::Center);
+    r.DrawText(x + 50.f, y + 13.f, label, 21.f, Color::Hex(0xfffbec), true, TextAlign::Left, w - 66.f);
+}
+#endif
 
 namespace {
 constexpr Color Ink(uint32_t rgb, float alpha = 1.f) { return Color::Hex(rgb, alpha); }
@@ -158,7 +337,7 @@ constexpr Sprite bird{4, 4, 233, 228}, butterfly{238, 4, 243, 228}, hat{510, 10,
 constexpr Sprite bouquet{4, 232, 196, 152}, crown{214, 235, 126, 62}, sprig{355, 242, 84, 77};
 constexpr Sprite leaf{490, 95, 142, 142}, divider{214, 338, 160, 16};
 constexpr Sprite cpu{474, 255, 48, 48}, gpu_chip{530, 255, 48, 48}, memory{586, 255, 48, 48};
-constexpr Sprite sparkle{474, 316, 48, 48}, pulse{530, 316, 48, 48}, arrow{586, 316, 48, 48};
+constexpr Sprite sparkle{474, 316, 48, 48}, pulse{530, 316, 48, 48};
 
 struct Palette {
     Color paper, edge, text, muted, rim, gold, blue, good, warm, bad, graph, bar, amber, red;
@@ -182,10 +361,12 @@ void Text(UiRenderer& r, float x, float cy, const char* label, float size, Color
     r.DrawText(x, cy - size * .704f, label, size, color, bold, align);
 }
 
+#ifndef MARIACHII_PUBLIC_BUILD
 void Badge(UiRenderer& r, float x, float cy, float width, const char* name, Color tint) {
     r.DrawRect(x, cy - 12, width, 24, 7, tint.WithAlpha(.11f), tint.WithAlpha(.42f), 1.f);
     Text(r, x + width * .5f, cy, name, 13.5f, tint, true, center, width - 12);
 }
+#endif
 
 void Panel(UiRenderer& r, float w, float h, float opacity, const Palette& p, bool full) {
     const float radius = full ? 26.f : 19.f;
@@ -230,26 +411,17 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
     const bool light = theme_ == OverlayTheme::Sol;
     const auto& p = light ? sol : jardin;
     const float fps = std::min(999.9f, 1000.f / std::max(ema_dt_ms_, 1.f));
-    const auto fg = static_cast<FrameGenMode>(fg_mode_.load(std::memory_order_acquire));
-    const bool generated = fg != FrameGenMode::Off;
-    const float raw_base = fg_base_fps_x10_.load(std::memory_order_acquire) * .1f;
-    const float raw_out = fg_output_fps_x10_.load(std::memory_order_acquire) * .1f;
-    const float base = generated && raw_base > 1 ? raw_base : fps;
-    const float output = raw_out > 1 ? raw_out : base;
-    const auto target = fg_target_fps_.load(std::memory_order_acquire);
-    const char* engine = MariachiiConfig::FrameGenModeName(fg);
-    const auto fg_color = fg == FrameGenMode::Lsfg4 ? p.blue : p.good;
-    const auto rate_color = base >= 58.f ? p.good : base >= 45.f ? p.warm : p.bad;
+    const auto rate_color = fps >= 58.f ? p.good : fps >= 45.f ? p.warm : p.bad;
 
-    const float w = full ? 496.f : compact ? (generated ? 492.f : 422.f) : (generated ? 377.f : 194.f);
-    const float h = full ? (generated ? 400.f : 365.f) : compact ? 102.f : 64.f;
+    const float w = full ? 496.f : compact ? 422.f : 194.f;
+    const float h = full ? 365.f : compact ? 102.f : 64.f;
     float panel_w = w;
 #ifndef MARIACHII_PUBLIC_BUILD
     const auto ballast = HOT_PARAM(sim_dm_ballast_mib);
     const auto gpu_scale = HOT_PARAM(sim_gpu_scale_pct);
     const bool simulated = ballast > 0 || gpu_scale > 100;
     const auto actual = ::mariachii::hot::GlobalHotConfig().TelemetrySnapshot().sim_dm_ballast_actual_mib;
-    const bool extended = full && !generated && simulated;
+    const bool extended = full && simulated;
     char hardware[48];
     std::snprintf(hardware, sizeof(hardware), "%s", simulated ? "PS5 FAT/SLIM" : "PS5 PRO");
     if (extended && actual && gpu_scale > 100) {
@@ -278,23 +450,11 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
     }
     const float cy = full ? 77.f : 32.f;
     r.DrawRect(21, cy - 5, 10, 10, 5, rate_color);
-    if (generated) {
-        // Show both rates even if the first output sample has not arrived yet.
-        const float size = full ? 33.f : 25.f;
-        const float step = full ? 119.f : 80.f;
-        std::snprintf(buf, sizeof(buf), full ? "%.1f" : "%.0f", base);
-        Text(r, 40, cy, buf, size, rate_color, true, left, step - 29);
-        arrow.Draw(r, 40 + step - 25, cy - 10, 20, p.gold);
-        std::snprintf(buf, sizeof(buf), full ? "%.1f" : "%.0f", output);
-        Text(r, 40 + step, cy, buf, size, p.text, true, left, step - 23);
-        Text(r, 40 + 2 * step - 18, cy + 4, "FPS", 15, p.gold);
-    } else {
-        std::snprintf(buf, sizeof(buf), "%.1f", fps);
-        Text(r, 40, cy, buf, full ? 45.f : 31.f, rate_color, true, left, full ? 101.f : 70.f);
-        Text(r, full ? 150 : 115, cy + (full ? 9 : 6), "FPS", full ? 17 : 14, p.gold);
-    }
+    std::snprintf(buf, sizeof(buf), "%.1f", fps);
+    Text(r, 40, cy, buf, full ? 45.f : 31.f, rate_color, true, left, full ? 101.f : 70.f);
+    Text(r, full ? 150 : 115, cy + (full ? 9 : 6), "FPS", full ? 17 : 14, p.gold);
 #ifndef MARIACHII_PUBLIC_BUILD
-    const float hw_x = full ? 247.f : compact ? (generated ? 231.f : 151.f) : w - 50;
+    const float hw_x = full ? 247.f : compact ? 151.f : w - 50;
     Badge(r, hw_x, full ? 32.f : cy, hw_width, hardware, simulated ? p.warm : p.blue);
 #endif
     if (full || compact) {
@@ -306,7 +466,7 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
         char res_buf[32];
         if (has_res) std::snprintf(res_buf, sizeof(res_buf), "%ux%u", last_.render_width, last_.render_height);
         std::snprintf(buf, sizeof(buf), "%.2f ms", ema_dt_ms_);
-        if (full && !generated) {
+        if (full) {
             r.DrawRect(198, cy - 12, 1, 24, 0, p.muted.WithAlpha(.28f));
             pulse.Draw(r, 208, cy - 10, 20, p.gold);
             if (has_res) {
@@ -317,34 +477,26 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
                 Text(r, 355, cy, buf, 23.f, p.text, true, right, 107.f);
             }
         } else {
-            const float end = full ? 378.f : w - 66.f;
-            const float max_w = end - (full ? 299.f : generated ? 348.f : 268.f);
+            const float end = w - 66.f;
+            const float max_w = end - 268.f;
             if (has_res) {
-                Text(r, end, cy - 9.f, buf, full ? 16.5f : 15.5f, p.text, true, right, max_w);
-                Text(r, end, cy + 9.5f, res_buf, full ? 13.5f : 13.f, res_color, true, right, max_w);
+                Text(r, end, cy - 9.f, buf, 15.5f, p.text, true, right, max_w);
+                Text(r, end, cy + 9.5f, res_buf, 13.f, res_color, true, right, max_w);
             } else {
                 Text(r, end, cy, buf, 18.f, p.text, true, right, max_w);
             }
         }
-    } else if (generated) {
-        Badge(r, 222, cy, 94, engine, fg_color);
     }
 
     if (compact) {
-        if (generated) {
-            Badge(r, 20, 70, 97, engine, fg_color);
-            std::snprintf(buf, sizeof(buf), "Tgt %u", target);
-            Text(r, 127, 70, buf, 15, p.muted, true, left, 69);
-        } else {
-            cpu.Draw(r, 23, 61, 18, light ? Ink(0xbd4125) : Ink(0xff9c68));
-            gpu_chip.Draw(r, 141, 61, 18, light ? Ink(0x006d69) : Ink(0x6be5c7));
-            std::snprintf(buf, sizeof(buf), "%u draws", last_.draws);
-            Text(r, 358, 70, buf, 15, p.gold, true, right, 98);
-        }
+        cpu.Draw(r, 23, 61, 18, light ? Ink(0xbd4125) : Ink(0xff9c68));
+        gpu_chip.Draw(r, 141, 61, 18, light ? Ink(0x006d69) : Ink(0x6be5c7));
+        std::snprintf(buf, sizeof(buf), "%u draws", last_.draws);
+        Text(r, 358, 70, buf, 15, p.gold, true, right, 98);
         std::snprintf(buf, sizeof(buf), "CPU  %.1f ms", ema_cpu_ms_);
-        Text(r, generated ? 207 : 46, 70, buf, 15, p.text, true, left, generated ? 100 : 88);
+        Text(r, 46, 70, buf, 15, p.text, true, left, 88);
         std::snprintf(buf, sizeof(buf), "GPU  %.1f ms", ema_gpu_ms_);
-        Text(r, generated ? 321 : 164, 70, buf, 15, p.text, true, left, generated ? 103 : 88);
+        Text(r, 164, 70, buf, 15, p.text, true, left, 88);
     }
 
     if (full) {
@@ -426,15 +578,6 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
         std::snprintf(buf, sizeof(buf), "%u cached", last_.shaders_cached);
         Text(r, end, 293, buf, 14.5f, p.muted, true, right, 106);
 
-        if (generated) {
-            Badge(r, inset, 329, 106, engine, fg_color);
-            std::snprintf(buf, sizeof(buf), "Base %.1f   >   FG %.1f FPS", base, output);
-            Text(r, 149, 329, buf, 15.5f, fg_color, true, left, 218);
-            std::snprintf(buf, sizeof(buf), "Tgt %u", target);
-            Text(r, end, 329, buf, 15, p.text, true, right, 85);
-            r.DrawRect(inset, 346, w - 2 * inset, 1, 0, separator);
-        }
-
         const float foot = h - 28;
         DrawXCredit(r, 60, foot, 15.5f, p.text);
         if (hotkey_ < 2) {
@@ -465,6 +608,13 @@ void PerfOverlay::DrawCounters(OverlayMode mode) {
     const float x = east ? UiRenderer::kVirtualW - margin - panel_w * scale_ : margin;
     const float y = south ? UiRenderer::kVirtualH - margin - h * scale_ : margin;
     r.TransformFrom(mark, 1.f, std::round(x), std::round(y), scale_, 0, 0);
+    const uint64_t rx0 = static_cast<uint64_t>(std::max(0.f, std::floor(x - 16.f)));
+    const uint64_t ry0 = static_cast<uint64_t>(std::max(0.f, std::floor(y - 16.f)));
+    const uint64_t rx1 = static_cast<uint64_t>(std::min(static_cast<float>(UiRenderer::kVirtualW),
+                                                        std::ceil(x + panel_w * scale_ + 16.f)));
+    const uint64_t ry1 = static_cast<uint64_t>(std::min(static_cast<float>(UiRenderer::kVirtualH),
+                                                        std::ceil(y + h * scale_ + 16.f)));
+    last_rect_packed_.store(rx0 | (ry0 << 16) | (rx1 << 32) | (ry1 << 48), std::memory_order_release);
 }
 
 } // namespace mariachii::ui

@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+blank_issues_enabled: true
+contact_links:
+  - name: Contributing Guidelines (LLM-Only PR Policy)
+    url: https://github.com/mihawk-99/PS5_Mariachii/blob/main/CONTRIBUTING.md
+    about: Read before opening a Pull Request — zero human-written code accepted; AI model and reasoning effort must be declared.

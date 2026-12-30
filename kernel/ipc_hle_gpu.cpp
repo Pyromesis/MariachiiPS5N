@@ -5,9 +5,11 @@
 #include "cpu/a64_jit.h"
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"
+#include "memory/guest_memory.h"
 #include "memory/scene_residency.h"
 #include "kernel/microkernel.h"
 #include "kernel/sync_trace.h"
+#include "gpu/guest_span_read.h"
 #include "gpu/mframe.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/tegra_regs.h"
@@ -17,7 +19,7 @@
 #include "platform/memory_account.h"
 #include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
-#include "shader/lichii_sass_bridge.h"
+#include "shader/compiler_interface.h"
 #ifndef MARIACHII_HOST_BUILD
 #include "ui/perf_overlay.h"
 #endif
@@ -50,13 +52,24 @@ void IpcHle::PublishFrameSemaphores(uint32_t slot, bool dma, bool snapshot_ready
     if (dma) slot_has_dma_rb_[slot] = true;
     const uint32_t smode = ActiveSyncMode();
     const bool has_any_ssbo = recorder_->HasPendingSsboReadbacks(slot);
-    const bool has_cpu_ssbo = recorder_->HasCpuVisibleSsboReadbacks(slot);
+    const bool has_cpu_ssbo = recorder_->HasCpuVisibleSsboReadbacks(slot) ||
+                              recorder_->HasPendingDmaSsboReadbacks(slot);
+    const bool has_sf_occ = (smode == 0u) || recorder_->HasSameFrameOccRead(slot);
     const bool trace_on = sync_trace::Active();
 
     uint32_t cpu_rb_first_cs = UINT32_MAX, cpu_rb_last_cs = 0u;
     const bool has_cpu_cs = (recorder_ != nullptr &&
                              recorder_->FrameCpuReadSsboComputeBound(slot, &cpu_rb_first_cs, &cpu_rb_last_cs));
     (void)cpu_rb_last_cs;
+
+    if (has_cpu_cs) {
+        for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
+            if (recording_frame_.gpu_syncpts[sp] != 0u &&
+                (recording_frame_.sp_prod_mask[sp] & gpu::kProdGpuSsboWrite) != 0u) {
+                recording_frame_.sp_prod_mask[sp] |= gpu::kProdCpuReadSsbo;
+            }
+        }
+    }
 
     if (!sems.empty()) {
         if (has_cpu_cs) {
@@ -138,8 +151,11 @@ void IpcHle::PublishFrameSemaphores(uint32_t slot, bool dma, bool snapshot_ready
         uint32_t blocked = 0;
         for (const auto& s : sems) {
             if (s.gpu_va < 0x100000ull) continue; // null/unmapped report is a no-op
-            const uint64_t mapped = TranslateGpuVa(s.gpu_va);
-            const uint64_t cpu_va = (mapped >= 0x8000000ull && mapped < 0x4000000000ull) ? mapped : 0ull;
+            const uint64_t mapped = TranslateGpuVaLockFree(s.gpu_va);
+            const uint64_t raw_va =
+                (mapped != 0ull) ? mapped
+                                 : (gpu_map_count_.load(std::memory_order_acquire) == 0u ? s.gpu_va : 0ull);
+            const uint64_t cpu_va = (raw_va >= 0x8000000ull && raw_va < 0x4000000000ull) ? raw_va : 0ull;
             uint64_t mirror_va = 0ull;
             if (cpu_va != 0ull) {
                 if (IsSemRegionSecondPage(cpu_va)) {
@@ -154,7 +170,9 @@ void IpcHle::PublishFrameSemaphores(uint32_t slot, bool dma, bool snapshot_ready
             in.mirror_va = mirror_va;
             in.point = s.point;
             in.long_report = s.long_report;
-            in.producer_mask = s.producer_mask;
+            in.producer_mask = has_sf_occ
+                                   ? s.producer_mask
+                                   : static_cast<uint8_t>(s.producer_mask & ~gpu::kProdOccQuery);
             in.syncpt_id = s.syncpt_id;
             in.slot_has_dma_rb = dma;
             in.slot_has_any_ssbo_rb = has_any_ssbo;
@@ -196,10 +214,10 @@ void IpcHle::PublishFrameSemaphores(uint32_t slot, bool dma, bool snapshot_ready
                     deferred_sp_mask |= (1u << s.syncpt_id);
                 }
             } else {
-                uint64_t sem_ts = 0ull;
+                uint64_t sem_ts = s.inline_ts_ns;
                 const bool is_shim = (s.gpu_va >= shim_base &&
                                       s.gpu_va < shim_base + static_cast<uint64_t>(kMaxSyncpoints) * 0x1000ull);
-                if (!is_shim && has_gpu_work && s.long_report && s.payload == 0u &&
+                if (sem_ts == 0ull && !is_shim && has_gpu_work && s.long_report && s.payload == 0u &&
                     slot_ts_end > slot_ts_start && slot_ts_work > 0u) {
                     double frac = static_cast<double>(s.after_pass + s.after_compute) /
                                   static_cast<double>(slot_ts_work);
@@ -370,10 +388,13 @@ void IpcHle::FenceWatchLoop() {
                 }
                 break;
             }
+            const bool fast_wake =
+                (syncpt_mem_armed_mask_.load(std::memory_order_relaxed) != 0u) ||
+                (__atomic_load_n(&active_syncpt1_waiters_, __ATOMIC_RELAXED) != 0u);
 #ifdef MARIACHII_HOST_BUILD
-            usleep(100);
+            usleep(fast_wake ? 25u : 100u);
 #else
-            sceKernelUsleep(100);
+            sceKernelUsleep(fast_wake ? 25u : 100u);
 #endif
         }
         if (fence_signaled) {
@@ -391,9 +412,93 @@ void IpcHle::FenceWatchLoop() {
     }
 }
 
+void IpcHle::HotWakeThunk(void* user) {
+    if (user != nullptr) {
+        static_cast<IpcHle*>(user)->NotifyHotPending();
+    }
+}
+
+bool IpcHle::HasPendingHotState() const noexcept {
+#ifdef MARIACHII_PUBLIC_BUILD
+    return false;
+#else
+    if (hot::GlobalHotConfig().HasPending() || hot::GlobalHotConfig().AffinityDirty() ||
+        hot::GlobalHotLoader().HasAnyPending()) {
+        return true;
+    }
+    if (dbg_state_ != nullptr) {
+        if (dbg_state_->req_jit_invalidate.load(std::memory_order_acquire) != 0u ||
+            dbg_state_->req_shader_invalidate_va.load(std::memory_order_acquire) != 0ull) {
+            return true;
+        }
+    }
+    return false;
+#endif
+}
+
+void IpcHle::CommitHotStateAtQuiescentBoundary([[maybe_unused]] uint64_t pres_num) {
+#ifndef MARIACHII_PUBLIC_BUILD
+    bool aff_changed = false;
+    if (hot::GlobalHotConfig().CommitAtFrameBoundary(pres_num, &aff_changed)) {
+        const auto& hc = hot::GlobalHotConfig().Active();
+        if (dbg_state_ != nullptr) {
+            dbg_state_->flag_sync_mode.store(hc.sync_mode, std::memory_order_release);
+            dbg_state_->flag_vtx_static.store(hc.vtx_static, std::memory_order_release);
+            dbg_state_->flag_hle_dp_skip.store(hc.hle_dp_skip, std::memory_order_release);
+            dbg_state_->flag_async_present.store(hc.async_present, std::memory_order_release);
+        }
+        if (guest_mem_ != nullptr && hc.sim_dm_ballast_mib != guest_mem_->SimDmBallastMiB()) {
+            (void)guest_mem_->SyncSimDmBallast(hc.sim_dm_ballast_mib);
+        }
+    }
+    hot::GlobalHotLoader().CommitPendingAtFrameBoundary(pres_num);
+    if (aff_changed || hot::GlobalHotConfig().ConsumeAffinityDirty()) {
+        if (kern_ != nullptr) {
+            (void)kern_->ReapplyLiveGuestAffinities();
+        }
+        hot::GlobalHotConfig().RecordAffinityApplied();
+    }
+    if (dbg_state_ != nullptr) {
+        const uint32_t jit_scope = dbg_state_->req_jit_invalidate.exchange(0u, std::memory_order_acq_rel);
+        if (jit_scope != 0u) {
+            if (jit_ != nullptr) {
+                const size_t freed = jit_->InvalidateCache(jit_scope);
+                hot::GlobalHotConfig().RecordJitInvalidate(jit_scope, jit_->JitEpoch(), freed);
+            } else {
+                hot::GlobalHotConfig().RecordJitInvalidate(jit_scope, 0ull, 0ull);
+            }
+        }
+        const uint64_t sh_va = dbg_state_->req_shader_invalidate_va.exchange(0ull, std::memory_order_acq_rel);
+        if (sh_va != 0ull) {
+            uint32_t evicted = 0u;
+            if (recorder_ != nullptr) {
+                evicted = recorder_->InvalidateShaderByVa(sh_va);
+            }
+            if (preflight_ != nullptr) {
+                std::memset(preflight_->pipelines, 0, sizeof(preflight_->pipelines));
+            }
+            hot::GlobalHotConfig().RecordShaderInvalidate(sh_va, evicted);
+        }
+    }
+#endif
+}
+
+void IpcHle::NotifyHotPending() {
+    pthread_mutex_lock(&gpu_mtx_);
+    if (!gpu_thread_started_) {
+        // Pre-first-GPFIFO/Present boot window: no GPU or render threads are running yet.
+        CommitHotStateAtQuiescentBoundary(present_count_);
+        pthread_mutex_unlock(&gpu_mtx_);
+        return;
+    }
+    pthread_cond_signal(&gpu_cv_);
+    pthread_mutex_unlock(&gpu_mtx_);
+}
+
 void IpcHle::GpuThreadLoop() {
     pending_rb_sem_since_ns_ = 0;
     uint64_t unsub_sp_since_ns = 0;
+    bool was_menu_pausing = false;
     for (;;) {
         GpuWorkItem item{};
         pthread_mutex_lock(&gpu_mtx_);
@@ -407,8 +512,58 @@ void IpcHle::GpuThreadLoop() {
         if (gpu_queue_.empty()) {
             cpu_trace::Span wait(cpu_trace::Work::WaitInput);
             while (gpu_queue_.empty() && !gpu_stop_) {
+#ifndef MARIACHII_PUBLIC_BUILD
+                if (frame_phase_ == FramePhase::Idle && !preparing_prefix_ && !pending_prefix_.count &&
+                    !parse_busy_ && HasPendingHotState()) {
+                    pthread_mutex_unlock(&gpu_mtx_);
+                    CommitHotStateAtQuiescentBoundary(present_count_);
+                    pthread_mutex_lock(&gpu_mtx_);
+                    if (gpu_stop_ || !gpu_queue_.empty()) break;
+                }
+#endif
+                if (display_requested_.load(std::memory_order_acquire) && frame_phase_ == FramePhase::Idle &&
+                    !preparing_prefix_ && !pending_prefix_.count) {
+                    const uint64_t generation = display_generation_.load(std::memory_order_acquire);
+                    // The producer still owns the renderer while draining
+                    // pending presents and overlay slots. Keep waits off the
+                    // ticker and let a canceled handoff resume guest work.
+                    gpu_busy_ = true;
+                    pthread_mutex_unlock(&gpu_mtx_);
+                    if (recorder_) recorder_->AcquireMenuDisplay();
+                    pthread_mutex_lock(&gpu_mtx_);
+                    gpu_busy_ = false;
+                    pthread_cond_broadcast(&gpu_done_cv_);
+                    if (gpu_stop_ || !gpu_queue_.empty() || frame_phase_ != FramePhase::Idle ||
+                        preparing_prefix_ || pending_prefix_.count ||
+                        !display_requested_.load(std::memory_order_acquire) ||
+                        generation != display_generation_.load(std::memory_order_acquire)) continue;
+                    display_grant_generation_ = generation;
+                    display_released_ = true;
+                    while (!gpu_stop_ && display_requested_.load(std::memory_order_acquire) &&
+                           generation == display_generation_.load(std::memory_order_acquire)) {
+                        // Cancellation never blocks on gpu_mtx_. Its broadcast
+                        // can race this wait, so bound that window even when
+                        // the ticker exits immediately after cancellation.
+                        timespec deadline{};
+                        clock_gettime(CLOCK_REALTIME, &deadline);
+                        deadline.tv_nsec += 100'000'000L;
+                        if (deadline.tv_nsec >= 1'000'000'000L) {
+                            ++deadline.tv_sec;
+                            deadline.tv_nsec -= 1'000'000'000L;
+                        }
+                        pthread_cond_timedwait(&gpu_cv_, &gpu_mtx_, &deadline);
+                    }
+                    display_released_ = false;
+                    pending_rb_sem_since_ns_ = 0;
+                    unsub_sp_since_ns = 0;
+                    last_nonpresent_parse_ns_ = platform::NowNs();
+                    continue;
+                }
 #ifndef MARIACHII_HOST_BUILD
-                if (keyboard_redraw_ && frame_phase_ == FramePhase::Idle && !preparing_prefix_) {
+                // An idle applet redraw is a real flip. Defer it until Sol
+                // hands the display back, even after the final step request.
+                if (keyboard_redraw_ && !recorder_->MenuStepping() &&
+                    frame_phase_ == FramePhase::Idle && !preparing_prefix_) {
                     keyboard_redraw_ = false;
                     if (keyboard_.Visible() || keyboard_standalone_) {
                         const bool entering = !keyboard_standalone_;
@@ -480,11 +635,26 @@ void IpcHle::GpuThreadLoop() {
                             pthread_mutex_unlock(&gpu_mtx_);
                             for (uint32_t s = 0u; s < 2u; ++s) {
                                 if ((ready_mask & (1u << s)) != 0u) {
-                                    DrainSlotReadbacks(s, false, 0.0,
-                                                       /*drain_ssbos=*/can_drain_ssbo,
-                                                       /*concurrent_guest=*/true,
-                                                       /*priority_only=*/false,
-                                                       /*allow_parallel=*/parallel);
+                                    if (can_drain_ssbo && recorder_ != nullptr && ActiveSyncMode() >= 1u &&
+                                        recorder_->HasPendingSsboReadbacks(s)) {
+                                        DrainSlotReadbacks(s, false, 0.0,
+                                                           /*drain_ssbos=*/true,
+                                                           /*concurrent_guest=*/true,
+                                                           /*priority_only=*/true,
+                                                           /*allow_parallel=*/parallel);
+                                    }
+                                    if (recorder_ == nullptr || !can_drain_ssbo ||
+                                        recorder_->HasPendingSsboReadbacks(s) ||
+                                        recorder_->HasPendingOccQueries(s) ||
+                                        recorder_->HasPendingCopyReadbacks(s) ||
+                                        HasSlotPendingSems(s) || HasSlotPendingSyncpt(s) ||
+                                        slot_has_dma_rb_[s]) {
+                                        DrainSlotReadbacks(s, false, 0.0,
+                                                           /*drain_ssbos=*/can_drain_ssbo,
+                                                           /*concurrent_guest=*/true,
+                                                           /*priority_only=*/false,
+                                                           /*allow_parallel=*/parallel);
+                                    }
                                 } else if ((early_rb_mask & (1u << s)) != 0u) {
                                     recorder_->ClearCpuRbEventArmed(s);
                                     slot_cpu_rb_woken_[s].store(true, std::memory_order_release);
@@ -659,15 +829,27 @@ void IpcHle::GpuThreadLoop() {
                                 !stage1_rb && can_drain_ssbo &&
                                 !slot_has_dma_rb_[0] && !slot_has_dma_rb_[1] &&
                                 slot_pending_sems_[0].empty() && slot_pending_sems_[1].empty();
+                            const bool parallel = can_drain_ssbo && HOT_PARAM(readback_parallel);
                             pthread_mutex_unlock(&gpu_mtx_);
                             const uint64_t tsp0 = platform::NowNs();
                             if (recorder_ != nullptr) {
-                                DrainSlotReadbacks(0u, false, 0.0, /*drain_ssbos=*/can_drain_ssbo,
-                                                   /*concurrent_guest=*/true, /*priority_only=*/false,
-                                                   /*allow_parallel=*/false);
-                                DrainSlotReadbacks(1u, false, 0.0, /*drain_ssbos=*/can_drain_ssbo,
-                                                   /*concurrent_guest=*/true, /*priority_only=*/false,
-                                                   /*allow_parallel=*/false);
+                                for (uint32_t s = 0u; s < 2u; ++s) {
+                                    if (can_drain_ssbo && ActiveSyncMode() >= 1u &&
+                                        recorder_->HasPendingSsboReadbacks(s)) {
+                                        DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/true,
+                                                           /*concurrent_guest=*/true, /*priority_only=*/true,
+                                                           /*allow_parallel=*/parallel);
+                                    }
+                                    if (!can_drain_ssbo || recorder_->HasPendingSsboReadbacks(s) ||
+                                        recorder_->HasPendingOccQueries(s) ||
+                                        recorder_->HasPendingCopyReadbacks(s) ||
+                                        HasSlotPendingSems(s) || HasSlotPendingSyncpt(s) ||
+                                        slot_has_dma_rb_[s]) {
+                                        DrainSlotReadbacks(s, false, 0.0, /*drain_ssbos=*/can_drain_ssbo,
+                                                           /*concurrent_guest=*/true, /*priority_only=*/false,
+                                                           /*allow_parallel=*/parallel);
+                                    }
+                                }
                             }
                             if (stage1_ != nullptr) {
                                 stage1_->FlushDeferredCbufsNow();
@@ -719,6 +901,49 @@ void IpcHle::GpuThreadLoop() {
                     if (!stage1_->HasParkedChannels()) parked_since_ns_ = 0u;
                     if (!gpu_queue_.empty()) break;
                     if (stage1_->HasParkedChannels()) {
+                        const bool render_idle = (frame_phase_ == FramePhase::Idle);
+                        bool p_slot_has[2]{};
+                        bool p_slot_dma[2]{slot_has_dma_rb_[0], slot_has_dma_rb_[1]};
+                        for (uint32_t s = 0u; s < 2u; ++s) {
+                            const bool has_sems = !slot_pending_sems_[s].empty();
+                            p_slot_has[s] = p_slot_dma[s] || has_sems ||
+                                            (recorder_ != nullptr &&
+                                             (recorder_->HasPendingCopyReadbacks(s) ||
+                                              recorder_->HasPendingOccQueries(s) ||
+                                              recorder_->HasPendingSsboReadbacks(s)));
+                            for (uint32_t sp = kGpuSyncptBase; !p_slot_has[s] && sp < kGpuSyncptEnd; ++sp) {
+                                if (slot_gpu_syncpt_[s][sp] > __atomic_load_n(&syncpoints_[sp], __ATOMIC_RELAXED)) {
+                                    p_slot_has[s] = true;
+                                }
+                            }
+                        }
+                        if (p_slot_has[0] || p_slot_has[1]) {
+                            pthread_mutex_unlock(&gpu_mtx_);
+                            for (uint32_t s = 0u; s < 2u; ++s) {
+                                if (!p_slot_has[s]) continue;
+                                if (recorder_ == nullptr || recorder_->PollSlotReadbacks(s)) {
+                                    DrainSlotReadbacks(s, false, 0.0,
+                                                       /*drain_ssbos=*/render_idle,
+                                                       /*concurrent_guest=*/true,
+                                                       /*priority_only=*/false,
+                                                       /*allow_parallel=*/false);
+                                } else if (render_idle &&
+                                           !slot_cpu_rb_woken_[s].load(std::memory_order_acquire) &&
+                                           !p_slot_dma[s] && !recorder_->HasExplicitCopyReadbacks(s) &&
+                                           recorder_->HasMidFrameCpuRb(s) && recorder_->CpuRbEventReady(s) &&
+                                           MidRbOccSatisfied(s, p_slot_dma[s])) {
+                                    recorder_->ClearCpuRbEventArmed(s);
+                                    slot_cpu_rb_woken_[s].store(true, std::memory_order_release);
+                                    DrainSlotReadbacks(s, false, 0.0,
+                                                       /*drain_ssbos=*/true,
+                                                       /*concurrent_guest=*/true,
+                                                       /*priority_only=*/true,
+                                                       /*allow_parallel=*/false);
+                                }
+                            }
+                            pthread_mutex_lock(&gpu_mtx_);
+                            if (!gpu_queue_.empty()) break;
+                        }
                         struct timespec ts {};
                         clock_gettime(CLOCK_REALTIME, &ts);
                         ts.tv_nsec += drain_req ? 250'000l : 1'000'000l;
@@ -755,6 +980,76 @@ void IpcHle::GpuThreadLoop() {
                 const bool has_slot_sp = any_slot_sp_pending();
                 const bool has_unsub_sem = !pending_sems_.empty();
                 const bool has_unsub_sp = any_gpu_sp_pending();
+                auto waiter_needs_unsub_sp_ex = [&](bool* out_explicit_rb) -> bool {
+                    if (out_explicit_rb != nullptr) *out_explicit_rb = false;
+                    const uint32_t sp_mem = syncpt_mem_armed_mask_.load(std::memory_order_acquire);
+                    if (active_syncpt1_waiters_ == 0u && sp_mem == 0u) return false;
+                    bool stage1_explicit_rb = false;
+                    if (stage1_ != nullptr) {
+                        if (!stage1_->OccQueries().empty()) {
+                            stage1_explicit_rb = true;
+                        } else {
+                            for (const auto& cp : stage1_->GpuCopies()) {
+                                if ((cp.kind == gpu::GpuCopyKind::DmaBufferCopy && cp.copy_bytes >= 4u &&
+                                     cp.copy_bytes <= 2097152u) ||
+                                    (cp.kind == gpu::GpuCopyKind::Fermi2DBlit && cp.dst_linear != 0u) ||
+                                    cp.kind == gpu::GpuCopyKind::DmaImageToBuffer) {
+                                    stage1_explicit_rb = true;
+                                    break;
+                                }
+                            }
+                            if (!stage1_explicit_rb) {
+                                for (const auto& p : stage1_->Passes()) {
+                                    if (p.rt_linear_mask != 0u ||
+                                        (p.draw_count > 0u && p.HasAnyColorRt() && p.rt_depth <= 1u &&
+                                         !p.rt_is_volume && p.rt_base_layer == 0u && p.width > 0u && p.height > 0u &&
+                                         static_cast<uint64_t>(p.width) * static_cast<uint64_t>(p.height) <= 4096ull)) {
+                                        stage1_explicit_rb = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    bool needed = false;
+                    uint32_t slot_wait_cnt = 0u;
+                    for (uint32_t i = 0u; i < 32u; ++i) {
+                        if (syncpt1_waiters_[i].active && IsGpuSyncpt(syncpt1_waiters_[i].sp_id)) {
+                            ++slot_wait_cnt;
+                            const uint32_t sp = syncpt1_waiters_[i].sp_id;
+                            const uint32_t cur = __atomic_load_n(&syncpoints_[sp], __ATOMIC_RELAXED);
+                            const uint32_t smax = std::max(cur, std::max(slot_gpu_syncpt_[0][sp], slot_gpu_syncpt_[1][sp]));
+                            if (frame_max_gpu_syncpt_[sp] > smax && syncpt1_waiters_[i].target > smax) {
+                                needed = true;
+                                if (out_explicit_rb != nullptr &&
+                                    (stage1_explicit_rb ||
+                                     (frame_sp_prod_mask_[sp] & (gpu::kProdDmaReadback | gpu::kProdCpuReadSsbo)) != 0u)) {
+                                    *out_explicit_rb = true;
+                                }
+                            }
+                        }
+                    }
+                    const bool generic_waiter = (active_syncpt1_waiters_ > slot_wait_cnt);
+                    for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
+                        if (!generic_waiter && (sp_mem & (1u << sp)) == 0u) continue;
+                        const uint32_t cur = __atomic_load_n(&syncpoints_[sp], __ATOMIC_RELAXED);
+                        const uint32_t smax = std::max(cur, std::max(slot_gpu_syncpt_[0][sp], slot_gpu_syncpt_[1][sp]));
+                        if (frame_max_gpu_syncpt_[sp] > smax) {
+                            needed = true;
+                            if (out_explicit_rb != nullptr &&
+                                (stage1_explicit_rb ||
+                                 (frame_sp_prod_mask_[sp] & (gpu::kProdDmaReadback | gpu::kProdCpuReadSsbo)) != 0u)) {
+                                *out_explicit_rb = true;
+                            }
+                        }
+                    }
+                    return needed;
+                };
+                auto waiter_needs_unsub_sp = [&]() -> bool { return waiter_needs_unsub_sp_ex(nullptr); };
+                auto any_slot_inflight_now = [&]() -> bool {
+                    if (recorder_ == nullptr) return false;
+                    return !recorder_->PollSlotFence(0u) || !recorder_->PollSlotFence(1u);
+                };
                 const bool has_syncpt_rb_wait =
                     (active_syncpt1_waiters_ > 0u || syncpt_mem_armed_mask_.load(std::memory_order_acquire) != 0u) &&
                     has_unsub_sp;
@@ -764,6 +1059,11 @@ void IpcHle::GpuThreadLoop() {
                      !stage1_->GpuCopies().empty() || !stage1_->OccQueries().empty());
                 const bool stage1_rb = (has_unsub_sem || has_syncpt_rb_wait || has_unsub_sp) && Stage1HasPendingReadback();
                 const bool need_offscreen_flush = stage1_rb || (has_unsub_sem && has_stage1_work);
+                const bool trapped_idle_syncpt_wait =
+                    has_syncpt_rb_wait && need_offscreen_flush &&
+                    frame_phase_ == FramePhase::Idle &&
+                    (stage1_ == nullptr || !stage1_->HasParkedChannels()) &&
+                    !any_slot_inflight_now() && waiter_needs_unsub_sp();
                 if (!need_offscreen_flush) {
                     pending_rb_sem_since_ns_ = 0;
                 } else if (pending_rb_sem_since_ns_ == 0) {
@@ -777,8 +1077,10 @@ void IpcHle::GpuThreadLoop() {
                 if (has_slot_rb || has_slot_sp || has_unsub_sem || has_unsub_sp || need_offscreen_flush) {
                     struct timespec ts {};
                     clock_gettime(CLOCK_REALTIME, &ts);
-                    ts.tv_nsec += has_slot_rb ? (fence_watch_started_ ? 1'000'000l : 500'000l)
-                                              : ((has_slot_sp && fence_watch_started_) ? 1'000'000l : 3'000'000l);
+                    ts.tv_nsec += trapped_idle_syncpt_wait
+                                      ? 300'000l
+                                      : (has_slot_rb ? (fence_watch_started_ ? 1'000'000l : 500'000l)
+                                                     : ((has_slot_sp && fence_watch_started_) ? 1'000'000l : 3'000'000l));
                     if (ts.tv_nsec >= 1'000'000'000l) {
                         ts.tv_sec += 1;
                         ts.tv_nsec -= 1'000'000'000l;
@@ -795,9 +1097,9 @@ void IpcHle::GpuThreadLoop() {
                               recorder_->HasPendingCopyReadbacks(0u) || recorder_->HasPendingCopyReadbacks(1u)));
                         const bool cur_slot_sp = any_slot_sp_pending();
                         const bool cur_unsub_sp = any_gpu_sp_pending();
-                        const bool cur_syncpt_rb_wait =
-                            (active_syncpt1_waiters_ > 0u || syncpt_mem_armed_mask_.load(std::memory_order_acquire) != 0u) &&
-                            cur_unsub_sp;
+                        bool waiter_explicit_rb = false;
+                        const bool waiter_unsub = waiter_needs_unsub_sp_ex(&waiter_explicit_rb);
+                        const bool cur_syncpt_rb_wait = waiter_unsub;
                         const bool cur_has_stage1_work =
                             stage1_ != nullptr &&
                             (!stage1_->Draws().empty() || !stage1_->Computes().empty() ||
@@ -807,18 +1109,63 @@ void IpcHle::GpuThreadLoop() {
                         const bool cur_need_flush = cur_stage1_rb || (!pending_sems_.empty() && cur_has_stage1_work);
                         const uint64_t rb_idle_ns =
                             (cur_need_flush && pending_rb_sem_since_ns_ != 0) ? (tgw1 - pending_rb_sem_since_ns_) : 0ull;
-                        const uint64_t flush_wait_ns = cur_syncpt_rb_wait ? 8'000'000ull : 45'000'000ull;
+                        const bool cur_trapped_idle =
+                            waiter_unsub && cur_need_flush &&
+                            frame_phase_ == FramePhase::Idle &&
+                            (stage1_ == nullptr || !stage1_->HasParkedChannels()) &&
+                            !any_slot_inflight_now();
+                        const bool capture_armed =
+                            dbg_state_ != nullptr &&
+                            dbg_state_->req_mframe.load(std::memory_order_acquire) != 0u;
+                        const uint64_t flush_wait_ns =
+                            capture_armed
+                                ? (waiter_unsub ? 60'000'000ull : 250'000'000ull)
+                                : (cur_trapped_idle ? (waiter_explicit_rb ? 1'500'000ull : 4'000'000ull)
+                                                    : (waiter_unsub ? 8'000'000ull : 45'000'000ull));
+                        const bool menu_pausing =
+                            (kern_ != nullptr && kern_->Pausing()) ||
+                            display_requested_.load(std::memory_order_acquire);
+                        if (was_menu_pausing && !menu_pausing) {
+                            // Reset idle timers on pause exit so multi-second menu pauses or
+                            // 6-core wake-up jitter never fire an immediate mid-frame flush.
+                            pending_rb_sem_since_ns_ = 0;
+                            unsub_sp_since_ns = 0;
+                            last_nonpresent_parse_ns_ = tgw1;
+                        }
+                        was_menu_pausing = menu_pausing;
+                        const uint64_t eff_true_idle_ns =
+                            (last_nonpresent_parse_ns_ != 0ull && tgw1 > last_nonpresent_parse_ns_)
+                                ? (tgw1 - last_nonpresent_parse_ns_)
+                                : (pending_rb_sem_since_ns_ != 0ull ? (tgw1 - pending_rb_sem_since_ns_) : 0ull);
+                        // Require genuine gpu_queue idle time (eff_true_idle_ns) so active multi-kick frames
+                        // never fire premature mid-frame flushes; retain 45 ms watchdog once idle >= 8 ms
+                        // (deferred to flush_wait_ns during armed/active captures so Frame 0 / .mseq frames stay whole).
+                        const bool idle_ready =
+                            (eff_true_idle_ns >= flush_wait_ns) ||
+                            (!capture_armed && rb_idle_ns >= 45'000'000ull && eff_true_idle_ns >= 8'000'000ull);
                         const bool do_offscreen_flush =
-                            cur_need_flush && recorder_ != nullptr && stage1_ != nullptr &&
-                            rb_idle_ns >= flush_wait_ns;
+                            !menu_pausing && cur_need_flush && recorder_ != nullptr && stage1_ != nullptr &&
+                            frame_phase_ == FramePhase::Idle && idle_ready;
                         if (do_offscreen_flush) {
-                            syncpt_mem_armed_mask_.store(0u, std::memory_order_release);
+                            uint32_t flushed_sp_mask = 0u;
+                            for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
+                                const uint32_t cur = __atomic_load_n(&syncpoints_[sp], __ATOMIC_RELAXED);
+                                if (frame_max_gpu_syncpt_[sp] > cur) flushed_sp_mask |= (1u << sp);
+                            }
+                            if (flushed_sp_mask != 0u) {
+                                syncpt_mem_armed_mask_.fetch_and(~flushed_sp_mask, std::memory_order_acq_rel);
+                            }
                             syncpt1_poll_req_.store(false, std::memory_order_release);
                             pending_rb_sem_since_ns_ = 0;
                             unsub_sp_since_ns = 0;
                             gpu_busy_ = true;
+                            cancel_prefix_ = true;
                             pending_prefix_ = {};
-                            while (preparing_prefix_) pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
+                            while (preparing_prefix_) {
+                                pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
+                                pending_prefix_ = {};
+                            }
+                            cancel_prefix_ = false;
                             uint32_t flush_didx = next_parse_dirty_idx_;
                             if (dirty_pages_ptr_ != nullptr && dirty_idx_ptr_ != nullptr && dirty_ring_[0] != nullptr) {
                                 // Do NOT rotate dirty_ring_ on offscreen flushes: rotating early shifts
@@ -861,6 +1208,7 @@ void IpcHle::GpuThreadLoop() {
                                     }
                                 }
                             }
+                            const bool parallel = render_idle && HOT_PARAM(readback_parallel);
                             pthread_mutex_unlock(&gpu_mtx_);
                             for (uint32_t s = 0u; s < 2u; ++s) {
                                 if (slot_has[s]) {
@@ -868,11 +1216,26 @@ void IpcHle::GpuThreadLoop() {
                                     // polling lets incoming FirstGpfifo submissions start parsing immediately
                                     // instead of stalling 6-10 ms waiting on the prior frame's GPU fence!
                                     if (recorder_ == nullptr || recorder_->PollSlotReadbacks(s)) {
-                                        DrainSlotReadbacks(s, false, 0.0,
-                                                           /*drain_ssbos=*/render_idle,
-                                                           /*concurrent_guest=*/true,
-                                                           /*priority_only=*/false,
-                                                           /*allow_parallel=*/false);
+                                        if (render_idle && recorder_ != nullptr && ActiveSyncMode() >= 1u &&
+                                            recorder_->HasPendingSsboReadbacks(s)) {
+                                            DrainSlotReadbacks(s, false, 0.0,
+                                                               /*drain_ssbos=*/true,
+                                                               /*concurrent_guest=*/true,
+                                                               /*priority_only=*/true,
+                                                               /*allow_parallel=*/parallel);
+                                        }
+                                        if (recorder_ == nullptr || !render_idle ||
+                                            recorder_->HasPendingSsboReadbacks(s) ||
+                                            recorder_->HasPendingOccQueries(s) ||
+                                            recorder_->HasPendingCopyReadbacks(s) ||
+                                            HasSlotPendingSems(s) || HasSlotPendingSyncpt(s) ||
+                                            slot_has_dma_rb_[s]) {
+                                            DrainSlotReadbacks(s, false, 0.0,
+                                                               /*drain_ssbos=*/render_idle,
+                                                               /*concurrent_guest=*/true,
+                                                               /*priority_only=*/false,
+                                                               /*allow_parallel=*/parallel);
+                                        }
                                     } else if (render_idle &&
                                                !slot_cpu_rb_woken_[s].load(std::memory_order_acquire) &&
                                                !slot_dma[s] && !recorder_->HasExplicitCopyReadbacks(s) &&
@@ -958,6 +1321,7 @@ void IpcHle::GpuThreadLoop() {
         const bool next_is_present = gpu_queue_.front().is_present;
         if (next_is_present) {
             pending_rb_sem_since_ns_ = 0;
+            last_nonpresent_parse_ns_ = 0;
             unsub_sp_since_ns = 0;
         } else {
             const bool still_has_stage1_work =
@@ -991,11 +1355,21 @@ void IpcHle::GpuThreadLoop() {
         gpu_busy_ = true;
         item = std::move(gpu_queue_.front());
         gpu_queue_.pop_front();
+        if (item.is_present) {
+            cancel_prefix_ = true;
+            pending_prefix_ = {};
+            while (preparing_prefix_) {
+                pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
+                pending_prefix_ = {};
+            }
+            cancel_prefix_ = false;
+        }
         pthread_mutex_unlock(&gpu_mtx_);
 
         if (!item.is_present) {
             ParseSubmission(item, /*can_retire=*/true);
             pthread_mutex_lock(&gpu_mtx_);
+            last_nonpresent_parse_ns_ = platform::NowNs();
             if (gpu_free_pool_.size() < 24u) {
                 gpu_free_pool_.push_back(std::move(item));
             }
@@ -1009,8 +1383,13 @@ void IpcHle::GpuThreadLoop() {
                 pthread_cond_signal(&render_cv_);
                 pthread_mutex_unlock(&gpu_mtx_);
             } else {
+                cancel_prefix_ = true;
                 pending_prefix_ = {};
-                while (preparing_prefix_) pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
+                while (preparing_prefix_) {
+                    pthread_cond_wait(&gpu_done_cv_, &gpu_mtx_);
+                    pending_prefix_ = {};
+                }
+                cancel_prefix_ = false;
                 pthread_mutex_unlock(&gpu_mtx_);
                 RenderSealedFrame();
                 CompletePresent();
@@ -1030,6 +1409,7 @@ void IpcHle::SealFrame(GpuWorkItem&& request) {
     }
     parked_since_ns_ = 0;
     if (stage1_ == nullptr || recorder_ == nullptr) return;
+    recorder_->TrimIdleUboChunks();
     if (!is_flush) {
         const uint64_t shim_base = (as_va_end_ > 0x10000000ull) ? (as_va_end_ - 0x10000000ull) : 0xBFF0000000ull;
         stage1_->SignalExternalSemaphore(shim_base + static_cast<uint64_t>(kVi2ReleaseSyncpt) * 0x1000ull,
@@ -1147,7 +1527,9 @@ void IpcHle::RenderSealedFrame() {
                 }
             }
         }
-        if (ext_draws >= 8u) {
+        if (ext_draws >= 8u &&
+            (ext_draws >= any_ws_draws ||
+             static_cast<uint64_t>(ext_w) * ext_h >= static_cast<uint64_t>(any_ws_w) * any_ws_h)) {
             scene_res_w = ext_w;
             scene_res_h = ext_h;
         } else if (any_ws_draws > 0u) {
@@ -1222,9 +1604,20 @@ void IpcHle::RenderSealedFrame() {
         double avg_dt_ms = 0.0;
         double cur_qp_ms = last_pres_ms_;
         pthread_mutex_lock(&pres_stat_mtx_);
+        if (new_pres_session) {
+            pres_done_dt_head_ = 0u;
+            pres_done_dt_tail_ = 0u;
+            if (dbg_state_) dbg_state_->ResetCompileFails();
+        }
         cur_fdt_ms = pres_last_dt_ms_;
         cur_p99_ms = pres_cur_p99_ms_;
         cur_qp_ms = pres_last_qp_ms_;
+        float completed_dts[16]{};
+        uint32_t n_completed_dts = 0u;
+        while (pres_done_dt_head_ != pres_done_dt_tail_ && n_completed_dts < 16u) {
+            completed_dts[n_completed_dts++] = pres_done_dt_ring_[pres_done_dt_head_ & 15u];
+            ++pres_done_dt_head_;
+        }
         if (is_log_boundary) {
             win_max_dt = pres_win_max_dt_;
             win_drops = pres_win_drops_;
@@ -1246,7 +1639,8 @@ void IpcHle::RenderSealedFrame() {
         s_win_gap[2] += last_acq_ms_;
         s_win_gap[3] += cur_qp_ms;
         s_win_gap[4] += last_slot_ms_;
-        const double cur_gc_ms = static_cast<double>(last_guest_cpu_ns_.load(std::memory_order_relaxed)) / 1e6;
+        const double cur_gc_ms = static_cast<double>(
+            item.guest_cpu_ns ? item.guest_cpu_ns : last_guest_cpu_ns_.load(std::memory_order_relaxed)) / 1e6;
         const double cur_pw_ms = static_cast<double>(last_pres_wait_ns_.load(std::memory_order_relaxed)) / 1e6;
         const double cur_ps_ms = static_cast<double>(last_pres_snap_ns_.load(std::memory_order_relaxed)) / 1e6;
         const double cur_pc_ms = static_cast<double>(last_pres_pace_ns_.load(std::memory_order_relaxed)) / 1e6;
@@ -1304,7 +1698,14 @@ void IpcHle::RenderSealedFrame() {
             ds.dt_ms = cur_fdt_ms;
             ds.p99_ms = cur_p99_ms;
             ds.vram_mib = recorder_->TextureVramMiB();
+#ifdef MARIACHII_HOST_BUILD
+            // Headless runs have no performance overlay updating this cache.
+            uint64_t cached_bytes = 0;
+            if (platform::GetCachedDmStats(&cached_bytes))
+                ds.dm_free_mib = static_cast<uint32_t>(cached_bytes >> 20);
+#else
             ds.dm_free_mib = cached_dm_free_mib_;
+#endif
 
             uint32_t d_faults = 0, d_swaps = 0, d_jit_comp = 0, d_jit_recl = 0;
             float d_fault_ms = 0.0f, d_swap_ms = 0.0f;
@@ -1365,9 +1766,31 @@ void IpcHle::RenderSealedFrame() {
             fs.pso_compile_ms = static_cast<float>(extra.pso_compile_ms);
             fs.jit_compiles = d_jit_comp;
             fs.jit_reclaims = d_jit_recl;
+            const uint32_t cur_sw = last_swap_interval_.load(std::memory_order_relaxed);
+            const uint32_t cur_hz = last_req_hz_.load(std::memory_order_relaxed);
+            const uint32_t eff_sw = (cur_sw >= 1u && cur_sw <= 4u) ? cur_sw : 1u;
+            fs.swap_interval = (cur_hz >= 30u && cur_hz <= 35u && eff_sw == 1u) ? 2u : eff_sw;
             fs.overlap_eligible = extra.overlap_eligible;
             fs.overlap_active = extra.overlap_active;
-            dbg_state_->PublishStatusAndFrameStats(ds, fs);
+            if (n_completed_dts == 0u) {
+                dbg_state_->PublishStatus(ds);
+            } else {
+                fs.dt_ms = completed_dts[0];
+                dbg_state_->PublishStatusAndFrameStats(ds, fs);
+                for (uint32_t ci = 1u; ci < n_completed_dts; ++ci) {
+                    gpu::FrameStatsSample fs_extra = fs;
+                    fs_extra.dt_ms = completed_dts[ci];
+                    fs_extra.faults = 0u;
+                    fs_extra.swap_reads = 0u;
+                    fs_extra.tex_uploads = 0u;
+                    fs_extra.tex_reuploads = 0u;
+                    fs_extra.pso_compiles = 0u;
+                    fs_extra.pso_compile_ms = 0.0f;
+                    fs_extra.jit_compiles = 0u;
+                    fs_extra.jit_reclaims = 0u;
+                    dbg_state_->PublishStatusAndFrameStats(ds, fs_extra);
+                }
+            }
         }
         if (is_log_boundary) {
             const double avg_gcpu = (s_win_cnt > 0) ? (s_win_gpu_cpu_sum / s_win_cnt) : 0.0;
@@ -1401,16 +1824,26 @@ void IpcHle::RenderSealedFrame() {
         static uint32_t s_trans_session_gen = 0;
         static uint32_t s_scene_3d_frames = 0;
         static uint32_t s_steady_3d_streak = 0;
+        static uint32_t s_steady_2d_streak = 0;
         static uint32_t s_loading_streak = 0;
         static uint32_t s_ui_load_streak = 0;
         static uint32_t s_non_loading_streak = 0;
         static uint32_t s_last_vdec_sp = 0;
         static uint32_t s_vdec_cooldown = 0;
         static bool s_transition_active = false;
+        static bool s_initial_reserve_active = false;
+        static uint32_t s_initial_reserve_frames = 0;
+        static memory::InitialLoadReserve s_initial_reserve{};
+        static uint32_t s_light_streak = 0;
         if (s_trans_session_gen != cur_pres_gen) {
             s_trans_session_gen = cur_pres_gen;
+            s_initial_reserve = {};
+            s_initial_reserve_active = false;
+            s_initial_reserve_frames = 0;
+            s_light_streak = 0;
             s_scene_3d_frames = 0;
             s_steady_3d_streak = 0;
+            s_steady_2d_streak = 0;
             s_loading_streak = 0;
             s_ui_load_streak = 0;
             s_non_loading_streak = 0;
@@ -1439,7 +1872,11 @@ void IpcHle::RenderSealedFrame() {
             n_computes <= 16u && s_vdec_cooldown == 0u;
         const bool ui_unmap_load_frame =
             (n_passes <= 10u && n_draws <= 256u && n_computes <= 24u && s_vdec_cooldown == 0u);
+        const bool boot_light = !s_scene_3d_frames && memory::InitialLoadReserve::LightFrame(
+            s_vdec_cooldown, n_passes, n_draws, n_computes);
+        s_light_streak = boot_light ? std::min(120u, s_light_streak + 1u) : 0u;
         if (n_passes >= 8u && n_draws >= 256u) {
+            (void)s_initial_reserve.Observe(true, 0u, UINT64_MAX);
             if (s_scene_3d_frames < 60u) ++s_scene_3d_frames;
             if (++s_steady_3d_streak >= 20u && unmapped_b != 0ull) {
                 unmapped_gpu_bytes_since_3d_.store(0ull, std::memory_order_relaxed);
@@ -1449,11 +1886,13 @@ void IpcHle::RenderSealedFrame() {
             s_non_loading_streak = 0u;
             if (s_transition_active) {
                 s_transition_active = false;
+                s_initial_reserve_active = false;
+                s_initial_reserve_frames = 0;
                 if (guest_mem_ != nullptr) guest_mem_->EndSceneTransitionReclaim();
                 platform::Log("nx2:vi2: scene-transition reclaim complete at Present #%llu (passes=%zu draws=%zu)",
                               static_cast<unsigned long long>(pres_num), n_passes, n_draws);
             }
-        } else if (min_load_frame || ui_unmap_load_frame) {
+        } else if (min_load_frame || ui_unmap_load_frame || boot_light) {
             s_steady_3d_streak = 0u;
             if (min_load_frame) ++s_loading_streak;
             else s_loading_streak = 0u;
@@ -1461,6 +1900,36 @@ void IpcHle::RenderSealedFrame() {
             s_non_loading_streak = 0u;
             const bool fire_min = (s_loading_streak >= 12u);
             const bool fire_ui_unmap = (s_ui_load_streak >= 8u && unmapped_b >= 32ull * 1024 * 1024);
+            // Arm the existing memory worker on the first pressured loading
+            // screen. Keep video, render targets and all pipeline state intact.
+            uint64_t free_bytes = UINT64_MAX;
+            if (!s_transition_active && guest_mem_ && (fire_min || s_light_streak >= 120u) &&
+                !s_initial_reserve.finished &&
+                platform::GetCachedDmStats(&free_bytes) &&
+                s_initial_reserve.Observe(false, s_loading_streak, free_bytes, s_light_streak)) {
+                s_transition_active = true;
+                s_initial_reserve_active = true;
+                s_initial_reserve_frames = 0u;
+                platform::Log("nx2:vi2: first scene reserve at Present #%llu (free=%llu MiB)",
+                              static_cast<unsigned long long>(pres_num),
+                              static_cast<unsigned long long>(free_bytes >> 20));
+                guest_mem_->BeginSceneTransitionReclaim();
+            } else if (s_transition_active && s_initial_reserve_active) {
+                ++s_initial_reserve_frames;
+                uint64_t cur_free = 0ull;
+                const bool have_free = platform::GetCachedDmStats(&cur_free);
+                // Bound initial reserve packing so low-draw / 2D titles that never exceed 256 draws
+                // exit transition burst mode cleanly instead of keeping PackWorker permanently at prio 600.
+                if (s_initial_reserve_frames >= 120u || (have_free && cur_free >= (4352ull << 20))) {
+                    s_transition_active = false;
+                    s_initial_reserve_active = false;
+                    s_initial_reserve_frames = 0u;
+                    if (guest_mem_ != nullptr) guest_mem_->EndSceneTransitionReclaim();
+                    platform::Log("nx2:vi2: initial scene reserve complete at Present #%llu (free=%llu MiB)",
+                                  static_cast<unsigned long long>(pres_num),
+                                  static_cast<unsigned long long>(cur_free >> 20));
+                }
+            }
             if (!s_transition_active && s_scene_3d_frames >= 45u && (fire_min || fire_ui_unmap)) {
                 s_transition_active = true;
                 scene_transitions_detected_.fetch_add(1u, std::memory_order_acq_rel);
@@ -1471,6 +1940,9 @@ void IpcHle::RenderSealedFrame() {
                               static_cast<unsigned long long>(pres_num), n_passes, n_draws, n_computes,
                               static_cast<unsigned long long>(unmapped_b >> 20));
                 recorder_->SetStaticVtxBankUsage(0, 0, 0);
+                // Sync the latest GPU TLB epoch before PurgeForSceneTransition drains deferred SSBO
+                // readbacks so entries invalidated by recent CPU/GPU unmaps never touch PROT_NONE fastmem.
+                recorder_->SetGpuTlbEpoch(gpu_tlb_epoch_.load(std::memory_order_acquire));
                 recorder_->PurgeForSceneTransition(
                     fastmem_base_,
                     [](uint64_t gva, void* u) -> uint64_t {
@@ -1480,6 +1952,8 @@ void IpcHle::RenderSealedFrame() {
                 if (guest_mem_ != nullptr) {
                     guest_mem_->BeginSceneTransitionReclaim();
                 }
+                // Crash-safe append-only flush of newly compiled SPIR-V during loading screens (zero rename()).
+                (void)shader::FlushSpirvDiskCacheIfPending(32u);
             }
         } else {
             s_steady_3d_streak = 0u;
@@ -1487,14 +1961,22 @@ void IpcHle::RenderSealedFrame() {
             s_ui_load_streak = 0u;
             if (s_transition_active && ++s_non_loading_streak >= 12u) {
                 s_transition_active = false;
+                s_initial_reserve_active = false;
+                s_initial_reserve_frames = 0u;
                 s_non_loading_streak = 0u;
                 if (guest_mem_ != nullptr) guest_mem_->EndSceneTransitionReclaim();
                 platform::Log("nx2:vi2: scene-transition reclaim complete at Present #%llu (passes=%zu draws=%zu)",
                               static_cast<unsigned long long>(pres_num), n_passes, n_draws);
             }
         }
+        if (n_passes >= 1u && n_draws >= 4u && s_vdec_cooldown == 0u && unmapped_b == 0ull && !s_transition_active) {
+            if (s_steady_2d_streak < 120u) ++s_steady_2d_streak;
+        } else {
+            s_steady_2d_streak = 0u;
+        }
         const bool steady = memory::SceneResidency::Steady(s_steady_3d_streak, s_vdec_cooldown,
-                                                           s_transition_active);
+                                                           s_transition_active) ||
+                            (s_steady_2d_streak >= 60u && !s_vdec_cooldown && !s_transition_active);
         recorder_->SetSteadyRendering(steady);
         if (guest_mem_) guest_mem_->SetSteadyRendering(steady);
     }
@@ -1542,6 +2024,7 @@ void IpcHle::RenderSealedFrame() {
             uint8_t zero_vtx[256]{};
             uint64_t dummy_va = 0;
             vtx_ring.PushCopy(zero_vtx, sizeof(zero_vtx), 16, &dummy_va);
+            vtx_ring.FlushCpuRange(0u, sizeof(zero_vtx));
             s_bank_used[0] = vtx_ring.UsedBytes();
             s_bank_used[1] = 0;
             s_active_bank = 0;
@@ -1624,7 +2107,11 @@ void IpcHle::RenderSealedFrame() {
         auto& plan = *preflight_;
         auto& s_pfmt = plan.formats;
         const size_t previous_passes = plan.pass_count;
+#ifdef MARIACHII_HOST_BUILD
+        const size_t npass_c = std::min(frame_passes.size(), std::size(s_pfmt));
+#else
         const size_t npass_c = frame_passes.size() < 512u ? frame_passes.size() : 512u;
+#endif
         for (size_t pi = 0; pi < npass_c; ++pi) {
             const auto& fp = frame_passes[pi];
             const auto pc = VertexPreflight::DescribePass(fp, *recorder_, swap_rt_va);
@@ -1653,7 +2140,8 @@ void IpcHle::RenderSealedFrame() {
         bool defer_promotion = vtx_ring.IsSparse() && platform::GetCachedDmStats(nullptr, &largest_dm) &&
                                largest_dm < gpu::DeviceBumpBuffer::kSparseChunkBytes;
         auto try_static_vb = [&](uint64_t cpu_va, uint64_t sz, uint64_t* out_off,
-                                 const gpu::GeometryResidency::Samples* pre_samples = nullptr) -> bool {
+                                 const gpu::GeometryResidency::Samples* pre_samples = nullptr,
+                                 bool known_not_in_table = false) -> bool {
             if (dbg_state_ && dbg_state_->flag_vtx_static.load(std::memory_order_relaxed) == 0u) return false;
             if (sz < 64u || sz > 33554432ull) return false;
             const bool page_dirty = pre_samples ? false : recorder_->IsDirtyPageRange(cpu_va, sz);
@@ -1687,7 +2175,7 @@ void IpcHle::RenderSealedFrame() {
                 std::memcpy(&h3, ptr + sz - 8, 8);
             }
             // 2-way probe prevents hash collisions from evicting active static VBs
-            for (uint32_t w = 0; w < 2u; ++w) {
+            if (!known_not_in_table) for (uint32_t w = 0; w < 2u; ++w) {
                 const uint32_t idx = (slot0 + w) & 16383u;
                 auto& e = s_static_vb[idx];
                 if (e.cpu_va == cpu_va) {
@@ -1759,19 +2247,44 @@ void IpcHle::RenderSealedFrame() {
             std::fill_n(plan.index_plan.slots, gpu::IndexPlan::kSlots, gpu::IndexPlan::Slot{});
             std::memset(s_hinted_pid_bits, 0, sizeof(s_hinted_pid_bits));
         }
+        recorder_->SetGpuTlbEpoch(gpu_tlb_epoch_.load(std::memory_order_acquire));
+        if (frame.shader_cache_invalidated) {
+            recorder_->MarkShaderCacheInvalidated();
+        }
+        auto translate_verify_cb = [](uint64_t gva, void* u) -> uint64_t {
+            return static_cast<IpcHle*>(u)->TranslateGpuVaMapped(gva);
+        };
+        uint32_t gfx_shaders_evicted = 0u;
+        (void)recorder_->VerifyCachedShaders(fastmem_base_, translate_verify_cb, this,
+                                             frame.shader_cache_invalidated, &gfx_shaders_evicted);
+        const bool shaders_evicted = (gfx_shaders_evicted > 0u);
+        if (shaders_evicted) {
+            std::memset(s_pipe_l1, 0, sizeof(s_pipe_l1));
+            std::memset(s_pipe_l1_rr, 0, sizeof(s_pipe_l1_rr));
+            std::memset(s_hinted_pid_bits, 0, sizeof(s_hinted_pid_bits));
+            plan.planned = 0u;
+        }
         if (geometry.records.size() < draws.size()) geometry.records.resize(draws.size());
         const auto pso_stats_frame_start = shader::GetGlobalPsoCompileStats();
         std::atomic<uint32_t> cold_pipe_cnt{0u};
-        const bool usable = !new_draw_session && !reset_static_vb_transition &&
+        const bool usable = !new_draw_session && !reset_static_vb_transition && !shaders_evicted &&
             plan.source == draws.data() && plan.resources == dresources.data() &&
             plan.planned <= draws.size() && plan.planned <= dresources.size();
         const auto epoch = gpu_tlb_epoch_.load(std::memory_order_acquire);
         const bool translated = usable && plan.map_epoch == epoch &&
                                 plan.map_count == gpu_map_count_.load(std::memory_order_acquire);
+        bool allow_gw_vb_skip = (!dbg_state_ || dbg_state_->req_mframe.load(std::memory_order_acquire) == 0u);
+        if (allow_gw_vb_skip) {
+            pthread_mutex_lock(&remap_inval_mtx_);
+            allow_gw_vb_skip = pending_remap_tex_invals_.empty();
+            pthread_mutex_unlock(&remap_inval_mtx_);
+        }
+        recorder_->ResetSkippedGwVbThisFrame();
         VertexPreflight::Context vb_ctx{
             this, fastmem_base_, {draws.data(), dresources.data(), static_cast<uint32_t>(dresources.size())},
             draws.data(), geometry.records.data(), &plan, &cold_pipe_cnt, rec_dyn13, rec_dyn_vi, rec_eds3_mask,
-            usable ? plan.planned : 0u, translated, pres_num, epoch, static_cast<uint32_t>(draws.size())};
+            usable ? plan.planned : 0u, translated, pres_num, epoch, static_cast<uint32_t>(draws.size()),
+            allow_gw_vb_skip};
         // Publish any non-blocking background Stage-A shaders that completed during the previous frame
         // BEFORE PrepareVertices runs (~20 ns atomic no-op when none finished).
         (void)recorder_->DrainCompletedAsyncPipelines(
@@ -1832,6 +2345,11 @@ void IpcHle::RenderSealedFrame() {
                     const VkFormat* att_fmts = (have_pc && rt_cnt > 0u) ? s_pfmt[d.pass_index].att : nullptr;
                     const VkFormat fmt_ovr = (att_fmts != nullptr) ? att_fmts[0] : VK_FORMAT_UNDEFINED;
                     const VkFormat dfmt = have_pc ? s_pfmt[d.pass_index].dfmt : VK_FORMAT_D32_SFLOAT_S8_UINT;
+                    const uint8_t msaa_n = have_pc ? s_pfmt[d.pass_index].msaa_samples : 1u;
+                    const bool zeta_has_stencil = have_pc
+                        ? ((frame_passes[d.pass_index].zeta_va != 0ull) &&
+                           gpu::tegra::ZetaFormatHasStencil(frame_passes[d.pass_index].zeta_fmt))
+                        : true;
                     const auto* st_ptr = dr ? &dr->State() : nullptr;
                     d.pipeline_id = recorder_->ResolveSwitch2Pipeline(
                         fastmem_base_, d.vs_gpu_va, d.fs_gpu_va,
@@ -1839,7 +2357,7 @@ void IpcHle::RenderSealedFrame() {
                         st_ptr ? st_ptr->vtx_attrib_regs : nullptr,
                         st_ptr ? st_ptr->vb_stride : nullptr,
                         d.topology, d.draw_flags, is_swap, dr, rt_cnt, fmt_ovr,
-                        att_fmts, dfmt, allow_async, translate_ts_cb);
+                        att_fmts, dfmt, allow_async, translate_ts_cb, msaa_n, zeta_has_stencil);
                     if (!d.pipeline_id) {
                         ++pending;
                         continue;
@@ -1856,7 +2374,7 @@ void IpcHle::RenderSealedFrame() {
                         const bool eds3_cmask = (rec_eds3_mask & gpu::VkContext::kEds3ColorWriteMask) != 0u;
                         const bool eds3_dclamp = (rec_eds3_mask & gpu::VkContext::kEds3DepthClamp) != 0u;
                         const bool eds3_a2c = (rec_eds3_mask & gpu::VkContext::kEds3AlphaToCoverage) != 0u;
-                        const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u);
+                        const uint32_t stencil_static_mask = (eds3_dclamp ? 0u : 0x02000000u) | (eds3_a2c ? 0u : 0x04000000u) | 0x08000000u;
                         const uint32_t k_flags = (d.draw_flags & (rec_dyn13 ? 0x80000400u : 0xFFFFFFFEu)) |
                                                  dr->f2i_nan_indefinite;
                         const uint32_t k_stencil = rec_dyn13 ? (st.stencil_state & stencil_static_mask) : st.stencil_state;
@@ -1992,7 +2510,8 @@ void IpcHle::RenderSealedFrame() {
         auto alloc_dyn_vtx = [&](uint64_t cpu_va, uint64_t sz, uint64_t* out_off) -> bool {
             void* dcpu = nullptr;
             uint64_t hva = 0;
-            if (!vtx_ring.Allocate(static_cast<size_t>(sz), 16, &dcpu, &hva)) {
+            const size_t align = (sz >= 4096u) ? 64u : 16u;
+            if (!vtx_ring.Allocate(static_cast<size_t>(sz), align, &dcpu, &hva)) {
                 static uint32_t s_vtx_ovf = 0;
                 if (++s_vtx_ovf <= 8u) {
                     platform::Log("vtx_ring: DYN OVERFLOW f%llu need=%llu used=%zu/%zu",
@@ -2013,7 +2532,8 @@ void IpcHle::RenderSealedFrame() {
         auto alloc_dyn_vtx_gva = [&](uint64_t gva, uint64_t sz, uint64_t* out_off) -> bool {
             void* dcpu = nullptr;
             uint64_t hva = 0;
-            if (!vtx_ring.Allocate(static_cast<size_t>(sz), 16, &dcpu, &hva)) {
+            const size_t align = (sz >= 4096u) ? 64u : 16u;
+            if (!vtx_ring.Allocate(static_cast<size_t>(sz), align, &dcpu, &hva)) {
                 return false;
             }
             auto* dst = static_cast<uint8_t*>(dcpu);
@@ -2034,7 +2554,29 @@ void IpcHle::RenderSealedFrame() {
             dbg_dyn_bytes += sz;
             return true;
         };
+        struct SplitGpuVbSpan {
+            uint64_t gva;
+            uint64_t end;
+            uint64_t host_off;
+        };
+        static std::vector<SplitGpuVbSpan> s_split_spans;
+        static std::vector<SplitGpuVbSpan> s_split_roots;
+        s_split_spans.clear();
+        s_split_roots.clear();
         auto upload_dedup_gva = [&](uint64_t gva, uint64_t sz, uint64_t* out_off) -> bool {
+            if (!s_split_roots.empty() && sz > 0ull && gva <= UINT64_MAX - sz) {
+                const uint64_t end = gva + sz;
+                auto it = std::upper_bound(
+                    s_split_roots.begin(), s_split_roots.end(), gva,
+                    [](uint64_t key_va, const SplitGpuVbSpan& r) { return key_va < r.gva; });
+                if (it != s_split_roots.begin()) {
+                    --it;
+                    if (it->host_off != UINT64_MAX && gva >= it->gva && end <= it->end) {
+                        *out_off = it->host_off + (gva - it->gva);
+                        return true;
+                    }
+                }
+            }
             const uint64_t key = gva | (1ull << 63);
             const uint32_t slot = geometry.Hash(gva);
             for (uint32_t p = 0; p < 16u; ++p) {
@@ -2065,11 +2607,13 @@ void IpcHle::RenderSealedFrame() {
         uint32_t capture_seq_total = 1u;
         bool capture_seq_triggered_delta = false;
         const bool has_stage1_capture = !frame.stage1_capture.Empty();
+        const bool had_midframe_flush =
+            (flushed.passes > 0u || flushed.draws > 0u || flushed.computes > 0u);
         const uint32_t capture_request =
             (!is_flush && dbg_state_)
                 ? dbg_state_->SelectMframe(pres_num, frame.passes, has_stage1_capture,
                                            &capture_seq_idx, &capture_seq_total,
-                                           &capture_seq_triggered_delta)
+                                           &capture_seq_triggered_delta, had_midframe_flush)
                 : 0;
         const bool do_capture = (capture_request != 0u);
         const bool is_mseq_capture = do_capture && (capture_seq_total > 1u);
@@ -2104,47 +2648,73 @@ void IpcHle::RenderSealedFrame() {
             size_t dres_size;
             const CachedDrawVb* cdvs;
             const gpu::GeometryPlan::VbDedupSlot* table;
+            const gpu::ParallelRecorder* recorder;
+            bool force_vb_limits;
         } va_ctx{};
         auto vb_assign_range = [](uint32_t begin, uint32_t end, void* u) {
             const auto* c = static_cast<const VbAssignCtx*>(u);
+            const auto* rec = c->recorder;
             for (uint32_t di = begin; di < end; ++di) {
+                if (__builtin_expect(di + 2u < end, 1)) {
+                    __builtin_prefetch(&c->cdvs[di + 2u], 0, 1);
+                    __builtin_prefetch(&c->dres[di + 2u], 1, 1);
+                }
                 if (c->draws[di].pipeline_id == 0 || di >= c->dres_size) continue;
                 const auto& cdv = c->cdvs[di];
                 if (cdv.needs_serial != 0u) continue;
                 auto& dr = c->dres[di];
                 dr.vb_vertex_bias = cdv.vb_vertex_bias;
-                const auto& dst_va = dr.State();
                 const bool can_exact_lim =
                     dr.indexed && dr.indirect_gpu_va == 0 && cdv.ib_has_minmax != 0u && cdv.mv > 0ull;
-                if (!dr.has_vb_limits && can_exact_lim) {
-                    std::memset(dr.vb_limit_bytes, 0, sizeof(dr.vb_limit_bytes));
-                    dr.has_vb_limits = true;
-                }
+                dr.indexed_mv = (can_exact_lim && cdv.mv <= 0xFFFFFFFFull) ? static_cast<uint32_t>(cdv.mv) : 0u;
+                bool need_lim = c->force_vb_limits || dr.has_vb_limits;
+                const bool has_bias = (cdv.vb_vertex_bias > 0);
+                const gpu::DrawRenderState* dst_va_ptr = (has_bias || (can_exact_lim && need_lim)) ? &dr.State() : nullptr;
                 uint32_t vm = cdv.vb_mask;
                 while (vm != 0) {
                     const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
                     vm &= vm - 1u;
-                    if (can_exact_lim && dr.has_vb_limits && dr.vb_limit_bytes[s] == 0u &&
-                        (dst_va.vb_instanced_mask & (1u << s)) == 0u &&
-                        dst_va.vb_stride[s] > 0u) {
-                        const uint64_t exact_b = cdv.mv * static_cast<uint64_t>(dst_va.vb_stride[s]);
-                        dr.vb_limit_bytes[s] = static_cast<uint32_t>(exact_b > 0xFFFFFFFFull ? 0xFFFFFFFFull : exact_b);
-                    }
                     const auto& ds = c->table[cdv.vb_dedup_slot[s]];
-                    const auto& root = (ds.parent_slot != gpu::GeometryPlan::kNoParent) ? c->table[ds.parent_slot] : ds;
-                    const uint64_t poff = (ds.parent_slot != gpu::GeometryPlan::kNoParent) ? ds.parent_off : 0ull;
-                    if (root.copied) {
-                        dr.host_vb_off[s] = root.host_off + poff + cdv.vb_sub_off[s];
+                    if (ds.copied) {
+                        dr.host_vb_off[s] = ds.host_off + cdv.vb_sub_off[s];
                     } else {
                         dr.host_vb_off[s] = UINT64_MAX - 1ull;
+                        need_lim = true;
+                    }
+                    if (can_exact_lim && !need_lim && rec != nullptr) {
+                        uint64_t bias_b = 0ull;
+                        if (__builtin_expect(has_bias, 0) &&
+                            (dst_va_ptr->vb_instanced_mask & (1u << s)) == 0u) {
+                            bias_b = static_cast<uint64_t>(cdv.vb_vertex_bias) * dst_va_ptr->vb_stride[s];
+                        }
+                        if (rec->MayPointHitGpuWrittenFast(dr.vb_gpu_va[s] + bias_b)) {
+                            need_lim = true;
+                        }
+                    }
+                }
+                if (can_exact_lim && need_lim) {
+                    if (!dr.has_vb_limits) {
+                        std::memset(dr.vb_limit_bytes, 0, sizeof(dr.vb_limit_bytes));
+                        dr.has_vb_limits = true;
+                    }
+                    if (dst_va_ptr == nullptr) dst_va_ptr = &dr.State();
+                    const auto& dst_va = *dst_va_ptr;
+                    uint32_t lm = cdv.vb_mask;
+                    while (lm != 0u) {
+                        const uint32_t s = static_cast<uint32_t>(__builtin_ctz(lm));
+                        lm &= lm - 1u;
+                        if (dr.vb_limit_bytes[s] == 0u &&
+                            (dst_va.vb_instanced_mask & (1u << s)) == 0u &&
+                            dst_va.vb_stride[s] > 0u) {
+                            const uint64_t exact_b = cdv.mv * static_cast<uint64_t>(dst_va.vb_stride[s]);
+                            dr.vb_limit_bytes[s] = static_cast<uint32_t>(exact_b > 0xFFFFFFFFull ? 0xFFFFFFFFull : exact_b);
+                        }
                     }
                 }
                 if (cdv.ib_dedup_slot != UINT16_MAX) {
                     const auto& ids = c->table[cdv.ib_dedup_slot];
-                    const auto& iroot = (ids.parent_slot != gpu::GeometryPlan::kNoParent) ? c->table[ids.parent_slot] : ids;
-                    const uint64_t ipoff = (ids.parent_slot != gpu::GeometryPlan::kNoParent) ? ids.parent_off : 0ull;
-                    if (iroot.copied) {
-                        dr.host_ib_off = iroot.host_off + ipoff;
+                    if (ids.copied) {
+                        dr.host_ib_off = ids.host_off;
                     }
                 }
             }
@@ -2171,10 +2741,8 @@ void IpcHle::RenderSealedFrame() {
                         });
                     }, &rest);
                 }
-                dbg_static_hits += residency.Publish();
                 timeline::Set(pres_num, timeline::GeometryRoots, n);
                 timeline::Set(pres_num, timeline::GeometryProbed, done);
-                timeline::Set(pres_num, timeline::GeometryResident, dbg_static_hits);
             }
             auto upload_dedup = [&](uint64_t cpu_va, uint64_t sz, uint64_t* out_off) -> bool {
                 const uint32_t slot = geometry.Hash(cpu_va);
@@ -2245,17 +2813,39 @@ void IpcHle::RenderSealedFrame() {
                 return alloc_dyn_vtx(cpu_va, sz, out_off);
             };
 
-            // Pre-upload every unique root VB/IB span once so per-draw host_vb_off/host_ib_off writeback
-            // is O(1) read-only array indexing parallelized across all 4 CCX-1 workers!
-            for (size_t ri = 0; ri < geometry.roots.size(); ++ri) {
+            // Pre-upload every unique root VB/IB span once (fused with residency publish so each
+            // root touches table[rsl] once instead of twice) so per-draw writeback is O(1) parallel!
+            const size_t n_roots = geometry.roots.size();
+            uint32_t resident_hits = 0u;
+            for (size_t ri = 0; ri < n_roots; ++ri) {
+                if (ri + 8u < n_roots) {
+                    const auto& pr = geometry.table[geometry.roots[ri + 8u]];
+                    __builtin_prefetch(&pr, 1, 1);
+                    if (!residency_probed || residency.matches[ri + 8u] == gpu::GeometryResidency::kMiss) {
+                        __builtin_prefetch(&s_static_vb[gpu::GeometryResidency::Hash(pr.cpu_va)], 0, 1);
+                    }
+                }
                 const uint32_t rsl = geometry.roots[ri];
                 auto& root = geometry.table[rsl];
+                if (residency_probed) {
+                    const uint16_t midx = residency.matches[ri];
+                    if (midx != gpu::GeometryResidency::kMiss) {
+                        root.host_off = s_static_vb[midx].host_off;
+                        root.copied = root.static_hit = 1u;
+                        s_static_vb_last_frame[midx].store(cur_pres32, std::memory_order_relaxed);
+                        ++resident_hits;
+                        continue;
+                    }
+                }
                 if (!root.copied && root.sz > 0u) {
                     uint64_t roff = 0;
                     const uint8_t ms = residency_probed ? residency.miss_state[ri] : gpu::GeometryResidency::kMissNone;
+                    const bool has_pre = (ms == gpu::GeometryResidency::kMissCleanSampled ||
+                                          ms == gpu::GeometryResidency::kMissCleanNotInTable);
                     if (ms != gpu::GeometryResidency::kMissSkipStatic &&
                         try_static_vb(root.cpu_va, root.sz, &roff,
-                                      (ms == gpu::GeometryResidency::kMissCleanSampled) ? &residency.miss_samples[ri] : nullptr)) {
+                                      has_pre ? &residency.miss_samples[ri] : nullptr,
+                                      ms == gpu::GeometryResidency::kMissCleanNotInTable)) {
                         root.host_off = roff;
                         root.copied = true;
                         root.static_hit = true;
@@ -2266,12 +2856,75 @@ void IpcHle::RenderSealedFrame() {
                     }
                 }
             }
+            if (residency_probed) {
+                dbg_static_hits += resident_hits;
+                timeline::Set(pres_num, timeline::GeometryResident, resident_hits);
+            }
+            geometry.FlattenMergedChildren();
             if (!draws.empty()) {
-                va_ctx = {draws.data(), dresources.data(), dresources.size(), geometry.records.data(), geometry.table};
-                if (draws.size() >= 64u && split) {
+                const bool use_par_vb_assign = (draws.size() >= 64u && split);
+                const bool force_vb_limits = do_capture || !use_par_vb_assign;
+                va_ctx = {draws.data(), dresources.data(), dresources.size(),
+                          geometry.records.data(), geometry.table, recorder_, force_vb_limits};
+                if (use_par_vb_assign) {
                     recorder_->SetPendingVbAssign(vb_assign_range, &va_ctx);
                 } else {
                     vb_assign_range(0u, static_cast<uint32_t>(draws.size()), &va_ctx);
+                }
+            }
+            if (!geometry.serial.empty()) {
+                for (uint32_t di : geometry.serial) {
+                    if (di >= draws.size() || di >= dresources.size() || draws[di].pipeline_id == 0) continue;
+                    const auto& cdv = geometry.records[di];
+                    uint32_t sm = cdv.vb_mask & cdv.vb_split_mask;
+                    if (sm == 0u) continue;
+                    const auto& dr_s = dresources[di];
+                    const auto& dst_s = dr_s.State();
+                    while (sm != 0u) {
+                        const uint32_t s = static_cast<uint32_t>(__builtin_ctz(sm));
+                        sm &= sm - 1u;
+                        if (dr_s.vb_snap != nullptr && (dr_s.vb_snap->vb_mask & (1u << s)) != 0u) continue;
+                        const uint64_t req_sz = cdv.vb_bytes[s];
+                        if (req_sz == 0ull) continue;
+                        const uint64_t bias_b =
+                            ((dst_s.vb_instanced_mask & (1u << s)) == 0u && cdv.vb_vertex_bias > 0)
+                                ? (static_cast<uint64_t>(cdv.vb_vertex_bias) * dst_s.vb_stride[s])
+                                : 0ull;
+                        const uint64_t gva = dr_s.vb_gpu_va[s] + bias_b;
+                        if (gva <= UINT64_MAX - req_sz) {
+                            s_split_spans.push_back({gva, gva + req_sz, UINT64_MAX});
+                        }
+                    }
+                }
+                if (s_split_spans.size() >= 2u) {
+                    std::sort(s_split_spans.begin(), s_split_spans.end(),
+                              [](const SplitGpuVbSpan& a, const SplitGpuVbSpan& b) {
+                                  return (a.gva != b.gva) ? (a.gva < b.gva) : (a.end > b.end);
+                              });
+                    uint64_t cur_lo = s_split_spans[0].gva;
+                    uint64_t cur_hi = s_split_spans[0].end;
+                    uint32_t merged_cnt = 1u;
+                    auto emit_root = [&](uint64_t lo, uint64_t hi, uint32_t cnt) {
+                        if (cnt < 2u || hi <= lo) return;
+                        uint64_t roff = 0;
+                        if (alloc_dyn_vtx_gva(lo, hi - lo, &roff)) {
+                            s_split_roots.push_back({lo, hi, roff});
+                        }
+                    };
+                    for (size_t k = 1u; k < s_split_spans.size(); ++k) {
+                        const auto& sp = s_split_spans[k];
+                        const uint64_t cand_hi = (sp.end > cur_hi) ? sp.end : cur_hi;
+                        if (sp.gva < cur_hi && (cand_hi - cur_lo) <= 33554432ull) {
+                            cur_hi = cand_hi;
+                            ++merged_cnt;
+                        } else {
+                            emit_root(cur_lo, cur_hi, merged_cnt);
+                            cur_lo = sp.gva;
+                            cur_hi = sp.end;
+                            merged_cnt = 1u;
+                        }
+                    }
+                    emit_root(cur_lo, cur_hi, merged_cnt);
                 }
             }
             for (uint32_t di : geometry.serial) {
@@ -2284,6 +2937,7 @@ void IpcHle::RenderSealedFrame() {
                     const auto& dst = dr->State();
                     const bool can_exact_lim =
                         dr->indexed && dr->indirect_gpu_va == 0 && cdv.ib_has_minmax != 0u && cdv.mv > 0ull;
+                    dr->indexed_mv = (can_exact_lim && cdv.mv <= 0xFFFFFFFFull) ? static_cast<uint32_t>(cdv.mv) : 0u;
                     if (!dr->has_vb_limits && can_exact_lim) {
                         std::memset(dr->vb_limit_bytes, 0, sizeof(dr->vb_limit_bytes));
                         dr->has_vb_limits = true;
@@ -2348,7 +3002,8 @@ void IpcHle::RenderSealedFrame() {
                                         if (te.epoch != geometry.epoch) {
                                             void* dst_p = nullptr;
                                             uint64_t hva = 0;
-                                            if (vtx_ring.Allocate(static_cast<size_t>(plen), 16, &dst_p, &hva)) {
+                                            const size_t palign = (plen >= 4096u) ? 64u : 16u;
+                                            if (vtx_ring.Allocate(static_cast<size_t>(plen), palign, &dst_p, &hva)) {
                                                 recorder_->QueuePendingVtxCopy(
                                                     static_cast<uint8_t*>(dst_p), pbuf.data() + poff, static_cast<size_t>(plen));
                                                 const uint64_t hoff_p = hva - vtx_base;
@@ -2367,7 +3022,8 @@ void IpcHle::RenderSealedFrame() {
                                     if (!dup_hit) {
                                         void* dst_p = nullptr;
                                         uint64_t hva = 0;
-                                        if (vtx_ring.Allocate(static_cast<size_t>(plen), 16, &dst_p, &hva)) {
+                                        const size_t palign = (plen >= 4096u) ? 64u : 16u;
+                                        if (vtx_ring.Allocate(static_cast<size_t>(plen), palign, &dst_p, &hva)) {
                                             recorder_->QueuePendingVtxCopy(
                                                 static_cast<uint8_t*>(dst_p), pbuf.data() + poff, static_cast<size_t>(plen));
                                             dr->host_vb_off[s] = hva - vtx_base;
@@ -2413,14 +3069,18 @@ void IpcHle::RenderSealedFrame() {
                                 if (vtx_ring.Allocate(static_cast<size_t>(d.vertex_count) * 2u, 16, &dst_p, &hva)) {
                                     auto* idx16 = static_cast<uint16_t*>(dst_p);
                                     for (uint32_t k = 0; k < d.vertex_count; ++k) idx16[k] = src_ib[k];
-                                    dr->host_ib_off = hva - vtx_base;
+                                    const uint64_t ib_off = hva - vtx_base;
+                                    vtx_ring.FlushCpuRange(static_cast<size_t>(ib_off),
+                                                           static_cast<size_t>(d.vertex_count) * 2u);
+                                    dr->host_ib_off = ib_off;
                                     dr->ib_format = gpu::kIbWidenedFromU8;
                                     handled_ib_presnap = true;
                                 }
                             } else {
                                 void* dst_p = nullptr;
                                 uint64_t hva = 0;
-                                if (vtx_ring.Allocate(rem_ib, 16, &dst_p, &hva)) {
+                                const size_t ib_align = (rem_ib >= 4096u) ? 64u : 16u;
+                                if (vtx_ring.Allocate(rem_ib, ib_align, &dst_p, &hva)) {
                                     recorder_->QueuePendingVtxCopy(
                                         static_cast<uint8_t*>(dst_p), src_ib, rem_ib);
                                     dr->host_ib_off = hva - vtx_base;
@@ -2439,16 +3099,60 @@ void IpcHle::RenderSealedFrame() {
                     } else if (dr->indexed && dr->ib_gpu_va != 0 && (dr->indirect_gpu_va == 0 || d.vertex_count > 0u) &&
                                dr->ib_format == 0u && d.vertex_count > 0 &&
                                (d.vertex_count <= 65536u || (cdv.ib_in_span != 0u && d.vertex_count <= 524288u))) {
-                        const uint64_t cpu_va = cdv.ib_cpu;
-                        if (cpu_va >= 0x100000ull && cpu_va < 0x4000000000ull) {
-                            void* dst = nullptr;
-                            uint64_t hva = 0;
+                        void* dst = nullptr;
+                        uint64_t hva = 0;
+                        if (cdv.ib_in_span != 0u && cdv.ib_cpu >= 0x100000ull && cdv.ib_cpu < 0x4000000000ull) {
                             if (vtx_ring.Allocate(static_cast<size_t>(d.vertex_count) * 2u, 16, &dst, &hva)) {
                                 auto* idx16 = static_cast<uint16_t*>(dst);
-                                const uint8_t* src8 = fastmem_base_ + cpu_va + dr->ib_first;
+                                const uint8_t* src8 = fastmem_base_ + cdv.ib_cpu + dr->ib_first;
                                 for (uint32_t k = 0; k < d.vertex_count; ++k) idx16[k] = src8[k];
-                                dr->host_ib_off = hva - vtx_base;
+                                const uint64_t ib_off = hva - vtx_base;
+                                vtx_ring.FlushCpuRange(static_cast<size_t>(ib_off),
+                                                       static_cast<size_t>(d.vertex_count) * 2u);
+                                dr->host_ib_off = ib_off;
                                 dr->ib_format = gpu::kIbWidenedFromU8;
+                            }
+                        } else if (cdv.ib_in_span == 0u && d.vertex_count <= 65536u && fastmem_base_ != nullptr) {
+                            if (vtx_ring.Allocate(static_cast<size_t>(d.vertex_count) * 2u, 16, &dst, &hva)) {
+                                auto* idx16 = static_cast<uint16_t*>(dst);
+                                uint8_t tmp8[4096];
+                                const uint64_t ib_gva = dr->ib_gpu_va + static_cast<uint64_t>(dr->ib_first);
+                                uint32_t done = 0u;
+                                bool any = false;
+                                while (done < d.vertex_count) {
+                                    const uint32_t n = std::min<uint32_t>(sizeof(tmp8), d.vertex_count - done);
+                                    any |= gpu::ReadGuestBytesSpanZeroGaps(
+                                        fastmem_base_, ib_gva + done, tmp8, n,
+                                        [&](uint64_t gva, uint64_t* cg) { return TranslateGpuVaSpanTS(gva, cg, 0u); });
+                                    for (uint32_t k = 0; k < n; ++k) idx16[done + k] = tmp8[k];
+                                    done += n;
+                                }
+                                if (any) {
+                                    const uint64_t ib_off = hva - vtx_base;
+                                    vtx_ring.FlushCpuRange(static_cast<size_t>(ib_off),
+                                                           static_cast<size_t>(d.vertex_count) * 2u);
+                                    dr->host_ib_off = ib_off;
+                                    dr->ib_format = gpu::kIbWidenedFromU8;
+                                }
+                            }
+                        }
+                    } else if (dr->indexed && dr->ib_gpu_va != 0 && dr->indirect_gpu_va == 0 &&
+                               dr->ib_format != 0u && d.vertex_count > 0u &&
+                               cdv.ib_in_span == 0u && fastmem_base_ != nullptr) {
+                        const uint32_t isz = (dr->ib_format == 2u) ? 4u : 2u;
+                        const uint64_t ib_bytes_clamped =
+                            std::min<uint64_t>(static_cast<uint64_t>(d.vertex_count) * isz, 262144ull);
+                        void* dst = nullptr;
+                        uint64_t hva = 0;
+                        if (vtx_ring.Allocate(static_cast<size_t>(ib_bytes_clamped), 16, &dst, &hva)) {
+                            const uint64_t ib_gva = dr->ib_gpu_va + static_cast<uint64_t>(dr->ib_first) * isz;
+                            if (gpu::ReadGuestBytesSpanZeroGaps(
+                                    fastmem_base_, ib_gva, dst, static_cast<size_t>(ib_bytes_clamped),
+                                    [&](uint64_t gva, uint64_t* cg) { return TranslateGpuVaSpanTS(gva, cg, 0u); })) {
+                                const uint64_t ib_off = hva - vtx_base;
+                                vtx_ring.FlushCpuRange(static_cast<size_t>(ib_off),
+                                                       static_cast<size_t>(ib_bytes_clamped));
+                                dr->host_ib_off = ib_off;
                             }
                         }
                     }
@@ -2469,7 +3173,13 @@ void IpcHle::RenderSealedFrame() {
         }
         auto& dma_invals_copy = frame.invalidations;
         std::vector<std::pair<uint64_t, uint64_t>> vdec_invals;
-        for (auto& kv : vdec_sessions_) { if (kv.second) kv.second->engine.DrainTextureInvalidations(vdec_invals); }
+        std::vector<std::pair<uint64_t, uint64_t>> vdec_native_writes;
+        for (auto& kv : vdec_sessions_) {
+            if (kv.second) {
+                kv.second->engine.DrainTextureInvalidations(vdec_invals);
+                kv.second->engine.DrainNativeOrderWrites(vdec_native_writes);
+            }
+        }
         std::vector<std::pair<uint64_t, uint64_t>> host1x_cpu_invals;
         pthread_mutex_lock(&remap_inval_mtx_);
         if (!pending_host1x_cpu_invals_.empty()) {
@@ -2497,6 +3207,9 @@ void IpcHle::RenderSealedFrame() {
         }
         if (!vdec_invals.empty()) {
             recorder_->InvalidateTextureRanges(vdec_invals.data(), vdec_invals.size(), /*unlink_stale_rts=*/true);
+        }
+        if (!vdec_native_writes.empty()) {
+            recorder_->MarkNativeOrderRanges(vdec_native_writes.data(), vdec_native_writes.size());
         }
         const size_t dma_count = dma_invals_copy.size();
         std::vector<std::pair<uint64_t, uint64_t>> sparse_map_notifies;
@@ -2542,21 +3255,44 @@ void IpcHle::RenderSealedFrame() {
             std::vector<gpu::PassBatch> passes;
         };
         std::unique_ptr<Capture> capture;
+        auto sequence_marker = [&](const auto& marker) {
+            const auto& in = capture->input;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&marker);
+#ifdef MARIACHII_HOST_BUILD
+            if (!in.send_chunk) {
+                mseq_capture_.host_chunks.emplace_back(bytes, bytes + sizeof(marker));
+                return true;
+            }
+#endif
+            return in.send_chunk(in.chunk_user, in.request, bytes, sizeof(marker));
+        };
         if (do_capture) {
             capture = std::make_unique<Capture>();
             capture->input.request = capture_request;
-#ifndef MARIACHII_HOST_BUILD
-            if (capture_request != 0u) {
+            bool stream = true;
+#ifdef MARIACHII_HOST_BUILD
+            // The offline file runner collects chunks. A registered report
+            // writer must receive the live stream, including both markers.
+            pthread_mutex_lock(&dbg_state_->mtx);
+            stream = dbg_state_->capture_chunk_cb != nullptr ||
+                     dbg_state_->req_mframe.load(std::memory_order_acquire) != capture_request;
+            pthread_mutex_unlock(&dbg_state_->mtx);
+#endif
+            if (stream) {
                 capture->input.send_chunk = gpu::DebugControlState::SendCaptureChunk;
                 capture->input.chunk_user = dbg_state_;
             }
-#endif
             const size_t mc = gpu_map_count_.load(std::memory_order_acquire);
             auto& gmaps = capture->maps;
-            gmaps.resize(mc);
-            for (size_t i = 0; i < mc; ++i) {
-                gmaps[i] = {gpu_maps_[i].gpu_va, gpu_maps_[i].cpu_va, gpu_maps_[i].size,
-                            gpu_maps_[i].handle, gpu_maps_[i].mem_offset};
+            gmaps.clear();
+            gmaps.reserve(mc);
+            for (int pass = 0; pass < 2; ++pass) {
+                const bool want_implicit = (pass == 0);
+                for (size_t i = 0; i < mc; ++i) {
+                    if (gpu_maps_[i].is_implicit != want_implicit) continue;
+                    gmaps.push_back({gpu_maps_[i].gpu_va, gpu_maps_[i].cpu_va, gpu_maps_[i].size,
+                                     gpu_maps_[i].handle, gpu_maps_[i].mem_offset});
+                }
             }
             auto& ubo_ring = recorder_->UboRing();
             const size_t ubo_slice_cap = recorder_->UboSliceSize();
@@ -2602,9 +3338,10 @@ void IpcHle::RenderSealedFrame() {
             }
             min.inline_data = &frame.inline_data;
             min.occ = {&frame.spans, &frame.queries};
-            min.read_guest = [](const uint8_t* ptr, size_t n, uint8_t* dst, void* u) {
+            min.read_guest = [](const uint8_t* ptr, size_t n, uint8_t* dst, void* u) -> const uint8_t* {
                 auto* mem = static_cast<IpcHle*>(u)->guest_mem_;
-                return mem ? mem->ReadFastmemNoUnpack(ptr, n, dst, n, nullptr, nullptr) : ptr;
+                if (mem == nullptr) return ptr;
+                return mem->ReadFastmemSnapshotNoUnpack(ptr, n, dst, n) ? dst : nullptr;
             };
             min.frame_num = pres_num;
             min.present_rt_va = present_rt_va;
@@ -2629,6 +3366,7 @@ void IpcHle::RenderSealedFrame() {
             min.translate_user = this;
             min.extended = true;
             min.is_delta_frame = is_mseq_capture && (capture_seq_idx > 0u);
+            min.had_midframe_flush = had_midframe_flush;
             min.extra_pages = !frame.stage1_capture.read_pages.empty() ? &frame.stage1_capture.read_pages : nullptr;
             if (is_mseq_capture) {
                 if (capture_seq_idx == 0u) {
@@ -2640,14 +3378,7 @@ void IpcHle::RenderSealedFrame() {
                     mhdr.frame_count = capture_seq_total;
                     mhdr.flags = gpu::kMseqFlagDeltaPages |
                                  (capture_seq_triggered_delta ? gpu::kMseqFlagTriggerPassDelta : 0u);
-#ifndef MARIACHII_HOST_BUILD
-                    mseq_capture_.ok = gpu::DebugControlState::SendCaptureChunk(
-                        dbg_state_, capture_request, reinterpret_cast<const uint8_t*>(&mhdr), sizeof(mhdr));
-#else
-                    std::vector<uint8_t> hb(sizeof(mhdr));
-                    std::memcpy(hb.data(), &mhdr, sizeof(mhdr));
-                    mseq_capture_.host_chunks.push_back(std::move(hb));
-#endif
+                    mseq_capture_.ok = sequence_marker(mhdr);
                 }
                 min.delta_page_hashes = &mseq_capture_.sent_page_hashes;
             }
@@ -2685,14 +3416,80 @@ void IpcHle::RenderSealedFrame() {
         const uint32_t cur_ubo_slot = recorder_->CurrentUboSlot();
         const uint32_t next_ubo_slot = is_flush ? cur_ubo_slot
                                                 : ((cur_ubo_slot + 1u) % gpu::ParallelRecorder::kUboSlots);
-        const bool can_overlap_base = !is_flush && !capture && render_started_ && n_draws > 256 &&
+        const bool can_overlap_base = !is_flush && !capture && render_started_ &&
+            (n_draws > 0u || n_computes > 0u) &&
             !stage1_->HasParkedChannels() && recorder_->UboRing().IsCoherent() &&
             next_fslot == (recorder_->CurrentSlot() ^ 1u) &&
             std::none_of(frame.copies.begin(), frame.copies.end(), [](const auto& copy) {
                 return (copy.kind == gpu::GpuCopyKind::InlineBufferWrite && copy.copy_bytes > 65536u) ||
                        (copy.kind == gpu::GpuCopyKind::DmaBufferCopy && copy.copy_bytes > 32u * 1024u * 1024u);
             });
+        auto commit_deferred_inline_writes = [&]() {
+            if (fastmem_base_ == nullptr || frame.copies.empty()) return;
+            for (const auto& gp : frame.copies) {
+                if (gp.skip_cpu_copy == 0u || gp.copy_bytes == 0u || gp.dst_va < 0x100000ull) continue;
+                if (gp.kind == gpu::GpuCopyKind::InlineBufferWrite) {
+                    if (gp.src_va + gp.copy_bytes > frame.inline_data.size()) continue;
+                    const uint8_t* src = frame.inline_data.data() + static_cast<size_t>(gp.src_va);
+                    uint32_t done = 0u;
+                    while (done < gp.copy_bytes) {
+                        uint64_t contig = 0ull;
+                        const uint64_t cva = TranslateGpuVaSpan(gp.dst_va + done, &contig);
+                        const uint32_t rem = gp.copy_bytes - done;
+                        if (cva < 0x100000ull || cva >= 0x4000000000ull || contig == 0ull) {
+                            const uint32_t step = std::min<uint32_t>(
+                                rem, 0x1000u - static_cast<uint32_t>((gp.dst_va + done) & 0xFFFu));
+                            done += step;
+                            continue;
+                        }
+                        const uint32_t take = (rem < contig) ? rem : static_cast<uint32_t>(contig);
+                        std::memcpy(fastmem_base_ + cva, src + done, take);
+                        done += take;
+                    }
+                } else if (gp.kind == gpu::GpuCopyKind::DmaBufferClear) {
+                    gpu::GpuMapMeta cmeta{};
+                    if (QueryGpuVaMapMeta(gp.dst_va, &cmeta) && cmeta.valid &&
+                        (cmeta.cpu_perm == 0u || cmeta.gpu_only_region != 0u)) {
+                        continue;
+                    }
+                    uint8_t pat[4];
+                    std::memcpy(pat, &gp.clear_value, 4u);
+                    const bool uniform_byte = ((static_cast<uint32_t>(pat[0]) * 0x01010101u) == gp.clear_value);
+                    const uint64_t pat64 = (static_cast<uint64_t>(gp.clear_value) << 32) | gp.clear_value;
+                    uint32_t done = 0u;
+                    while (done < gp.copy_bytes) {
+                        uint64_t contig = 0ull;
+                        const uint64_t cva = TranslateGpuVaSpan(gp.dst_va + done, &contig);
+                        const uint32_t rem = gp.copy_bytes - done;
+                        if (cva < 0x100000ull || cva >= 0x4000000000ull || contig == 0ull) {
+                            const uint32_t step = std::min<uint32_t>(
+                                rem, 0x1000u - static_cast<uint32_t>((gp.dst_va + done) & 0xFFFu));
+                            done += step;
+                            continue;
+                        }
+                        const uint32_t take = (rem < contig) ? rem : static_cast<uint32_t>(contig);
+                        uint8_t* dst = fastmem_base_ + cva;
+                        const uint32_t phase = done & 3u;
+                        if (uniform_byte) {
+                            std::memset(dst, static_cast<int>(pat[0]), take);
+                        } else if (phase == 0u && (take & 3u) == 0u) {
+                            uint32_t k = 0u;
+                            for (; k + 8u <= take; k += 8u) std::memcpy(dst + k, &pat64, 8u);
+                            if (k + 4u <= take) std::memcpy(dst + k, pat, 4u);
+                        } else {
+                            for (uint32_t k = 0u; k < take; ++k) dst[k] = pat[(phase + k) & 3u];
+                        }
+                        done += take;
+                    }
+                }
+            }
+        };
+        bool deferred_inline_committed = false;
         auto prepare_parser = [&](bool for_overlap) {
+            if (!deferred_inline_committed) {
+                commit_deferred_inline_writes();
+                deferred_inline_committed = true;
+            }
             uint64_t bloom[gpu::ParallelRecorder::kGwBloomWords]{};
             bool all = false;
             uint64_t lo = 0, hi = 0;
@@ -2711,6 +3508,8 @@ void IpcHle::RenderSealedFrame() {
             uint64_t seq;
             decltype(publish_geometry)* publish;
             decltype(prepare_parser)* prep_parser;
+            decltype(commit_deferred_inline_writes)* commit_inline;
+            bool* inline_committed;
             bool* early_recording;
             const gpu::TicTscPoolSnapshots* tic_tsc_snaps = nullptr;
             uint64_t snap_fence_wait_ns = 0;
@@ -2719,7 +3518,8 @@ void IpcHle::RenderSealedFrame() {
                 return cpu;
             }
         } snap_done_ctx{this, prof_this_frame, frame_has_dma_rb, is_flush, capture.get(), pres_num,
-                        &publish_geometry, &prepare_parser, &early_recording_opened,
+                        &publish_geometry, &prepare_parser, &commit_deferred_inline_writes,
+                        &deferred_inline_committed, &early_recording_opened,
                         &frame.tic_tsc_snaps, 0ull};
         recorder_->SetCaptureReads(capture ? &capture->reads : nullptr);
         static_assert(sizeof(gpu::PoolSnapDesc) == sizeof(gpu::TicTscPoolSnapDesc),
@@ -2748,6 +3548,7 @@ void IpcHle::RenderSealedFrame() {
             tic_tsc_view.comp_tsc_snap_count = sn.comp_tsc_snap.size();
         }
         gpu::ScopedTicTscSnapView tic_tsc_guard(!frame.tic_tsc_snaps.Empty() ? &tic_tsc_view : nullptr);
+        recorder_->SetDeferPostSubmitMaintenance(true);
         recorder_->ResolveDrawTextures(
             fastmem_base_, frame.passes, frame.draws, frame.resources,
             [](uint64_t gva, void* u) -> uint64_t {
@@ -2780,9 +3581,12 @@ void IpcHle::RenderSealedFrame() {
                     self->slot_has_dma_rb_[prev_slot] ||
                     self->HasSlotPendingSems(prev_slot) ||
                     self->recorder_->HasCpuVisibleSsboReadbacks(prev_slot) ||
+                    self->recorder_->HasPendingDmaSsboReadbacks(prev_slot) ||
                     self->recorder_->HasPrevFrameSsboReadbacks(prev_slot) ||
                     self->recorder_->HasExplicitCopyReadbacks(prev_slot) ||
-                    self->recorder_->HasPendingOccQueries(prev_slot);
+                    (self->recorder_->HasPendingOccQueries(prev_slot) &&
+                     (smode == 0u || self->recorder_->HasSameFrameOccRead(prev_slot) ||
+                      self->recorder_->HasPrevFrameOccRead(prev_slot)));
                 if (ctx->capture && ctx->capture->ok) {
                     const uint64_t tf0 = platform::NowNs();
                     self->recorder_->CompleteSlotFence(prev_slot);
@@ -2848,6 +3652,10 @@ void IpcHle::RenderSealedFrame() {
                                              /*drain_ssbos=*/(smode >= 1u),
                                              /*concurrent_guest=*/true, /*priority_only=*/true);
                 }
+                if (!*ctx->inline_committed) {
+                    (*ctx->commit_inline)();
+                    *ctx->inline_committed = true;
+                }
                 const uint32_t cur_slot = prev_slot ^ 1u;
                 const bool cur_has_dma_rb = ctx->has_dma_rb || self->recorder_->HasGwDmaReadback(cur_slot);
                 self->PublishFrameSemaphores(cur_slot, cur_has_dma_rb, true, ctx->seq);
@@ -2895,7 +3703,8 @@ void IpcHle::RenderSealedFrame() {
                 pthread_mutex_unlock(&self->gpu_mtx_);
                 ++self->overlap_windows_;
                 *ctx->early_recording = true;
-            } : nullptr);
+            } : nullptr,
+            &frame.queries);
         // An uninitialized recorder can return without consuming the job.
         if (!geometry_published) publish_geometry();
         // If ResolveDrawTextures newly promoted a layered 3D volume target, re-resolve pipelines for
@@ -2911,12 +3720,15 @@ void IpcHle::RenderSealedFrame() {
             const uint32_t rt_cnt = s_pfmt[pi].rt_cnt;
             const VkFormat* att_fmts = (rt_cnt > 0u) ? s_pfmt[pi].att : nullptr;
             const VkFormat fmt_ovr = (att_fmts != nullptr) ? att_fmts[0] : VK_FORMAT_UNDEFINED;
+            const uint8_t msaa_n = s_pfmt[pi].msaa_samples;
             const size_t d_end = std::min<size_t>(fp.first_draw + fp.draw_count, frame.draws.size());
             for (size_t di = fp.first_draw; di < d_end; ++di) {
                 auto& d = frame.draws[di];
                 auto* dr = (di < frame.resources.size()) ? &frame.resources[di] : nullptr;
                 if (d.vs_gpu_va == 0 && !(dr && dr->is_mesh_draw && dr->mesh && dr->mesh->mesh_gpu_va)) continue;
                 if (dr && dr->is_mesh_draw && d.fs_gpu_va == 0 && !is_depth_only) continue;
+                const bool zeta_has_stencil =
+                    (fp.zeta_va != 0ull) && gpu::tegra::ZetaFormatHasStencil(fp.zeta_fmt);
                 const auto* st_ptr = dr ? &dr->State() : nullptr;
                 d.pipeline_id = recorder_->ResolveSwitch2Pipeline(
                     fastmem_base_, d.vs_gpu_va, d.fs_gpu_va,
@@ -2924,7 +3736,7 @@ void IpcHle::RenderSealedFrame() {
                     st_ptr ? st_ptr->vtx_attrib_regs : nullptr,
                     st_ptr ? st_ptr->vb_stride : nullptr,
                     d.topology, d.draw_flags, is_swap, dr, rt_cnt, fmt_ovr,
-                    att_fmts, new_dfmt, false, translate_ts_cb);
+                    att_fmts, new_dfmt, false, translate_ts_cb, msaa_n, zeta_has_stencil);
             }
         }
         if (prof_this_frame) {
@@ -2974,11 +3786,11 @@ void IpcHle::RenderSealedFrame() {
             pthread_mutex_unlock(&gpu_mtx_);
             ++overlap_windows_;
         }
-        // Stage B of Two-Stage Cold PSO Split: drain any finished background ACO jobs and
-        // compile newly reflected pipelines via LPT-sorted 4-worker RADV ACO (or defer non-critical
-        // cold 3D material shaders to background ACO workers during steady gameplay) strictly AFTER
-        // Guest CPU wake (and overlapping Stage 1 parsing of Frame N+1 when overlap==true).
+        // Join all remaining builds after wake. Under memory pressure a
+        // required batch may already have run ahead of the cold upload.
+        const auto final_compile_start = platform::NowNs();
         recorder_->FinalizePendingPipelines(static_cast<uint32_t>(n_draws));
+        const auto final_compile_ns = platform::NowNs() - final_compile_start;
         const gpu::OccQueryFrame occ_frame{&frame.spans, &frame.queries};
         if (!is_flush) recorder_->SetNextPresentPaceTick(pace_vsync_tick, pres_num);
         if (capture && capture->ok) recorder_->SetFrameProbes(&capture->probes);
@@ -3016,7 +3828,8 @@ void IpcHle::RenderSealedFrame() {
             timeline::Set(pres_num, timeline::StorageVersionWrites, storage.version_writes);
             timeline::Set(pres_num, timeline::StorageUntrackedWrites, storage.untracked_writes);
             timeline::Set(pres_num, timeline::SnapshotCommitNs, rt.snapshot);
-            timeline::Set(pres_num, timeline::ColdPipelineNs, pipe_ns_acc);
+            timeline::Set(pres_num, timeline::ColdPipelineNs,
+                          pipe_ns_acc + rt.upload_compile_ns + final_compile_ns);
             timeline::Set(pres_num, timeline::MissingPipelineDraws, missing_pipeline_draws + flushed.missing);
         }
         preparing.Finish();
@@ -3040,6 +3853,7 @@ void IpcHle::RenderSealedFrame() {
             flushed_work_.unsupported += stats.unsupported;
             flushed_work_.missing += missing_pipeline_draws;
             flushed_work_.elapsed_ns += t_pres_done - tvb0;
+            flushed_work_.gpu_busy_ms += t.gpu_busy_ms;
             // RenderFrameParallel waited synchronously on cur_fslot's fence when present_wsi==false;
             // drain GPU->CPU readbacks now so guest RAM has real Vulkan results before signaling sems!
             for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
@@ -3050,7 +3864,7 @@ void IpcHle::RenderSealedFrame() {
             DrainSlotReadbacks(cur_fslot, false, 0.0, /*drain_ssbos=*/true, /*concurrent_guest=*/true);
             if (!frame.sems.empty()) {
                 for (const auto& s : frame.sems) {
-                    WriteGpuSemaphoreImmediate(s.gpu_va, s.payload, s.long_report);
+                    WriteGpuSemaphoreImmediate(s.gpu_va, s.payload, s.long_report, s.inline_ts_ns);
                 }
                 frame.sems.clear();
             }
@@ -3090,8 +3904,10 @@ void IpcHle::RenderSealedFrame() {
                     static_cast<uint32_t>(frame.draws.size()));
                 ++mseq_capture_.captured_frames;
 #ifdef MARIACHII_HOST_BUILD
-                auto fchunks = capture->stream.TakeChunks();
-                for (auto& c : fchunks) mseq_capture_.host_chunks.push_back(std::move(c));
+                if (!capture->input.send_chunk) {
+                    auto fchunks = capture->stream.TakeChunks();
+                    for (auto& c : fchunks) mseq_capture_.host_chunks.push_back(std::move(c));
+                }
 #endif
                 if (!mseq_capture_.ok || mseq_capture_.captured_frames >= mseq_capture_.total_frames) {
                     if (mseq_capture_.ok) {
@@ -3099,14 +3915,7 @@ void IpcHle::RenderSealedFrame() {
                         mftr.magic_end = gpu::kMseqFooterMagic;
                         mftr.frame_count = mseq_capture_.total_frames;
                         mftr.frames_hash = mseq_capture_.frames_hash;
-#ifndef MARIACHII_HOST_BUILD
-                        mseq_capture_.ok = gpu::DebugControlState::SendCaptureChunk(
-                            dbg_state_, capture_request, reinterpret_cast<const uint8_t*>(&mftr), sizeof(mftr));
-#else
-                        std::vector<uint8_t> fb(sizeof(mftr));
-                        std::memcpy(fb.data(), &mftr, sizeof(mftr));
-                        mseq_capture_.host_chunks.push_back(std::move(fb));
-#endif
+                        mseq_capture_.ok = sequence_marker(mftr);
                     }
                     platform::Log("mseq: finished %u/%u frames ok=%d",
                                   mseq_capture_.captured_frames, mseq_capture_.total_frames,
@@ -3118,19 +3927,36 @@ void IpcHle::RenderSealedFrame() {
             }
         }
         uint64_t overlap_ns = 0;
+        bool still_parsing = false;
         if (overlap) {
             pthread_mutex_lock(&gpu_mtx_);
-            frame_phase_ = FramePhase::Retiring;
-            while (parse_busy_) pthread_cond_wait(&render_cv_, &gpu_mtx_);
-            const uint64_t tail = parallel_parse_end_ns_ > t_pres_done ? parallel_parse_end_ns_ - t_pres_done : 0;
-            if (parallel_parse_ns_ > tail) {
-                overlap_ns = parallel_parse_ns_ - tail;
+            const bool need_quiesce = gpu_stop_ || (capture != nullptr) || HasPendingHotState();
+            if (need_quiesce) {
+                frame_phase_ = FramePhase::Retiring;
+                while (parse_busy_) pthread_cond_wait(&render_cv_, &gpu_mtx_);
+            }
+            if (parse_busy_) {
+                const uint64_t cur_ov =
+                    (parallel_parse_cur_begin_ns_ != 0 && t_pres_done > parallel_parse_cur_begin_ns_)
+                        ? (t_pres_done - parallel_parse_cur_begin_ns_)
+                        : 0ull;
+                overlap_ns = parallel_parse_ns_ + cur_ov;
+                still_parsing = true;
+            } else {
+                const uint64_t tail = parallel_parse_end_ns_ > t_pres_done ? parallel_parse_end_ns_ - t_pres_done : 0;
+                if (parallel_parse_ns_ > tail) {
+                    overlap_ns = parallel_parse_ns_ - tail;
+                }
+            }
+            ++overlap_gen_;
+            if (overlap_ns > 0) {
                 overlap_ns_ += overlap_ns;
                 ++overlap_frames_;
             }
             pthread_mutex_unlock(&gpu_mtx_);
-            recorder_->TrimIdleUboChunks();
+            if (!still_parsing) recorder_->TrimIdleUboChunks();
         }
+        recorder_->RunPostSubmitMaintenance(/*allow_ubo_trim=*/!still_parsing);
         timeline::Set(pres_num, timeline::RecordEnd, t_pres_done);
         timeline::Set(pres_num, timeline::OverlapNs, overlap_ns);
         const auto upload_counts = recorder_->GetTexUploadStats();
@@ -3148,19 +3974,26 @@ void IpcHle::RenderSealedFrame() {
         }
         last_gpu_rec_ms_ = t.cpu_record_ms;
         last_gpu_wait_ms_ = t.cpu_submit_wait_ms + static_cast<double>(resolve_fence_wait_ns) / 1e6;
-        last_gpu_busy_ms_ = t.gpu_busy_ms;
+        last_gpu_busy_ms_ = t.gpu_busy_ms + flushed.gpu_busy_ms;
         last_acq_ms_ = t.acquire_ms;
         last_pres_ms_ = t.present_ms;
-        if (!is_flush && n_draws >= 256u) {
-            recorder_->NoteFrameCpuProdMs(st.parse_ms + last_vb_ms_ + last_tex_ms_ + last_gpu_rec_ms_,
-                                          last_gpu_busy_ms_);
-        } else if (!is_flush && n_draws < 128u) {
+        const double async_slot_ms =
+            static_cast<double>(async_drain_ns_.exchange(0ull, std::memory_order_relaxed)) / 1e6;
+        const double eff_slot_ms = last_slot_ms_ + async_slot_ms;
+        const size_t total_frame_draws = n_draws + flushed.draws;
+        const double flushed_cpu_ms = static_cast<double>(flushed.elapsed_ns) / 1e6;
+        if (!is_flush && (total_frame_draws > 0u || n_computes > 0u || eff_slot_ms >= 2.0 || flushed_cpu_ms >= 2.0)) {
+            recorder_->NoteFrameCpuProdMs(
+                st.parse_ms + last_vb_ms_ + last_tex_ms_ + last_gpu_rec_ms_ + eff_slot_ms + flushed_cpu_ms,
+                last_gpu_busy_ms_);
+        } else if (!is_flush && total_frame_draws == 0u && n_computes == 0u && eff_slot_ms < 1.0 && flushed.draws == 0u) {
             recorder_->NoteFrameCpuProdMs(0.0, 0.0);
         }
         const uint32_t submitted_slot = static_cast<uint32_t>((pres_num - 1u) & 1u);
         slot_timing_seq_[submitted_slot] = pres_num;
         const uint32_t smode_sub = ActiveSyncMode();
         const bool sub_has_any_ssbo = (smode_sub == 0u) && recorder_->HasPendingSsboReadbacks(submitted_slot);
+        const bool sub_has_sf_occ = (smode_sub == 0u) || recorder_->HasSameFrameOccRead(submitted_slot);
         size_t sub_pending_sems = 0u;
         pthread_mutex_lock(&gpu_mtx_);
         sub_pending_sems = slot_pending_sems_[submitted_slot].size();
@@ -3170,7 +4003,7 @@ void IpcHle::RenderSealedFrame() {
                 const uint8_t pm = frame.sp_prod_mask[sp];
                 if (slot_has_dma_rb_[submitted_slot] ||
                     (pm & gpu::kProdDmaReadback) != 0u ||
-                    (smode_sub == 0u && (pm & gpu::kProdOccQuery) != 0u) ||
+                    (smode_sub <= 1u && sub_has_sf_occ && (pm & gpu::kProdOccQuery) != 0u) ||
                     (smode_sub == 1u && (pm & gpu::kProdCpuReadSsbo) != 0u) ||
                     (sub_has_any_ssbo && (pm & (gpu::kProdGpuSsboWrite | gpu::kProdCpuReadSsbo)) != 0u)) {
                     slot_rb_sp_mask_[submitted_slot] |= (1u << sp);
@@ -3191,49 +4024,7 @@ void IpcHle::RenderSealedFrame() {
         const double fence_ms = prof_this_frame ? (static_cast<double>(platform::NowNs() - tsl0) / 1e6) : 0.0;
         DrainSlotReadbacks(next_fslot, prof_this_frame, fence_ms, /*drain_ssbos=*/true, /*concurrent_guest=*/true);
         last_slot_ms_ = static_cast<double>(platform::NowNs() - tsl0) / 1e6;
-#ifndef MARIACHII_PUBLIC_BUILD
-        {
-            bool aff_changed = false;
-            if (hot::GlobalHotConfig().CommitAtFrameBoundary(pres_num, &aff_changed)) {
-                const auto& hc = hot::GlobalHotConfig().Active();
-                if (dbg_state_ != nullptr) {
-                    dbg_state_->flag_sync_mode.store(hc.sync_mode, std::memory_order_release);
-                    dbg_state_->flag_vtx_static.store(hc.vtx_static, std::memory_order_release);
-                    dbg_state_->flag_hle_dp_skip.store(hc.hle_dp_skip, std::memory_order_release);
-                    dbg_state_->flag_async_present.store(hc.async_present, std::memory_order_release);
-                }
-            }
-            hot::GlobalHotLoader().CommitPendingAtFrameBoundary(pres_num);
-            if (aff_changed || hot::GlobalHotConfig().ConsumeAffinityDirty()) {
-                if (kern_ != nullptr) {
-                    (void)kern_->ReapplyLiveGuestAffinities();
-                }
-                hot::GlobalHotConfig().RecordAffinityApplied();
-            }
-            if (dbg_state_ != nullptr) {
-                const uint32_t jit_scope = dbg_state_->req_jit_invalidate.exchange(0u, std::memory_order_acq_rel);
-                if (jit_scope != 0u) {
-                    if (jit_ != nullptr) {
-                        const size_t freed = jit_->InvalidateCache(jit_scope);
-                        hot::GlobalHotConfig().RecordJitInvalidate(jit_scope, jit_->JitEpoch(), freed);
-                    } else {
-                        hot::GlobalHotConfig().RecordJitInvalidate(jit_scope, 0ull, 0ull);
-                    }
-                }
-                const uint64_t sh_va = dbg_state_->req_shader_invalidate_va.exchange(0ull, std::memory_order_acq_rel);
-                if (sh_va != 0ull) {
-                    uint32_t evicted = 0u;
-                    if (recorder_ != nullptr) {
-                        evicted = recorder_->InvalidateShaderByVa(sh_va);
-                    }
-                    if (preflight_ != nullptr) {
-                        std::memset(preflight_->pipelines, 0, sizeof(preflight_->pipelines));
-                    }
-                    hot::GlobalHotConfig().RecordShaderInvalidate(sh_va, evicted);
-                }
-            }
-        }
-#endif
+        if (!still_parsing) CommitHotStateAtQuiescentBoundary(pres_num);
         FrameStatsExtra fextra{};
         fextra.overlap_eligible = overlap;
         fextra.overlap_active = (overlap_ns > 0ull);
@@ -3285,49 +4076,7 @@ void IpcHle::RenderSealedFrame() {
     const uint32_t empty_next_ubo = is_flush ? empty_cur_ubo
                                              : ((empty_cur_ubo + 1u) % gpu::ParallelRecorder::kUboSlots);
     recorder_->BeginFrameSlot(next_fslot, empty_next_ubo);
-#ifndef MARIACHII_PUBLIC_BUILD
-    {
-        bool aff_changed = false;
-        if (hot::GlobalHotConfig().CommitAtFrameBoundary(pres_num, &aff_changed)) {
-            const auto& hc = hot::GlobalHotConfig().Active();
-            if (dbg_state_ != nullptr) {
-                dbg_state_->flag_sync_mode.store(hc.sync_mode, std::memory_order_release);
-                dbg_state_->flag_vtx_static.store(hc.vtx_static, std::memory_order_release);
-                dbg_state_->flag_hle_dp_skip.store(hc.hle_dp_skip, std::memory_order_release);
-                dbg_state_->flag_async_present.store(hc.async_present, std::memory_order_release);
-            }
-        }
-        hot::GlobalHotLoader().CommitPendingAtFrameBoundary(pres_num);
-        if (aff_changed || hot::GlobalHotConfig().ConsumeAffinityDirty()) {
-            if (kern_ != nullptr) {
-                (void)kern_->ReapplyLiveGuestAffinities();
-            }
-            hot::GlobalHotConfig().RecordAffinityApplied();
-        }
-        if (dbg_state_ != nullptr) {
-            const uint32_t jit_scope = dbg_state_->req_jit_invalidate.exchange(0u, std::memory_order_acq_rel);
-            if (jit_scope != 0u) {
-                if (jit_ != nullptr) {
-                    const size_t freed = jit_->InvalidateCache(jit_scope);
-                    hot::GlobalHotConfig().RecordJitInvalidate(jit_scope, jit_->JitEpoch(), freed);
-                } else {
-                    hot::GlobalHotConfig().RecordJitInvalidate(jit_scope, 0ull, 0ull);
-                }
-            }
-            const uint64_t sh_va = dbg_state_->req_shader_invalidate_va.exchange(0ull, std::memory_order_acq_rel);
-            if (sh_va != 0ull) {
-                uint32_t evicted = 0u;
-                if (recorder_ != nullptr) {
-                    evicted = recorder_->InvalidateShaderByVa(sh_va);
-                }
-                if (preflight_ != nullptr) {
-                    std::memset(preflight_->pipelines, 0, sizeof(preflight_->pipelines));
-                }
-                hot::GlobalHotConfig().RecordShaderInvalidate(sh_va, evicted);
-            }
-        }
-    }
-#endif
+    CommitHotStateAtQuiescentBoundary(pres_num);
     for (const auto& q : frame.queries) {
         WriteGpuSemaphoreImmediate(q.guest_va, (q.span_count > 0u) ? 1u : 0u, q.long_report);
     }
@@ -3353,6 +4102,63 @@ void IpcHle::RenderSealedFrame() {
         static std::vector<std::pair<uint64_t, uint64_t>> s_gwr;
         recorder_->CopyGpuWrittenFilter(gwb, &gwb_all, &gwb_min, &gwb_max, s_gwr);
         stage1_->SetGpuWrittenFilter(gwb, gwb_all, gwb_min, gwb_max, s_gwr.data(), s_gwr.size());
+    }
+    if (fastmem_base_ != nullptr && !frame.copies.empty()) {
+        for (const auto& gp : frame.copies) {
+            if (gp.skip_cpu_copy == 0u || gp.copy_bytes == 0u || gp.dst_va < 0x100000ull) continue;
+            if (gp.kind == gpu::GpuCopyKind::InlineBufferWrite &&
+                gp.src_va + gp.copy_bytes <= frame.inline_data.size()) {
+                const uint8_t* src = frame.inline_data.data() + static_cast<size_t>(gp.src_va);
+                uint32_t done = 0u;
+                while (done < gp.copy_bytes) {
+                    uint64_t contig = 0ull;
+                    const uint64_t cva = TranslateGpuVaSpan(gp.dst_va + done, &contig);
+                    const uint32_t rem = gp.copy_bytes - done;
+                    if (cva < 0x100000ull || cva >= 0x4000000000ull || contig == 0ull) {
+                        done += std::min<uint32_t>(
+                            rem, 0x1000u - static_cast<uint32_t>((gp.dst_va + done) & 0xFFFu));
+                        continue;
+                    }
+                    const uint32_t take = (rem < contig) ? rem : static_cast<uint32_t>(contig);
+                    std::memcpy(fastmem_base_ + cva, src + done, take);
+                    done += take;
+                }
+            } else if (gp.kind == gpu::GpuCopyKind::DmaBufferClear) {
+                gpu::GpuMapMeta cmeta{};
+                if (QueryGpuVaMapMeta(gp.dst_va, &cmeta) && cmeta.valid &&
+                    (cmeta.cpu_perm == 0u || cmeta.gpu_only_region != 0u)) {
+                    continue;
+                }
+                uint8_t pat[4];
+                std::memcpy(pat, &gp.clear_value, 4u);
+                const bool uniform_byte = ((static_cast<uint32_t>(pat[0]) * 0x01010101u) == gp.clear_value);
+                const uint64_t pat64 = (static_cast<uint64_t>(gp.clear_value) << 32) | gp.clear_value;
+                uint32_t done = 0u;
+                while (done < gp.copy_bytes) {
+                    uint64_t contig = 0ull;
+                    const uint64_t cva = TranslateGpuVaSpan(gp.dst_va + done, &contig);
+                    const uint32_t rem = gp.copy_bytes - done;
+                    if (cva < 0x100000ull || cva >= 0x4000000000ull || contig == 0ull) {
+                        done += std::min<uint32_t>(
+                            rem, 0x1000u - static_cast<uint32_t>((gp.dst_va + done) & 0xFFFu));
+                        continue;
+                    }
+                    const uint32_t take = (rem < contig) ? rem : static_cast<uint32_t>(contig);
+                    uint8_t* dst = fastmem_base_ + cva;
+                    const uint32_t phase = done & 3u;
+                    if (uniform_byte) {
+                        std::memset(dst, static_cast<int>(pat[0]), take);
+                    } else if (phase == 0u && (take & 3u) == 0u) {
+                        uint32_t k = 0u;
+                        for (; k + 8u <= take; k += 8u) std::memcpy(dst + k, &pat64, 8u);
+                        if (k + 4u <= take) std::memcpy(dst + k, pat, 4u);
+                    } else {
+                        for (uint32_t k = 0u; k < take; ++k) dst[k] = pat[(phase + k) & 3u];
+                    }
+                    done += take;
+                }
+            }
+        }
     }
     stage1_->BeginFrame(empty_next_ubo);
 }

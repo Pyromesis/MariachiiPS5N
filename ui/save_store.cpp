@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "ui/save_store.h"
+#include "ui/quick_handoff.h"
+#include "state/archive.h"
+#include "state/archive_file.h"
 #include "platform/file_status.h"
 
 #include <minizip/unzip.h>
@@ -16,6 +19,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 namespace mariachii::ui {
@@ -77,6 +81,63 @@ bool Flush(const std::string& file) {
     if (fd < 0) return false;
     const bool ok = ::fsync(fd) == 0;
     return ::close(fd) == 0 && ok;
+}
+
+bool SyncDir(const std::string& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    const bool ok = ::fsync(fd) == 0;
+    return ::close(fd) == 0 && ok;
+}
+
+bool ReadRequest(const std::string& path, std::string& record) {
+    const auto size = sol::handoff::Version(path).size;
+    if (size <= 0 || size > 4096) return false;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return false;
+    record.resize(static_cast<size_t>(size));
+    size_t pos = 0;
+    while (pos < record.size()) {
+        const auto n = ::read(fd, record.data() + pos, record.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        pos += size_t(n);
+    }
+    return !::close(fd) && pos == record.size();
+}
+
+bool CheckRestoreRequest(const std::string& quick, const std::string& path) {
+    if (!sol::handoff::Numbered(quick, path)) return true;
+    std::string record;
+    return ReadRequest(quick + "/restoring", record) && record == sol::handoff::Record(quick, path);
+}
+
+// Recovery only. A build using SolLoad2 could have moved two more files into
+// the save journal before losing power. Never start a new transaction like that.
+bool RecoverLegacyFiles(const std::string& quick, const std::string& marker) {
+    const auto request = marker + "/request", prior = marker + "/undo.sol";
+    if (Absent(request)) return Absent(prior);
+    const auto undo = quick + "/undo.sol", before = quick + "/pre_load.sol";
+    std::string record;
+    if (!ReadRequest(request, record)) return false;
+    const auto moved = sol::handoff::Version(undo);
+    if (Absent(before) && (moved.size <= 0 || !record.starts_with("SolLoad2\n" + moved.MovedKey()) ||
+                           !Move(undo, before) || !SyncDir(quick))) return false;
+    if (!Absent(prior) && (!Absent(undo) || !Move(prior, undo))) return false;
+    return SyncDir(quick) && SyncDir(marker) && !::unlink(request.c_str());
+}
+
+bool DiscardCommitted(const std::string& marker) {
+    for (const auto* file : {"/request", "/undo.sol"}) {
+        if (::unlink((marker + file).c_str()) && errno != ENOENT) return false;
+    }
+    return !::rmdir(marker.c_str());
+}
+
+bool SpaceFor(const std::string& dir, uint64_t bytes) {
+    struct statvfs space{};
+    if (::statvfs(dir.c_str(), &space) || !space.f_frsize) return false;
+    return space.f_bavail > bytes / space.f_frsize;
 }
 
 struct Item {
@@ -296,11 +357,26 @@ SaveStore::SaveStore(std::string profile, uint64_t program, std::string mounts)
     : profile_(std::move(profile)), mounts_(std::move(mounts)), key_(Id(program)),
       local_(profile_ + "/backups/" + key_), live_(profile_ + "/save/" + key_),
       stage_(live_ + ".incoming"), previous_(live_ + ".previous"), discarded_(live_ + ".recycled"),
+      replacing_(live_ + ".replacing"), creating_(live_ + ".creating"), committed_(live_ + ".committed"),
       program_(program) {}
 
+bool SaveStore::StorageAvailable() const {
+    // A new profile may have no save folder. Once observed, losing or replacing
+    // the parent is a storage failure, never an empty checkpoint.
+    auto check = [](const std::string& path, RootIdentity& root, bool optional) {
+        struct stat st{};
+        if (platform::StatNoFollow(path.c_str(), &st))
+            return optional && !root.present && errno == ENOENT;
+        if (!S_ISDIR(st.st_mode)) return false;
+        if (!root.present) root = {uint64_t(st.st_dev), uint64_t(st.st_ino), true};
+        return root.device == uint64_t(st.st_dev) && root.inode == uint64_t(st.st_ino);
+    };
+    return program_ && check(profile_, player_root_, false) && check(profile_ + "/save", save_root_, true);
+}
+
 bool SaveStore::MakeLocal() const {
-    return program_ && Directory(profile_) && Make(profile_ + "/save") && Make(profile_ + "/backups") &&
-           Make(local_);
+    return StorageAvailable() && Make(profile_ + "/save") && StorageAvailable() &&
+           Make(profile_ + "/backups") && Make(local_);
 }
 
 std::string SaveStore::UsbRoot(const std::string& mounts) {
@@ -322,11 +398,19 @@ std::string SaveStore::UsbDir(int n) const {
 
 Result SaveStore::Recover() const {
     if (!program_) return Result::Invalid;
-    if (!Directory(profile_)) return Result::IoError;
+    if (!StorageAvailable()) return Result::IoError;
     if (Absent(profile_ + "/save")) return Result::Ok;
     if (!Directory(profile_ + "/save") || (!Absent(live_) && !Directory(live_))) return Result::IoError;
     bool restored = false;
-    // The first rename parked the original. A crash before the second must put it back.
+    if (!Absent(replacing_) || !Absent(creating_)) {
+        if (!RollBackStateFiles()) return Result::IoError;
+        restored = true;
+    }
+    if (!Absent(committed_)) {
+        if (!Directory(committed_) || !Directory(live_) || !RemoveTemp(previous_) ||
+            !DiscardCommitted(committed_) || !SyncDir(profile_ + "/save")) return Result::IoError;
+    }
+    // Older installs and ordinary ZIP restores have no checkpoint journal.
     if (!Absent(previous_)) {
         if (!Directory(previous_)) return Result::IoError;
         if (Absent(live_)) {
@@ -403,6 +487,7 @@ Result SaveStore::Write(const std::string& dir, Kind kind, const std::string& la
     Tree tree;
     if (!Directory(live_) || !Walk(live_ + "/", "", 0, tree)) return Result::IoError;
     if (!tree.files) return Result::Empty;
+    if (kind == Kind::Previous && !SpaceFor(dir, tree.bytes)) return Result::IoError;
     Snapshot info;
     info.created = std::time(nullptr);
     info.label = label;
@@ -437,7 +522,7 @@ Result SaveStore::Write(const std::string& dir, Kind kind, const std::string& la
         ::unlink(part.c_str());
         return Result::IoError;
     }
-    return Result::Ok;
+    return kind != Kind::Previous || SyncDir(dir) ? Result::Ok : Result::IoError;
 }
 
 Result SaveStore::Backup(Kind kind, const std::string& label) const {
@@ -475,6 +560,129 @@ Result SaveStore::Export() const {
     const auto dir = base + "/saves/" + key_;
     if (!Make(base) || !Make(base + "/saves") || !Make(dir)) return Result::IoError;
     return Write(dir, Kind::Portable, {});
+}
+
+// Atomic save-tree checkpoint transfer. On load, extract into a private sibling
+// and keep the live tree untouched until the entire checkpoint (including GPU
+// history and integrity CRC) has been verified.
+bool SaveStore::StateFiles(state::Archive& data) const {
+    if (!data.Require(StorageAvailable(), "Save storage is unavailable")) return false;
+    if (!data.Tag(0x3146534d)) return false;
+    const bool reading = data.Reading();
+    Tree tree;
+    if (reading) {
+        const auto status = Recover();
+        if ((status != Result::Ok && status != Result::Recovered) || !MakeLocal() ||
+            ::mkdir(stage_.c_str(), 0755)) return data.Require(false, "Can’t prepare the save folder");
+    } else if (!Absent(live_) && (!Directory(live_) || !Walk(live_ + "/", "", 0, tree))) {
+        return data.Require(false, "Can’t read the save folder");
+    }
+    uint32_t count;
+    if (!data.Count(tree.entries, kMaxEntries, count)) return false;
+    std::vector<uint8_t> buf(kBlock);
+    uint64_t total = 0;
+    std::vector<std::string> folders;
+    for (uint32_t i = 0; i < count; ++i) {
+        Item item = reading ? Item{} : tree.entries[i];
+        if (!data.Text(item.relative, kMaxPath + 1) || !data(item.folder, item.size) ||
+            !data.Require(Allowed(item.relative) && item.folder == item.relative.ends_with('/') &&
+                          item.size <= kMaxBytes - total)) return false;
+        const auto file = (reading ? stage_ : live_) + "/" + item.relative;
+        if (item.folder) {
+            if (!data.Require(!item.size && (!reading || !::mkdir(file.c_str(), 0755)))) return false;
+            if (reading) folders.push_back(file);
+            continue;
+        }
+        total += item.size;
+        if (reading && !data.Require(SpaceFor(stage_, item.size), "Check available save storage")) return false;
+        const int flags = (reading ? O_WRONLY | O_CREAT | O_EXCL : O_RDONLY) | O_NOFOLLOW;
+        // Match the console's normal in-game save and backup restoration modes.
+#ifdef __PROSPERO__
+        constexpr mode_t mode = 0644;
+#else
+        constexpr mode_t mode = 0600;
+#endif
+        const int fd = ::open(file.c_str(), flags, mode);
+        if (!data.Require(fd >= 0, "Can’t open a save file")) return false;
+        bool ok = true;
+        for (auto left = item.size; ok && left;) {
+            size_t n = std::min<uint64_t>(buf.size(), left);
+            if (reading && !data.Bytes(buf.data(), n)) { ok = false; break; }
+            for (size_t j = 0; j < n;) {
+                const auto rc = reading ? ::write(fd, buf.data() + j, n - j) : ::read(fd, buf.data() + j, n - j);
+                if (rc < 0 && errno == EINTR) continue;
+                if (rc <= 0) { ok = false; break; }
+                j += size_t(rc);
+            }
+            if (ok && !reading) ok = data.Write(buf.data(), n);
+            left -= n;
+        }
+        if (ok && reading) ok = ::fsync(fd) == 0;
+        if (!data.Require(::close(fd) == 0 && ok, "Error copying save files")) return false;
+    }
+    if (reading) {
+        for (auto it = folders.rbegin(); it != folders.rend(); ++it)
+            if (!data.Require(SyncDir(*it), "Can’t sync a save folder")) return false;
+        if (!data.Require(SyncDir(stage_), "Can’t sync staged saves")) return false;
+    }
+    return data.Require(StorageAvailable(), "Save storage changed");
+}
+
+bool SaveStore::InstallStateFiles() const {
+    if (!StorageAvailable() || !Directory(stage_) || !Absent(previous_) || !Absent(replacing_) || !Absent(creating_) ||
+        !Absent(committed_)) return false;
+    const bool existing = Directory(live_);
+    if (existing) {
+        const auto backup = Write(local_, Kind::Previous, {});
+        if (backup != Result::Ok && backup != Result::Empty) return false;
+    } else if (!Absent(live_)) return false;
+
+    // Journal whether there was a directory, including an empty one, before touching it.
+    const auto& marker = existing ? replacing_ : creating_;
+    const auto parent = profile_ + "/save";
+    if (::mkdir(marker.c_str(), 0700)) return false;
+    if (SyncDir(parent) && (!existing || (Move(live_, previous_) && SyncDir(parent))) &&
+        Move(stage_, live_) && SyncDir(parent)) return true;
+    RollBackStateFiles();
+    return false;
+}
+
+bool SaveStore::RollBackStateFiles() const {
+    if (!StorageAvailable()) return false;
+    // No marker means no live rename was attempted. In particular a failed backup
+    // must never rename the live directory on top of an empty staging directory.
+    if (Absent(replacing_) && Absent(creating_)) return Absent(committed_) && RemoveTemp(stage_);
+    const bool existing = Directory(replacing_);
+    if (!Absent(committed_) || !(existing ? Absent(creating_) : Absent(replacing_) && Directory(creating_)))
+        return false;
+    const auto parent = profile_ + "/save";
+    // Recovery can itself be interrupted. Only demote an installed tree when
+    // its predecessor is still parked, or when there was no predecessor.
+    if (!existing || Directory(previous_)) {
+        if (!existing && !Absent(previous_)) return false;
+        if (!Absent(live_) && (!Directory(live_) || !Absent(stage_) ||
+                               !Move(live_, stage_) || !SyncDir(parent))) return false;
+        if (existing && !Move(previous_, live_)) return false;
+    }
+    if (!Absent(previous_) || (existing && !Directory(live_)) || !SyncDir(parent) || !RemoveTemp(stage_))
+        return false;
+    const auto& marker = existing ? replacing_ : creating_;
+    return RecoverLegacyFiles(profile_ + "/quick/" + key_, marker) &&
+           !::rmdir(marker.c_str()) && SyncDir(parent);
+}
+
+bool SaveStore::FinishStateFiles(bool commit, const std::string& state_path) const {
+    if (!commit) return RollBackStateFiles();
+    if (!StorageAvailable()) return false;
+    const auto& marker = Directory(previous_) ? replacing_ : creating_;
+    if (!Directory(marker) || !Directory(live_) || !Absent(stage_) || !Absent(committed_) ||
+        !CheckRestoreRequest(profile_ + "/quick/" + key_, state_path) ||
+        !state::archive_file::CommitJournal(marker, committed_))
+        return false;
+    const auto parent = profile_ + "/save";
+    // The commit is durable. Interrupted cleanup is retried on the next boot.
+    if (RemoveTemp(previous_) && DiscardCommitted(committed_)) SyncDir(parent);
+    return true;
 }
 
 Result SaveStore::Recycle() const {

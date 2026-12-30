@@ -17,26 +17,15 @@ import tempfile
 from release_inputs import ReleaseInputs
 from standalone_inputs import ARCHIVES as STANDALONE, standalone_inputs
 from runtime_sources import ARCHIVES, runtime_sources
-from source_notices import SourceNotices, excluded, restore
+from source_notices import SourceNotices, excluded
 
 ROOT = Path(__file__).resolve().parents[1]
 TOP = "PS5_Mariachii"
-LICHII = "e1965a896c635da36e8e59dc4b2bb1f863859ba5"
-RECOMPILER_PATCH = "shader/config/recompiler.patch"
 SDK = "88d6e41ec7ee7e76d871ff14cd78b5cc4c8e5989"
 BASE_SDK = "a7685ce8e97ce1f8a4f38253a41d54241c9124f1"
 VULKAN = "6224e4cb925d7b16d751e4063787b0895d8afa68"
-MESA = "25771336e69cad54f8d8a6dacdfa198fd00cf9a9"
-COMMON = """alignment.h assert.h bit_field.h common_funcs.h common_types.h
-container/unordered_map.h container/unordered_set.h container_hash.h div_ceil.h
-hash.h log_classes.inc logging.h polyfill_thread.h scope_exit.h swap.h thread.h
-thread_worker.h unique_function.h zbic_compression.cpp zbic_compression.h"""
+MESA = "3f19d27bd85049ea384aa95ca6fe7c7e4d4a0a45"
 TREES = (
-    ("PS5_Lichii", LICHII, """LICENSE LICENSES externals/stb/stb_image.h
-    externals/stb/stb_image_resize.h src/shader_recompiler
-    src/video_core/textures/astc.cpp src/video_core/textures/astc.h
-    src/video_core/textures/workers.cpp src/video_core/textures/workers.h""".split()
-     + ["src/common/" + f for f in COMMON.split()]),
     ("PS5_PayloadSDK", SDK, """LICENSE Makefile.inc platform/src platform/include
     platform/Makefile platform/tools/setup-sdk.sh include host/bin/prospero-clang
     host/bin/prospero-clang++""".split()),
@@ -52,10 +41,7 @@ TREES = (
 )
 
 # Export only the selected library code. Never copy an entire dependency cache.
-BOOST = "assert config container container_hash core describe intrusive move mp11 predef throw_exception unordered"
 SNAPSHOTS = {
-    "boost/1.92.0": ["LICENSE_1_0.txt"] + [f"libs/{lib}/include/**/*" for lib in BOOST.split()],
-    "fmt/12.1.0": ["LICENSE", "include/**/*.h", "src/format.cc", "src/os.cc"],
     "spirv-headers/vulkan-sdk-1.4.341.0": ["LICENSE", "LICENSES/*", "include/spirv/unified1/*.h",
                                              "include/spirv/unified1/spirv.hpp*"],
     "zstd/33618c8": ["LICENSE", "COPYING", "lib/**/*", "build/cmake/**/*"],
@@ -68,11 +54,14 @@ SNAPSHOTS = {
 # Hash the ordered list of relative file names, NULs and raw file digests.
 # A new or missing header should trigger a review before it is redistributed.
 SNAPSHOT_DIGESTS = {
-    "boost": "a63c61afefdb7ecab2fc14a4e2120885a4477c5095171e17c3ab556eb23d867c",
-    "fmt": "fa4c0b23ded400a27a7030a8edcb55afd6db1a287beb33fe8a0f2f8731cc1e28",
     "spirv-headers": "366d6d1021fcc719efc86e6bfd24f5d75c117b5ed5628b0478c281ed6f71ece9",
     "zstd": "76bd16330a2bd0ca45265ec1b012afb1220c54dbeb434d84f8d81df60da46911",
     "opus": "873bb8f7339e551ca185b82a974f6c853c4d3960278fc66ecf03a55c93a03d4a",
+}
+
+STB_FILES = {
+    "stb_image.h": "2552d8bebcc4c4e54fc06aea1e5e0d177b4ffc2a4f05d2b8cfe07d893d6e5daf",
+    "stb_image_resize.h": "6a0e75adbabb48df9031c2e39ccd97437bb226fe31e7d4a01c7bf70a18d32ec6",
 }
 
 # Existing downloads can be reused. The release step itself has no network access.
@@ -102,34 +91,11 @@ FONTS = {
 }
 
 
-def patched_shader_archive(repo, ref, paths, patch):
-    """Export the pinned tree plus Mariachii's edits without writing to the companion checkout."""
-    git = ["git", "--no-optional-locks", "-C", repo]
-    objects = subprocess.check_output(git + ["rev-parse", "--path-format=absolute", "--git-path",
-                                              "objects"], text=True).strip()
-    with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"),
-                   GIT_OBJECT_DIRECTORY=tmp, GIT_ALTERNATE_OBJECT_DIRECTORIES=objects)
-
-        def run(*args, **kwargs):
-            return subprocess.check_output([*git, *args], env=env, **kwargs)
-
-        run("read-tree", ref)
-        run("apply", "--cached", "--whitespace=error-all", "-", input=patch)
-        changes = run("diff-index", "--cached", "--name-status", "--no-renames", ref, "--").splitlines()
-        if not changes or any(not re.fullmatch(rb"M\tsrc/shader_recompiler/[\w./-]+\.(cpp|h)", c)
-                              for c in changes):
-            raise ValueError(f"Unexpected paths or operations in {RECOMPILER_PATCH}")
-        tree = run("write-tree").strip()
-        return run("archive", "--format=tar", tree, "--", *paths)
-
-
-def git_tree(repo, ref, paths, patch=None):
-    if patch is not None:
-        data = patched_shader_archive(repo, ref, paths, patch)
-    else:
-        data = subprocess.check_output(["git", "--no-optional-locks", "-C", repo, "archive",
-                                        "--format=tar", ref, "--", *paths])
+def git_tree(repo, ref, paths):
+    cmd = ["git", "--no-optional-locks", "-C", repo, "archive", "--format=tar", ref]
+    if paths:
+        cmd.extend(["--", *paths])
+    data = subprocess.check_output(cmd)
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         for entry in archive:
             if entry.isfile():
@@ -208,20 +174,15 @@ class SourceTar:
         self.add("SOURCE.sha256", "".join(sorted(self.digests)).encode())
 
 
-def dependencies(out, root, siblings, downloads, shader_patch):
+def dependencies(out, root, siblings, downloads):
     for name, ref, paths in TREES:
-        patch = shader_patch if name == "PS5_Lichii" else None
-        for path, data, mode in git_tree(siblings / name, ref, paths, patch):
+        for path, data, mode in git_tree(siblings / name, ref, paths):
             if name == "PS5_Mesa" and ("ci" in PurePosixPath(path).parts or ".gitlab-ci" in path
                                        or path == "bin/people.csv" or path.endswith((".spv", ".png"))):
-                continue
-            if name == "PS5_Lichii" and ("/backend/glsl/" in path or "/backend/glasm/" in path):
                 continue
             destination = f"sources/{name}/{path}"
             if excluded(destination):
                 continue
-            if destination in out.notices.lines:
-                data = restore(destination, data, out.notices.lines[destination])
             out.add(destination, data, mode)
 
     # The toolchain and the overlay have different Git revisions.
@@ -233,17 +194,29 @@ def dependencies(out, root, siblings, downloads, shader_patch):
     runtime_sources(out, downloads)
     standalone_inputs(out, downloads)
 
-    cpm = siblings / "PS5_Lichii/.cache/cpm"
+    stb_dirs = (siblings / "stb", downloads / "stb", siblings / "PS5_Mariachii_deps/stb")
+    for name, digest in STB_FILES.items():
+        f = next((d / name for d in stb_dirs if (d / name).is_file()), None)
+        if f is None:
+            raise FileNotFoundError(f"Supply {name} in {downloads}/stb.")
+        data = f.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"Unexpected digest of {f}")
+        out.add(f"sources/stb/{name}", data)
+
+    cpm = siblings / "PS5_Mariachii_deps/cpm"
     for package, patterns in SNAPSHOTS.items():
-        src = cpm / package
+        pkg_name = package.split("/")[0]
+        src = siblings / pkg_name if (siblings / pkg_name).is_dir() else cpm / package
         digest = hashlib.sha256()
         for f in sorted({f for pattern in patterns for f in src.glob(pattern) if not f.is_dir()}):
             if not f.is_file() or f.is_symlink() or not f.resolve().is_relative_to(src.resolve()):
                 raise ValueError(f"Unexpected dependency entry {f}")
             data = f.read_bytes()
-            digest.update(str(f.relative_to(src)).encode() + b"\0" + hashlib.sha256(data).digest())
-            out.add(f"sources/PS5_Lichii/.cache/cpm/{f.relative_to(cpm)}", data, f.stat().st_mode)
-        if digest.hexdigest() != SNAPSHOT_DIGESTS[package.split("/")[0]]:
+            rel = f.relative_to(src)
+            digest.update(str(rel).encode() + b"\0" + hashlib.sha256(data).digest())
+            out.add(f"sources/{pkg_name}/{rel}", data, f.stat().st_mode)
+        if digest.hexdigest() != SNAPSHOT_DIGESTS[pkg_name]:
             raise ValueError(f"Unexpected source snapshot for {package}")
     for font, digest in FONTS.items():
         f = downloads / font
@@ -253,9 +226,9 @@ def dependencies(out, root, siblings, downloads, shader_patch):
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"Supply the original matching {font} in {downloads}")
         out.add("sources/fonts/" + font, data)
-    caches = (downloads, root / "build/artwork-http/downloads", siblings / "PS5_Lichii/.deps/downloads",
+    caches = (downloads, root / "build/artwork-http/downloads", siblings / "PS5_Mariachii_deps/downloads",
               siblings / "PS5_Vulkan/.deps/native/zlib", siblings / "PS5_Mesa/subprojects/packagecache",
-              siblings / "PS5_Lichii/.deps/radv-pgo-src/subprojects/packagecache")
+              siblings / "PS5_Mariachii_deps/radv-pgo-src/subprojects/packagecache")
     for name, digest in DOWNLOADS.items():
         f = next((d / name for d in caches if (d / name).is_file()), None)
         if f is None:
@@ -276,29 +249,21 @@ def write_source(destination, root, project, revision, siblings, downloads):
         with gzip.GzipFile(path, mode="wb", mtime=0, compresslevel=6) as stream:
             with tarfile.open(fileobj=stream, mode="w|") as archive:
                 out = SourceTar(archive)
-                shader_patch = None
                 for name, data, mode in project:
                     if not isinstance(data, bytes):
                         raise ValueError(f"Unexpected project link {name}")
-                    if name == RECOMPILER_PATCH:
-                        shader_patch = data
                     out.add(name, project_file(name, data), mode)
-                if not shader_patch:
-                    raise ValueError(f"Missing {RECOMPILER_PATCH} in the selected revision")
-                dependencies(out, root, siblings, downloads, shader_patch)
+                dependencies(out, root, siblings, downloads)
                 versions = [f"Mariachii {revision}", f"PS5 Payload SDK base v0.45 {BASE_SDK}"]
                 versions.extend(f"{name} {ref}" for name, ref, _ in TREES)
-                versions.append(f"Mariachii applied {RECOMPILER_PATCH} (2026-12-22, "
-                                f"SHA-256 {hashlib.sha256(shader_patch).hexdigest()}) to PS5_Lichii.")
                 versions.extend(SNAPSHOTS)
                 versions.append("Mariachii exporter (2026-12-19) generalizes example host addresses and local paths.")
-                versions.append("Mariachii exporter (2026-12-20) restores PS5_Lichii credits listed in LICENSES/Lichii-history.txt.")
                 versions.append("The PS5 build omits the three Gallium-only AMD processing libraries, unused DRM interfaces and legacy RPC services.")
                 versions.extend(f"LLVM runtime subset from llvm-project-{v}.src.tar.xz (SHA-256 {h})"
                                 for v, h in ARCHIVES.items())
                 versions.extend(f"{name} {rev} (archive SHA-256 {digest})"
                                 for name, (rev, digest) in STANDALONE.items())
-                versions.append("sirit uses the v1.0.5 include layout. The format-specific Zstandard source is built from hexkyz/zstd.")
+                versions.append("The format-specific Zstandard source is built from hexkyz/zstd.")
                 versions.append("See NOTICE.md for credits, file-specific terms and relinking.")
                 out.add("SOURCE-INPUTS.txt", ("\n".join(versions) + "\n").encode())
                 out.finish()

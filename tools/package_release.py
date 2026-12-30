@@ -21,8 +21,8 @@ from standalone_inputs import check_standalone_build
 
 # Review the source path and binary notices when the linker starts using a new library.
 LIBRARIES = set("""avcodec avutil bz2 c++ c++abi clang_rt.builtins-x86_64 curl dav1d expat
-fmt freetype fribidi mbedcrypto mbedtls mbedx509 minizip opus png16 ps5platform shader_recompiler
-sirit swscale unwind vulkan_radeon.ps5 zstd""".split())
+freetype fribidi mbedcrypto mbedtls mbedx509 minizip opus png16 ps5platform
+swscale unwind vulkan_radeon.ps5 zstd""".split())
 BINARY = f"{TITLE}.zip"
 SOURCE = "Mariachii-Source.tar.gz"
 MEDIA = {"avcodec", "avutil", "swscale", "dav1d"}
@@ -96,6 +96,17 @@ def check_staged_inputs(root):
             raise ValueError(f"Review generated release file {name}")
 
 
+def check_public_symbols(symbols):
+    if b"DebugServer::Start(" in symbols:
+        raise ValueError("The developer listener is still linked")
+    if b"__llvm_profile_" in symbols:
+        raise ValueError("Profile instrumentation symbols leaked into the public executable")
+    for entry in (b"VerifyServerHandshake(", b"UploadPendingCrashes(", b"SaveCrashContextFromSignal(",
+                  b"TesterClient::RunWorker(", b"TesterClient::RunPresenceLoop("):
+        if b"mariachii::platform::tester::" + entry in symbols:
+            raise ValueError("Private tester telemetry is still linked")
+
+
 def check_public_build(root):
     build = root / "build/ps5-public"
     settings = (build / "CMakeCache.txt").read_text().splitlines()
@@ -108,9 +119,14 @@ def check_public_build(root):
     check_standalone_build(root)
     check_staged_inputs(root)
     binary = build / "bin/mariachii-ps5"
-    symbols = subprocess.check_output(["llvm-nm", "-C", binary])
-    if b"DebugServer::Start(" in symbols:
-        raise ValueError("The developer listener is still linked")
+    llvm_nm = shutil.which("llvm-nm")
+    if llvm_nm is None:
+        sdk_nm = root / "build/deps/native/ps5-payload-sdk/bin/llvm-nm"
+        if sdk_nm.is_file() and os.access(sdk_nm, os.X_OK):
+            llvm_nm = str(sdk_nm)
+    if llvm_nm is None:
+        raise ValueError("Missing llvm-nm required to verify public executable symbols")
+    check_public_symbols(subprocess.check_output([llvm_nm, "-C", binary]))
     stamp = (root / "dist" / TITLE / ".mariachii_sha").read_text().strip()
     executable = binary.read_bytes()
     check_recording_paths(executable)
@@ -119,6 +135,16 @@ def check_public_build(root):
 
 
 def package(source, dest, sdk_archive, jobs):
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing trusted source archive {source}")
+    if sdk_archive is not None and not sdk_archive.is_file():
+        raise FileNotFoundError(f"Missing SDK archive {sdk_archive}")
+    missing_tools = [
+        tool for tool in ("sha256sum", "cmake", "ninja", "meson", "nasm", "clang", "make", "pkg-config")
+        if shutil.which(tool) is None
+    ]
+    if missing_tools:
+        raise FileNotFoundError(f"Missing required host build tools: {', '.join(missing_tools)}")
     if dest.exists():
         raise FileExistsError(f"Choose a new directory to preserve {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)

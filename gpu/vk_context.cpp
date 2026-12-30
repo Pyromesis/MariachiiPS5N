@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/vk_context.h"
+#include "platform/mcrash.h"
 #include "platform/ps5/flip_observer.h"
 #include "platform/ps5/log.h"
 
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -23,6 +25,17 @@ namespace mariachii::gpu {
 
 [[noreturn]] void VkContext::StopOnGpuError(const char* operation, VkResult error) {
     platform::Log("gpu: %s failed (%d), cannot safely release GPU resources", operation, static_cast<int>(error));
+#ifndef MARIACHII_PUBLIC_BUILD
+    platform::mcrash::SignalFaultContext sctx{};
+    sctx.fault_kind = (error == VK_TIMEOUT) ? platform::mcrash::FaultKind::GpuHang
+                                            : platform::mcrash::FaultKind::FatalAbort;
+    sctx.signal_num = SIGABRT;
+    sctx.is_jit = false;
+    sctx.host_rip = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    sctx.host_rbp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    sctx.esr_or_reason = static_cast<uint64_t>(static_cast<int32_t>(error));
+    (void)platform::mcrash::CaptureSignalFault(sctx);
+#endif
 #ifndef MARIACHII_HOST_BUILD
     catchReturnFromMain(1);
 #endif
@@ -50,12 +63,27 @@ void VkContext::BeginOneShot(VkCommandPool pool, VkCommandBuffer cb) const {
     if (result != VK_SUCCESS) StopOnGpuError("begin one-shot command buffer", result);
 }
 
-void VkContext::WaitSubmitted(PFN_vkWaitForFences wait, VkDevice dev, VkFence fence) {
+void VkContext::WaitSubmitted(PFN_vkWaitForFences wait, VkDevice dev, VkFence fence, const char* tag) {
+    // PS5 RADV declares a GPU hang at 10 s and returns VK_TIMEOUT rather than
+    // VK_ERROR_DEVICE_LOST. Escalate after 15 s (3 consecutive 5 s timeouts) so a
+    // hung GPU captures a full .mcrash + crash-time log tail and exits cleanly
+    // instead of wedging forever until the OS kills the process as an empty exit.
+    constexpr uint32_t kFatalHangTimeoutSec = 15u;
+    uint32_t waited_s = 0u;
     for (;;) {
         const VkResult result = wait(dev, 1u, &fence, VK_TRUE, 5'000'000'000ull);
         if (result == VK_SUCCESS) return;
         if (result != VK_TIMEOUT) StopOnGpuError("WaitForFences", result);
-        platform::Log("gpu: fence still pending after 5 s, retaining ownership");
+        waited_s += 5u;
+        platform::Log("gpu: fence still pending after %u s (tag=%s fence=0x%llx), retaining ownership",
+                      waited_s, tag ? tag : "fence",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fence)));
+        if (waited_s >= kFatalHangTimeoutSec) {
+            platform::Log("gpu: fatal GPU hang timeout after %u s (tag=%s fence=0x%llx)",
+                          waited_s, tag ? tag : "fence",
+                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(fence)));
+            StopOnGpuError("WaitForFences GPU hang timeout", VK_TIMEOUT);
+        }
     }
 }
 
@@ -140,6 +168,11 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     bool inst_surf_maint1 = false;
 #if !defined(MARIACHII_PUBLIC_BUILD) && !defined(MARIACHII_HOST_BUILD)
     bool inst_debug_report = false;
+#endif
+#ifdef MARIACHII_HOST_BUILD
+    if (enable_wsi_swapchain && host_surface_extensions) {
+        inst_exts.assign(host_surface_extensions, host_surface_extensions + host_surface_extension_count);
+    } else
 #endif
     if (enable_wsi_swapchain) {
         inst_exts.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
@@ -308,10 +341,13 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     bool ext_coop_mat = false;
     bool ext_max_reconv = false;
     bool ext_xfb = false;
+    bool ext_provoking_vertex = false;
+    bool ext_frag_bary = false;
     bool ext_swap_maint1 = false;
     bool ext_eds3 = false;
     bool ext_gpl = false;
     bool ext_pipe_lib = false;
+    bool ext_img_atom64 = false;
     if (pfnEnumDevExts) {
         uint32_t ec = 0;
         pfnEnumDevExts(physical_device, nullptr, &ec, nullptr);
@@ -337,6 +373,12 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
                     ext_max_reconv = true;
                 } else if (std::strcmp(e.extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) == 0) {
                     ext_xfb = true;
+                } else if (std::strcmp(e.extensionName, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME) == 0) {
+                    ext_provoking_vertex = true;
+#ifdef VK_KHR_fragment_shader_barycentric
+                } else if (std::strcmp(e.extensionName, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0) {
+                    ext_frag_bary = true;
+#endif
                 } else if (std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0) {
                     ext_swap_maint1 = true;
                 } else if (std::strcmp(e.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0) {
@@ -345,6 +387,10 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
                     ext_gpl = true;
                 } else if (std::strcmp(e.extensionName, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) == 0) {
                     ext_pipe_lib = true;
+#ifdef VK_EXT_shader_image_atomic_int64
+                } else if (std::strcmp(e.extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) == 0) {
+                    ext_img_atom64 = true;
+#endif
                 }
             }
         }
@@ -367,6 +413,16 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     avail_swap_maint1.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT avail_xfb{};
     avail_xfb.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+    VkPhysicalDeviceProvokingVertexFeaturesEXT avail_pv{};
+    avail_pv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+#ifdef VK_KHR_fragment_shader_barycentric
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR avail_frag_bary{};
+    avail_frag_bary.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT avail_img_atom64{};
+    avail_img_atom64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+#endif
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR avail_max_reconv{};
     avail_max_reconv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR avail_coop_mat{};
@@ -391,6 +447,13 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
         avail_tail = &avail_swap_maint1;
     }
     if (ext_xfb) { avail_xfb.pNext = avail_tail; avail_tail = &avail_xfb; }
+    if (ext_provoking_vertex) { avail_pv.pNext = avail_tail; avail_tail = &avail_pv; }
+#ifdef VK_KHR_fragment_shader_barycentric
+    if (ext_frag_bary) { avail_frag_bary.pNext = avail_tail; avail_tail = &avail_frag_bary; }
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    if (ext_img_atom64) { avail_img_atom64.pNext = avail_tail; avail_tail = &avail_img_atom64; }
+#endif
     if (ext_max_reconv) { avail_max_reconv.pNext = avail_tail; avail_tail = &avail_max_reconv; }
     if (ext_coop_mat) { avail_coop_mat.pNext = avail_tail; avail_tail = &avail_coop_mat; }
     if (ext_vi_dyn) { avail_vi_dyn.pNext = avail_tail; avail_tail = &avail_vi_dyn; }
@@ -473,6 +536,32 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     const bool enable_vi_dyn = ext_vi_dyn && avail_vi_dyn.vertexInputDynamicState;
     const bool enable_vi_div = ext_vi_div && (avail_vi_div.vertexAttributeInstanceRateDivisor == VK_TRUE);
     const bool enable_xfb = ext_xfb && (avail_xfb.transformFeedback == VK_TRUE);
+    const bool enable_provoking_vertex = ext_provoking_vertex && (avail_pv.provokingVertexLast == VK_TRUE);
+#ifdef VK_KHR_fragment_shader_barycentric
+    const bool enable_frag_bary = ext_frag_bary && (avail_frag_bary.fragmentShaderBarycentric == VK_TRUE);
+#else
+    (void)ext_frag_bary;
+    const bool enable_frag_bary = false;
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    bool enable_img_atom64 = ext_img_atom64 && (avail_img_atom64.shaderImageInt64Atomics == VK_TRUE);
+    if (enable_img_atom64) {
+        auto pfnGetFmtProps = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+            load_inst(instance, "vkGetPhysicalDeviceFormatProperties"));
+        if (pfnGetFmtProps != nullptr) {
+            VkFormatProperties fp64{};
+            pfnGetFmtProps(physical_device, VK_FORMAT_R64_UINT, &fp64);
+            if ((fp64.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) == 0u) {
+                enable_img_atom64 = false;
+            }
+        }
+    }
+    has_image_atomic_int64 = enable_img_atom64;
+#else
+    (void)ext_img_atom64;
+    const bool enable_img_atom64 = false;
+    has_image_atomic_int64 = false;
+#endif
     const bool enable_swap_maint1 = enable_wsi_swapchain && inst_surf_maint1 && ext_swap_maint1 &&
                                     (avail_swap_maint1.swapchainMaintenance1 == VK_TRUE);
     const bool enable_eds3 = ext_eds3 &&
@@ -510,6 +599,21 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     xfb_feat.transformFeedback = VK_TRUE;
     xfb_feat.geometryStreams = avail_xfb.geometryStreams;
 
+    VkPhysicalDeviceProvokingVertexFeaturesEXT pv_feat{};
+    pv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+    pv_feat.provokingVertexLast = VK_TRUE;
+    pv_feat.transformFeedbackPreservesProvokingVertex = avail_pv.transformFeedbackPreservesProvokingVertex;
+#ifdef VK_KHR_fragment_shader_barycentric
+    VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR frag_bary_feat{};
+    frag_bary_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR;
+    frag_bary_feat.fragmentShaderBarycentric = VK_TRUE;
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT img_atom64_feat{};
+    img_atom64_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+    img_atom64_feat.shaderImageInt64Atomics = VK_TRUE;
+#endif
+
     VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR max_reconv_feat{};
     max_reconv_feat.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR;
     max_reconv_feat.shaderMaximalReconvergence = VK_TRUE;
@@ -539,6 +643,13 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     if (enable_gpl) { gpl_feat.pNext = feat_tail; feat_tail = &gpl_feat; }
     if (enable_swap_maint1) { swap_maint1_feat.pNext = feat_tail; feat_tail = &swap_maint1_feat; }
     if (enable_xfb) { xfb_feat.pNext = feat_tail; feat_tail = &xfb_feat; }
+    if (enable_provoking_vertex) { pv_feat.pNext = feat_tail; feat_tail = &pv_feat; }
+#ifdef VK_KHR_fragment_shader_barycentric
+    if (enable_frag_bary) { frag_bary_feat.pNext = feat_tail; feat_tail = &frag_bary_feat; }
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    if (enable_img_atom64) { img_atom64_feat.pNext = feat_tail; feat_tail = &img_atom64_feat; }
+#endif
     if (enable_max_reconv) { max_reconv_feat.pNext = feat_tail; feat_tail = &max_reconv_feat; }
     if (enable_coop_mat) { coop_mat_feat.pNext = feat_tail; feat_tail = &coop_mat_feat; }
     if (enable_vi_dyn) { vi_dyn_feat.pNext = feat_tail; feat_tail = &vi_dyn_feat; }
@@ -556,6 +667,7 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     vk13_feat.maintenance4 = avail_vk13.maintenance4;
     vk13_feat.subgroupSizeControl = avail_vk13.subgroupSizeControl;
     vk13_feat.computeFullSubgroups = avail_vk13.computeFullSubgroups;
+    vk13_feat.pipelineCreationCacheControl = avail_vk13.pipelineCreationCacheControl;
     has_subgroup_size_control = (avail_vk13.subgroupSizeControl == VK_TRUE) &&
                                 (vk13_props.minSubgroupSize <= 32u) &&
                                 (vk13_props.maxSubgroupSize >= 32u);
@@ -629,6 +741,13 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     if (enable_coop_mat) dev_exts.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (enable_max_reconv) dev_exts.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
     if (enable_xfb) dev_exts.push_back(VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+    if (enable_provoking_vertex) dev_exts.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+#ifdef VK_KHR_fragment_shader_barycentric
+    if (enable_frag_bary) dev_exts.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    if (enable_img_atom64) dev_exts.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+#endif
     if (enable_eds3) dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     if (enable_gpl) {
         dev_exts.push_back(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
@@ -789,6 +908,7 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
                           CmdSetDepthCompareOp != nullptr && CmdSetDepthBiasEnable != nullptr &&
                           CmdSetStencilTestEnable != nullptr && CmdSetStencilOp != nullptr &&
                           CmdSetPrimitiveTopology != nullptr && CmdSetPrimitiveRestartEnable != nullptr);
+    has_pipeline_creation_cache_control = (vk13_feat.pipelineCreationCacheControl == VK_TRUE);
     if (enable_eds3) {
         LOAD_DEV(CmdSetColorBlendEnableEXT);
         LOAD_DEV(CmdSetColorBlendEquationEXT);
@@ -840,6 +960,8 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     LOAD_DEV(CmdEndTransformFeedbackEXT);
     has_transform_feedback = (enable_xfb && CmdBindTransformFeedbackBuffersEXT != nullptr &&
                               CmdBeginTransformFeedbackEXT != nullptr && CmdEndTransformFeedbackEXT != nullptr);
+    has_provoking_vertex_last = enable_provoking_vertex;
+    has_fragment_shader_barycentric = enable_frag_bary;
     LOAD_DEV(CmdPushConstants);
     LOAD_DEV(CmdDraw);
     LOAD_DEV(CmdDrawIndirect);
@@ -868,6 +990,7 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
     LOAD_DEV(CmdCopyImageToBuffer);
     LOAD_DEV(CmdCopyImage);
     LOAD_DEV(CmdBlitImage);
+    LOAD_DEV(CmdResolveImage);
     LOAD_DEV(CmdClearColorImage);
     LOAD_DEV(CmdClearDepthStencilImage);
     LOAD_DEV(CmdClearAttachments);
@@ -905,6 +1028,9 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
                              CmdSetDescriptorBufferOffsetsEXT != nullptr);
     has_dynamic_rendering = (CmdBeginRendering != nullptr && CmdEndRendering != nullptr);
 
+#ifdef MARIACHII_HOST_BUILD
+    if (!host_surface_extensions)
+#endif
     if (enable_wsi_swapchain) {
         auto pfnDispProps = reinterpret_cast<PFN_vkGetPhysicalDeviceDisplayPropertiesKHR>(
             load_inst(instance, "vkGetPhysicalDeviceDisplayPropertiesKHR"));
@@ -950,9 +1076,7 @@ bool VkContext::Init(bool enable_wsi_swapchain) {
             }
             if (best) chosen = best;
 #ifndef MARIACHII_HOST_BUILD
-            // The driver lists 119.88 Hz modes only while the output runs at 119.88 Hz, and then flips on every
-            // vblank whatever mode the swapchain uses: default to holding two vblanks (60 Hz) for Frontend and
-            // native 60 FPS gameplay, and switch dynamically to rate=0 (119.88 Hz) when Adaptive FrameGen targets >60 FPS.
+            // Hold each native frame for two vblanks on a 119.88 Hz output.
             bool fast_output = false;
             uint32_t max_hz = chosen ? chosen->parameters.refreshRate : 60000u;
             for (const auto& m : mlist) {
@@ -1148,7 +1272,7 @@ bool VkContext::SetHighRefreshOutput(bool enable) {
         high_refresh_output_active = want;
         platform::UpdateFlipDivisor(want ? 1u : 2u);
         platform::Log("vk_wsi: output flip rate -> %d (%s)",
-                      rate, want ? "119.88 Hz Adaptive FrameGen" : "59.94 Hz Native");
+                      rate, want ? "119.88 Hz" : "59.94 Hz Native");
     } else {
         platform::Log("vk_wsi: WARN wsi_videoout_set_flip_rate(%d) failed (rc=%d)", rate, rc);
     }

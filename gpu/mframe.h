@@ -18,8 +18,11 @@ namespace mariachii::gpu {
 constexpr uint32_t kMframePageLimit = 1u;
 constexpr uint32_t kMframeBufferLimit = 2u;
 constexpr uint32_t kMframeGeometryLimit = 4u;
+constexpr uint32_t kMframeSnapshotReadFailed = 8u;
 constexpr uint32_t kMframeDrawResourcesV2 = 1u << 28; // full 32 vertex attribs / 16 VB streams
 constexpr uint32_t kMframeDeltaFrame = 1u << 26;      // delta frame inside an MSEQ01 multi-frame sequence
+constexpr uint32_t kMframeOpenSourceDriver = 1u << 24; // captured from open-source OunceVK / Mesa NVK driver
+constexpr uint32_t kMframeMidframeSplit = 1u << 23;    // frame started after an in-frame offscreen flush split
 struct MframeHeader {
     char magic[8] = {'M', 'F', 'R', 'A', 'M', 'E', '0', '1'};
     uint32_t version = 2;
@@ -44,6 +47,10 @@ struct MframeHeader {
 };
 
 struct MframePageRecord {
+    // The compressed header may already be on the wire when a snapshot
+    // fails. Such records carry no guest data. The loader reports the flag
+    // above and strips the record before any replay can seed memory with it.
+    static constexpr uint64_t kUnavailable = 1ull << 63;
     uint64_t cpu_va = 0; // 4 KiB aligned guest CPU VA
     // followed by 4096 raw bytes
 };
@@ -63,7 +70,7 @@ struct MframeTail {
 
 // Snapshot inputs are byte offsets in the live pools, independent of device addresses.
 enum MframeStorageFlags : uint32_t {
-    kStorageWritten = 1, kStorageCpuPatch = 2, kStorageProbed = 4,
+    kStorageWritten = 1, kStorageCpuPatch = 2, kStorageProbed = 4, kStorageCpuNoAccess = 8,
 };
 struct MframeBufferInfo {
     uint64_t offset = 0, checksum = 0;
@@ -134,7 +141,8 @@ struct MframeStage1Channel {
     uint32_t root_table_off = 0u;
     uint8_t root_tables_loaded = 0u;
     uint8_t compute_uploaded = 0u;
-    uint8_t pad0_[2]{};
+    uint8_t compute_positions_bound = 0u; // 0=legacy (mirror compute_uploaded), 1=false, 2=true
+    uint8_t pad0_[1]{};
     uint32_t subch_class[8]{};
     uint64_t zeta_va = 0ull;
     uint64_t tic_pool_va = 0ull;
@@ -168,6 +176,19 @@ struct MframeStage1Sem {
     uint8_t pad_[3]{};
 };
 
+// Address-keyed scheduler state. Descriptors themselves live in guest memory.
+struct MframeStage1Qmd {
+    uint64_t addr = 0;
+    int32_t deps = 0;
+    int32_t deferred = 0;
+    uint8_t loaded = 0;
+    uint8_t scheduled = 0;
+    uint8_t completed = 0;
+    uint8_t waited_on_dep = 0;
+    uint32_t reserved = 0;
+};
+static_assert(sizeof(MframeStage1Qmd) == 24);
+
 struct MframeStage1Msaa {
     uint64_t va = 0ull;
     uint8_t log2_x = 0u;
@@ -181,7 +202,14 @@ struct MframeStage1RecentRt {
 };
 
 struct MframeStage1Snapshot {
-    uint32_t version = 1u;
+    static constexpr uint32_t kVersion = 2;
+    static constexpr uint32_t kMaxChannels = 16;
+    static constexpr uint32_t kMaxMsaaSlots = 64;
+    static constexpr uint32_t kMaxRecentRtSlots = 64;
+    static constexpr uint32_t kMaxMmeWords = 65536;
+    static constexpr uint32_t kMaxSemEntries = 65536;
+    static constexpr uint32_t kMaxQmdEntries = 1u << 20;
+    uint32_t version = kVersion;
     uint32_t cur_channel = 0u;
     uint8_t seen_maxwell_class = 0u;
     uint8_t seen_ampere_class = 0u;
@@ -192,9 +220,12 @@ struct MframeStage1Snapshot {
     std::vector<uint32_t> compute_mme_code_ram;
     std::vector<MframeStage1Channel> channels;
     std::vector<MframeStage1Sem> sem_entries;
+    std::vector<MframeStage1Qmd> qmd_entries;
     std::vector<MframeStage1Msaa> msaa_surfaces;
     std::vector<MframeStage1RecentRt> recent_rts;
 };
+
+bool ValidateStage1Snapshot(const MframeStage1Snapshot& snapshot);
 
 struct MframeRawPushbuf {
     int32_t channel_id = 0;
@@ -247,6 +278,8 @@ struct MframeCaptureInput {
     };
     bool extended = false;
     bool is_delta_frame = false;
+    bool open_source_driver = false;
+    bool had_midframe_flush = false;
     const class CaptureReads* reads = nullptr;
     const std::vector<uint64_t>* extra_pages = nullptr;
     std::unordered_map<uint64_t, uint64_t>* delta_page_hashes = nullptr;
@@ -259,6 +292,7 @@ struct MframeCaptureInput {
     std::vector<std::pair<uint64_t, uint64_t>> texture_ranges;
     const std::vector<uint8_t>* inline_data = nullptr;
     OccQueryFrame occ{};
+    // Null result denotes missing coverage, never a readable zero-filled range.
     const uint8_t* (*read_guest)(const uint8_t*, size_t, uint8_t*, void*) = nullptr;
     uint64_t frame_num = 0;
     uint64_t present_rt_va = 0;
@@ -317,6 +351,8 @@ struct MframeData {
     MframeTicTscSnapshots tic_tsc_snaps;
     MframeStage1Data stage1;
     bool is_delta_frame = false;
+    bool open_source_driver = false;
+    bool had_midframe_flush = false;
     uint64_t capture_ns = 0;
     double decompress_ms = 0;
 };

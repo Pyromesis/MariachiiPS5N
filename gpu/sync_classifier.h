@@ -151,10 +151,13 @@ inline SemClassifyResult ClassifySemaphore(const SemClassifyInput& in,
             ord.RecordDeferred(in.cpu_va, in.long_report, in.mirror_va);
             return {true, SyncVerdict::DeferDma};
         }
-        // Note: On presented frames (!slot_has_dma_rb) in sync_mode >= 1, hardware occlusion
-        // queries drain asynchronously on prev_slot (multi-frame pipelined NVN culling) so
-        // Frame N+1 CPU overlaps Frame N GPU. Synchronous mid-frame flushes set slot_has_dma_rb=true
-        // and still defer above via DeferDma; sync_mode == 0 keeps conservative DeferOccQuery below.
+        // Hardware occlusion query results written on this producer chain must land in guest RAM
+        // (via mid-frame EmitOccQueryResultsCopy + cpu_rb_event_ or prev_slot drain) before the
+        // completion semaphore releases, preventing 60 Hz alternating foliage/visibility pop-in.
+        if (in.sync_mode <= 1u && (in.producer_mask & kProdOccQuery) != 0u) {
+            ord.RecordDeferred(in.cpu_va, in.long_report, in.mirror_va);
+            return {true, SyncVerdict::DeferOccQuery};
+        }
         const bool has_cpu_ssbo_prod = (in.producer_mask & kProdCpuReadSsbo) != 0u;
         if (!allow_passive_ssbo_release) {
             if (has_cpu_ssbo_prod) {

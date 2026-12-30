@@ -12,12 +12,19 @@ import sys
 import tempfile
 import threading
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 if TOOLS_DIR not in sys.path:
     sys.path.insert(0, TOOLS_DIR)
 
 import shader_corpus  # noqa: E402
+
+
+def setUpModule():
+    tmp = unittest.enterModuleContext(tempfile.TemporaryDirectory())
+    unittest.enterModuleContext(patch.object(shader_corpus.ps5_lock, "LOCK_PATH", Path(tmp) / "ps5.lock"))
 
 
 MOCK_SWEEP_SCRIPT = r"""#!/usr/bin/env python3

@@ -61,6 +61,12 @@ constexpr int32_t kOffDmaFifoLen = static_cast<int32_t>(offsetof(Mme64JitCtx, dm
 constexpr int32_t kOffShadowModePlus1 = static_cast<int32_t>(offsetof(Mme64JitCtx, shadow_ram_mode_plus1));
 constexpr int32_t kOffCbFastRem = static_cast<int32_t>(offsetof(Mme64JitCtx, cb_fast_rem));
 constexpr int32_t kOffCbFastPtr = static_cast<int32_t>(offsetof(Mme64JitCtx, cb_fast_ptr));
+constexpr int32_t kOffCurInstanceIdx = static_cast<int32_t>(offsetof(Mme64JitCtx, cur_instance_idx));
+constexpr int32_t kOffCurDrawSubsequent = static_cast<int32_t>(offsetof(Mme64JitCtx, cur_draw_subsequent));
+constexpr int32_t kOffSubseqFoldPtr = static_cast<int32_t>(offsetof(Mme64JitCtx, subseq_fold_ptr));
+constexpr int32_t kOffSubseqFoldVcnt = static_cast<int32_t>(offsetof(Mme64JitCtx, subseq_fold_vcnt));
+constexpr int32_t kOffSubseqFoldIndexed = static_cast<int32_t>(offsetof(Mme64JitCtx, subseq_fold_indexed));
+constexpr int32_t kOffShortFifoPad = static_cast<int32_t>(offsetof(Mme64JitCtx, short_fifo_pad));
 
 } // namespace
 
@@ -92,6 +98,7 @@ void Mme64Jit::Shutdown() {
 }
 
 void Mme64Jit::Reset() {
+    mem_.ResetAndDecommitAfterFirstChunk(0u);
     std::memset(fast_slots_, 0, sizeof(fast_slots_));
     std::memset(slots_, 0, sizeof(slots_));
     std::memset(shadow_fast_slots_, 0, sizeof(shadow_fast_slots_));
@@ -136,7 +143,7 @@ Mme64Jit::FastSlot Mme64Jit::CompileShadowSlot(uint32_t slot, const Mme64Interpr
     Mme64JitFn fn = CompileSlotInternal(slot, code, code_size, start_pc, /*shadow_mode=*/true,
                                         nullptr, &cf_mask, &uses_dma_fifo, &had_const_reg_write);
     shadow_slots_[slot] = fn;
-    shadow_fast_slots_[slot] = {uses_dma_fifo ? nullptr : fn, cf_mask};
+    shadow_fast_slots_[slot] = {fn, uses_dma_fifo ? kCfDmaFifo : 0u};
     return shadow_fast_slots_[slot];
 }
 
@@ -374,13 +381,23 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
             for (const uint32_t op : insn.op) redirected |= op >= 23 && op <= 29;
         }
     }
-    const bool can_inline_pure = !shadow_mode && !may_emit_049;
+    bool can_inline_pure = !shadow_mode && !may_emit_049;
+    bool can_elide_dead_pure = can_inline_pure && (shadow_saved_ == nullptr);
     const bool linear = !has_cf && fixed_inputs && !uses_predicate && count <= mme::LinearPlan::kSteps;
     mme::LinearPlan plan;
     mme::FlowPlan flow;
     if (linear) {
         plan.Build(code + start_pc, count, uses_carry, fast_action_ ? fast_reg_count_ : 0u,
-                   fast_action_, can_inline_pure, enable_cb_fast_fns_, shadow_mode);
+                   fast_action_, can_inline_pure, enable_cb_fast_fns_, shadow_mode, fast_dirty_,
+                   can_elide_dead_pure, inline_m3d_draw_begin_);
+        if (!shadow_mode && may_emit_049 && !plan.may_emit_049_special) {
+            may_emit_049 = false;
+            can_inline_pure = true;
+            can_elide_dead_pure = (shadow_saved_ == nullptr);
+            plan.Build(code + start_pc, count, uses_carry, fast_action_ ? fast_reg_count_ : 0u,
+                       fast_action_, can_inline_pure, enable_cb_fast_fns_, shadow_mode, fast_dirty_,
+                       can_elide_dead_pure, inline_m3d_draw_begin_);
+        }
         uses_params = plan.uses_params;
     } else {
         flow.Build(code + start_pc, count, uses_carry);
@@ -401,48 +418,108 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
     // One size check for the full static input prefix. The uncommon short
     // path pads only the words consumed by this program.
     const bool guard_fifo = required != 0;
-    const unsigned frame_bytes = plan.stack_bytes + required * 4u;
+    const bool pad_in_ctx = guard_fifo && required <= 64u;
+    const unsigned frame_bytes = plan.stack_bytes + (pad_in_ctx ? 0u : (required * 4u));
     // Save only the registers the generated function needs. Entry RSP is 8
     // modulo 16, and every call must leave the spill area above the return PC.
     mme::FlowPlan::Bindings pins;
     if (!linear) {
         pins.Count(flow, code + start_pc, count, is_target, fast_action_,
                    fast_action_ ? fast_reg_count_ : 0u, can_inline_pure,
-                   enable_cb_fast_fns_, shadow_mode);
+                   enable_cb_fast_fns_, shadow_mode, inline_m3d_draw_begin_);
     }
     const bool cursor = linear ? !plan.static_methods :
-        uses_predicate || !flow.StaticMethods(code + start_pc, count, is_target, fast_action_ ? fast_reg_count_ : 0u);
+        !flow.StaticMethods(code + start_pc, count, is_target, fast_action_ ? fast_reg_count_ : 0u);
     if (!linear) pins.BindTemporaries();
-    const bool save12 = cursor || plan.saves12 || (!linear && pins.Bind(R12));
-    const bool save13 = cursor || plan.saves13 || (!linear && pins.Bind(R13));
-    const bool save14 = !fixed_inputs || uses_params || (!linear && pins.Bind(R14));
-    const bool save15 = uses_predicate || (!linear && pins.Bind(R15));
-    const unsigned saves = 2 + save12 + save13 + save14 + save15;
+    bool r11_used_linear = false;
+    bool has_fast_call_linear = false;
+    bool uses_fast_regs_linear = false;
+    if (linear) {
+        const unsigned end_ev = count * mme::LinearPlan::kEvents;
+        for (unsigned n = 1; n <= end_ev; ++n) {
+            if (plan.events[n].last && plan.events[n].reg == R11) {
+                r11_used_linear = true;
+            }
+            if (plan.events[n].call) {
+                has_fast_call_linear = true;
+            }
+        }
+        uint32_t sim_m = 0u, sim_inc = 0u;
+        bool sim_known = true;
+        for (uint32_t st = 0; st < count && !has_fast_call_linear; ++st) {
+            const auto& si = code[start_pc + st];
+            const auto* sn = &plan.events[mme::LinearPlan::Index(st, 0)];
+            for (uint32_t o = 0; o < 2u; ++o) {
+                if (si.out_method[o] != 0u) {
+                    sim_known = !sn[4 + o].x.id;
+                    sim_m = sn[4 + o].x.bits & 0xFFFu;
+                    sim_inc = (sn[4 + o].x.bits >> 12) & 0xFu;
+                }
+                if (si.out_emit[o] != 0u) {
+                    if (!sn[4 + o].elided) {
+                        uses_fast_regs_linear = true;
+                        if (!sim_known || fast_action_ == nullptr || sim_m >= fast_reg_count_) {
+                            has_fast_call_linear = true;
+                        } else if ((fast_action_[sim_m] & 1u) == 0u) {
+                            if (sim_m >= 0x80u && (shadow_mode || may_emit_049)) {
+                                has_fast_call_linear = true;
+                            }
+                        } else if (!(enable_cb_fast_fns_ && !shadow_mode &&
+                                     (sim_m == 0x5F8u || sim_m == 0x35Eu || sim_m == 0x09Au ||
+                                      sim_m == 0x09Cu || sim_m == 0x65Cu ||
+                                      (inline_m3d_draw_begin_ && sim_m == 0x586u)))) {
+                            has_fast_call_linear = true;
+                        }
+                    }
+                    sim_m = (sim_m + sim_inc) & 0xFFFu;
+                }
+            }
+        }
+    }
+    const bool leaf_mode = linear && !uses_dma_fifo && !uses_carry && !uses_predicate && !cursor &&
+                           !plan.saves12 && !plan.saves13 && plan.stack_bytes == 0u &&
+                           (!guard_fifo || pad_in_ctx) && !has_fast_call_linear && !r11_used_linear;
+    const Reg ctx_reg = leaf_mode ? RDI : RBP;
+    const Reg params_reg = leaf_mode ? RSI : R14;
+    const Reg fast_regs_reg = leaf_mode ? R11 : RBX;
+    const Reg emit_val_reg = leaf_mode ? RCX : RSI;
+
+    const bool save12 = !leaf_mode && (cursor || plan.saves12 || (!linear && pins.Bind(R12)));
+    const bool save13 = !leaf_mode && (cursor || plan.saves13 || (!linear && pins.Bind(R13)));
+    const bool save14 = !leaf_mode && (!fixed_inputs || uses_params || (!linear && pins.Bind(R14)));
+    const bool save15 = !leaf_mode && (uses_predicate || (!linear && pins.Bind(R15)));
+    const unsigned saves = leaf_mode ? 0u : (2u + save12 + save13 + save14 + save15);
     const unsigned pad = (saves & 1u) ? 0u : 8u;
-    const unsigned stack = frame_bytes + ((pad - frame_bytes) & 15u);
-    e.Push(RBP);
-    e.Push(RBX);
-    if (save12) e.Push(R12);
-    if (save13) e.Push(R13);
-    if (save14) e.Push(R14);
-    if (save15) e.Push(R15);
-    if (stack) e.SubImm32(RSP, stack, true);
-    e.Mov(RBP, RDI, true);
-    e.Load64(RBX, RBP, kOffFastRegs);
-    if (cursor) {
-        e.Xor(R12, R12, false);
-        e.Xor(R13, R13, false);
+    const unsigned stack = leaf_mode ? 0u : (frame_bytes + ((pad - frame_bytes) & 15u));
+    if (!leaf_mode) {
+        e.Push(RBP);
+        e.Push(RBX);
+        if (save12) e.Push(R12);
+        if (save13) e.Push(R13);
+        if (save14) e.Push(R14);
+        if (save15) e.Push(R15);
+        if (stack) e.SubImm32(RSP, stack, true);
+        e.Mov(RBP, RDI, true);
+        e.Load64(RBX, RBP, kOffFastRegs);
+        if (cursor) {
+            e.Xor(R12, R12, false);
+            e.Xor(R13, R13, false);
+        }
     }
     int32_t next_input = 0;
     size_t short_jump = 0, fifo_ready = 0;
     if (guard_fifo) {
-        e.Load64(R14, RBP, kOffParams);
-        e.Load64(RAX, RBP, kOffParamCount);
-        e.CmpImm32(RAX, required, true);
+        if (!leaf_mode) e.Mov(R14, RSI, true);
+        e.CmpImm32(RDX, required, true);
         short_jump = e.JccRel32Placeholder(CC_B);
         fifo_ready = e.Size();
     } else if (!fixed_inputs) {
+        e.Store64(RBP, kOffParams, RSI);
+        e.Store64(RBP, kOffParamCount, RDX);
         e.Xor(R14, R14, false);
+    }
+    if (leaf_mode && uses_fast_regs_linear) {
+        e.Load64(R11, RDI, kOffFastRegs);
     }
     if (uses_carry) {
         e.Xor(RAX, RAX, false);
@@ -521,12 +598,39 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
 
     uint32_t cf_mask = 0u;
     uint32_t pending_dirty_mask = 0u;
-    bool used_cb_fast = false;
+    bool pending_cb_rem_wipe = false;
     auto flush_pending_dirty = [&]() {
         if (pending_dirty_mask != 0u) {
-            e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+            e.OrMemImm32(ctx_reg, kOffStateDirtyMask, pending_dirty_mask);
             pending_dirty_mask = 0u;
         }
+        if (pending_cb_rem_wipe) {
+            e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
+            pending_cb_rem_wipe = false;
+        }
+    };
+    struct DynMethodRange {
+        uint16_t lo = 0;
+        uint16_t stride = 0;
+        uint16_t count = 0;
+        bool valid = false;
+    };
+    DynMethodRange known_dyn_range{};
+    uint32_t reg_const_val[24]{};
+    bool reg_const_valid[24]{};
+    uint32_t reg_known_mask[24]{};
+    uint32_t reg_known_bits[24]{};
+    DynMethodRange reg_dyn_range[24]{};
+    uint32_t known_method_km = 0u;
+    uint32_t known_method_kb = 0u;
+    bool known_method_has_km = false;
+    auto clear_const_tracking = [&]() {
+        known_dyn_range.valid = false;
+        known_method_has_km = false;
+        std::memset(reg_const_valid, 0, sizeof(reg_const_valid));
+        std::memset(reg_known_mask, 0, sizeof(reg_known_mask));
+        std::memset(reg_known_bits, 0, sizeof(reg_known_bits));
+        for (auto& rr : reg_dyn_range) rr.valid = false;
     };
     // Track compile-time constant (method, inc) per basic block (even in macros with control flow!)
     int32_t known_method = 0;
@@ -543,11 +647,12 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
             (inc0 != 1u && inc0 != 2u && inc0 != 4u && inc0 != 8u)) {
             return;
         }
-        if ((fast_action_[m0] & 1u) != 0u) return;
+        if ((fast_action_[m0] & 1u) != 0u || (m0 >= 0x8E0u && m0 <= 0x8E3u)) return;
         const uint32_t d0 = (fast_dirty_ != nullptr) ? fast_dirty_[m0] : 0u;
         uint32_t end_m = m0;
         while (end_m < fast_reg_count_ && end_m < 0x1000u &&
                (fast_action_[end_m] & 1u) == 0u &&
+               !(end_m >= 0x8E0u && end_m <= 0x8E3u) &&
                (fast_dirty_ == nullptr || fast_dirty_[end_m] == d0)) {
             end_m += inc0;
         }
@@ -593,6 +698,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
         if (is_target[step]) {
             flush_pending_dirty();
             materialize_known();
+            clear_const_tracking();
         }
         step_off[step] = e.Size();
         const auto& insn = code[start_pc + step];
@@ -620,11 +726,17 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
             // A single unpredicated branch (including STOP off==-4096) with no output or pending END
             // can branch directly. Preserve the step budget on back edges.
             const auto& lane = flow.steps[step];
+            const bool br0 = (lane.execute & 1u) != 0u && insn.op[0] >= 24u && insn.op[0] <= 29u;
+            const bool br1 = (lane.execute & 2u) != 0u && insn.op[1] >= 24u && insn.op[1] <= 29u;
+            auto other_alu_inert = [&](uint32_t o) -> bool {
+                if ((lane.execute & (1u << o)) == 0u) return true;
+                return !uses_carry && insn.dst[o] >= 24u && insn.op[o] < 22u && insn.op[o] != 7u;
+            };
             direct_branch = step_has_branch && !step_has_loop && !may_end[step] &&
                 !lane.loop_back && !insn.end && !lane.write &&
                 insn.mask_true == 15 && insn.mask_false == 15 &&
                 !insn.out_method[0] && !insn.out_method[1] && !insn.out_emit[0] && !insn.out_emit[1] &&
-                (lane.execute == 1 || lane.execute == 2);
+                ((br0 && !br1 && other_alu_inert(1u)) || (br1 && !br0 && other_alu_inert(0u)));
             if (direct_branch) {
                 flush_pending_dirty();
                 materialize_known();
@@ -655,12 +767,14 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     else if (msel == 10) m0_est = static_cast<int32_t>(((insn.imm[0] << 16) | insn.imm[1]) & 0xFFFu);
                     else m0_est = -1;
                 }
+                const bool out0_pred = ((insn.mask_true & insn.mask_false) & 4u) == 0u;
                 const bool pure_inline0 =
-                    !is_predicated && m0_est >= 0 && fast_action_ != nullptr &&
+                    !out0_pred && m0_est >= 0 && fast_action_ != nullptr &&
                     static_cast<uint32_t>(m0_est) < fast_reg_count_ &&
                     ((((fast_action_[m0_est] & 1u) == 0u) && !(m0_est >= 0x80 && (shadow_mode || may_emit_049))) ||
                      (enable_cb_fast_fns_ &&
-                      (m0_est == 0x5F8 || m0_est == 0x35E || m0_est == 0x09A || m0_est == 0x09C || m0_est == 0x65C)));
+                      (m0_est == 0x5F8 || m0_est == 0x35E || m0_est == 0x09A || m0_est == 0x09C || m0_est == 0x65C ||
+                       (inline_m3d_draw_begin_ && !shadow_mode && m0_est == 0x586))));
                 out0_may_call = !pure_inline0;
             }
         }
@@ -699,10 +813,10 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 e.PatchRel32(j_done, e.Size());
             } else if (guard_fifo) {
                 if (linear && nodes[l].reg != RSP) {
-                    e.Load32(nodes[l].reg, R14, next_input++ * 4);
+                    e.Load32(nodes[l].reg, params_reg, next_input++ * 4);
                     continue;
                 }
-                e.Load32(RAX, R14, next_input++ * 4);
+                e.Load32(RAX, params_reg, next_input++ * 4);
             } else {
                 // if (R14 < ctx->param_count) { EAX = ctx->params[R14++]; } else { EAX = 0; }
                 e.Xor(RAX, RAX, false);
@@ -730,11 +844,171 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
 
         // 3. ALU 0 & ALU 1 (VLIW: both ALUs read old registers BEFORE committing dst[0] / dst[1]!)
         bool alu_wrote_dst[2]{false, false};
+        bool alu_const_valid[2]{false, false};
+        uint32_t alu_const_val[2]{0u, 0u};
+        uint32_t alu_known_mask[2]{0u, 0u};
+        uint32_t alu_known_bits[2]{0u, 0u};
+        DynMethodRange alu_dyn_range[2]{};
+        auto resolve_src_const = [&](uint32_t sel, uint32_t a_idx, uint32_t* out_v) -> bool {
+            if (sel == 24u) { *out_v = 0u; return true; }
+            if (sel == 25u) { *out_v = static_cast<uint32_t>(SignExtend16(insn.imm[a_idx])); return true; }
+            if (sel == 26u) { *out_v = static_cast<uint32_t>(SignExtend16(insn.imm[1u - a_idx])); return true; }
+            if (sel == 27u) { *out_v = (insn.imm[0] << 16) | insn.imm[1]; return true; }
+            if (sel < 24u && reg_const_valid[sel]) { *out_v = reg_const_val[sel]; return true; }
+            return false;
+        };
+        auto resolve_src_known = [&](uint32_t sel, uint32_t a_idx, uint32_t* out_km, uint32_t* out_kb) {
+            if (sel == 24u) { *out_km = ~0u; *out_kb = 0u; return; }
+            if (sel == 25u) { *out_km = ~0u; *out_kb = static_cast<uint32_t>(SignExtend16(insn.imm[a_idx])); return; }
+            if (sel == 26u) { *out_km = ~0u; *out_kb = static_cast<uint32_t>(SignExtend16(insn.imm[1u - a_idx])); return; }
+            if (sel == 27u) { *out_km = ~0u; *out_kb = (insn.imm[0] << 16) | insn.imm[1]; return; }
+            if (sel < 24u) {
+                if (reg_const_valid[sel]) { *out_km = ~0u; *out_kb = reg_const_val[sel]; return; }
+                *out_km = reg_known_mask[sel]; *out_kb = reg_known_bits[sel]; return;
+            }
+            *out_km = 0u;
+            *out_kb = 0u;
+        };
+        for (uint32_t a = 0; a < 2; ++a) {
+            if (!linear) {
+                uint32_t kma = 0u, ka = 0u, kmb = 0u, kb = 0u;
+                resolve_src_known(insn.src_a[a], a, &kma, &ka);
+                resolve_src_known(insn.src_b[a], a, &kmb, &kb);
+                uint32_t km = 0u, kbits = 0u;
+                switch (insn.op[a]) {
+                case 0u: // ADD
+                    if (!uses_carry) {
+                        if (kma == ~0u && kmb == ~0u) {
+                            km = ~0u; kbits = ka + kb;
+                        } else if (kma == ~0u && ka == 0u) {
+                            km = kmb; kbits = kb;
+                            if (insn.src_b[a] < 24u && reg_dyn_range[insn.src_b[a]].valid) {
+                                alu_dyn_range[a] = reg_dyn_range[insn.src_b[a]];
+                            }
+                        } else if (kmb == ~0u && kb == 0u) {
+                            km = kma; kbits = ka;
+                            if (insn.src_a[a] < 24u && reg_dyn_range[insn.src_a[a]].valid) {
+                                alu_dyn_range[a] = reg_dyn_range[insn.src_a[a]];
+                            }
+                        } else if (((ka | ~kma) & (kb | ~kmb)) == 0u) {
+                            km = kma & kmb;
+                            kbits = (ka | kb) & km;
+                        }
+                    }
+                    break;
+                case 2u: // SUB
+                    if (!uses_carry) {
+                        if (kma == ~0u && kmb == ~0u) { km = ~0u; kbits = ka - kb; }
+                        else if (kmb == ~0u && kb == 0u) { km = kma; kbits = ka; }
+                    }
+                    break;
+                case 9u: // SLL
+                    if (kmb == ~0u) {
+                        const uint32_t sh = kb & 31u;
+                        km = (sh == 0u) ? kma : ((kma << sh) | ((1u << sh) - 1u));
+                        kbits = (ka << sh) & km;
+                    }
+                    break;
+                case 10u: // SRL
+                    if (kmb == ~0u) {
+                        const uint32_t sh = kb & 31u;
+                        km = (sh == 0u) ? kma : ((kma >> sh) | ~(~0u >> sh));
+                        kbits = (ka >> sh) & km;
+                    }
+                    break;
+                case 12u: // AND
+                    km = (kma & ~ka) | (kmb & ~kb) | (kma & kmb);
+                    kbits = ka & kb & km;
+                    break;
+                case 14u: // OR
+                    km = (kma & ka) | (kmb & kb) | (kma & kmb);
+                    kbits = (ka | kb) & km;
+                    break;
+                case 15u: // XOR
+                    km = kma & kmb;
+                    kbits = (ka ^ kb) & km;
+                    break;
+                case 16u: { // MERGE
+                    const uint32_t src_bit = insn.imm[a] & 31u;
+                    const uint32_t width = (insn.imm[a] >> 5) & 31u;
+                    const uint32_t dst_bit = (insn.imm[a] >> 10) & 63u;
+                    if (dst_bit >= 32u) {
+                        km = ~0u; kbits = 0u;
+                    } else if (width == 0u) {
+                        km = kma; kbits = ka;
+                    } else {
+                        const uint64_t mask64 = (1ull << width) - 1ull;
+                        const uint32_t dmask = static_cast<uint32_t>((mask64 << dst_bit) & 0xFFFFFFFFull);
+                        const uint32_t skm = (src_bit == 0u) ? kmb : ((kmb >> src_bit) | ~(~0u >> src_bit));
+                        const uint32_t skb = kb >> src_bit;
+                        km = (kma & ~dmask) | ((skm << dst_bit) & dmask);
+                        kbits = ((ka & ~dmask) | ((skb << dst_bit) & dmask)) & km;
+                    }
+                    uint32_t base_v = 0u;
+                    if (resolve_src_const(insn.src_a[a], a, &base_v) && width >= 1u && width <= 4u && dst_bit < 12u) {
+                        const uint32_t mask = (1u << width) - 1u;
+                        const uint32_t m_lo = (base_v & 0xFFFu) & ~(mask << dst_bit);
+                        const uint32_t stride = 1u << dst_bit;
+                        const uint32_t cnt = 1u << width;
+                        if (m_lo + (cnt - 1u) * stride < 0x1000u) {
+                            alu_dyn_range[a] = {static_cast<uint16_t>(m_lo), static_cast<uint16_t>(stride),
+                                                static_cast<uint16_t>(cnt), true};
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+                alu_known_mask[a] = km;
+                alu_known_bits[a] = kbits;
+                if (km == ~0u) {
+                    alu_const_valid[a] = true;
+                    alu_const_val[a] = kbits;
+                }
+                continue;
+            }
+            if (insn.op[a] == 16u) {
+                uint32_t base_v = 0u;
+                bool has_base = false;
+                if (linear) {
+                    if (!nodes[2 + a].x.id) { base_v = nodes[2 + a].x.bits; has_base = true; }
+                } else {
+                    has_base = resolve_src_const(insn.src_a[a], a, &base_v);
+                }
+                const uint32_t width = (insn.imm[a] >> 5) & 31u;
+                const uint32_t dst_bit = (insn.imm[a] >> 10) & 63u;
+                if (has_base && width >= 1u && width <= 4u && dst_bit < 12u) {
+                    const uint32_t mask = (1u << width) - 1u;
+                    const uint32_t m_lo = (base_v & 0xFFFu) & ~(mask << dst_bit);
+                    const uint32_t stride = 1u << dst_bit;
+                    const uint32_t cnt = 1u << width;
+                    if (m_lo + (cnt - 1u) * stride < 0x1000u) {
+                        alu_dyn_range[a] = {static_cast<uint16_t>(m_lo), static_cast<uint16_t>(stride),
+                                            static_cast<uint16_t>(cnt), true};
+                    }
+                }
+            } else if (insn.op[a] == 0u) {
+                if (linear) {
+                    if (!nodes[2 + a].x.id && !nodes[2 + a].y.id) {
+                        alu_const_valid[a] = true;
+                        alu_const_val[a] = nodes[2 + a].x.bits + nodes[2 + a].y.bits;
+                    } else if (!nodes[2 + a].x.id && nodes[2 + a].x.bits == 0u &&
+                               insn.src_b[a] < 24u && reg_dyn_range[insn.src_b[a]].valid) {
+                        alu_dyn_range[a] = reg_dyn_range[insn.src_b[a]];
+                    } else if (!nodes[2 + a].y.id && nodes[2 + a].y.bits == 0u &&
+                               insn.src_a[a] < 24u && reg_dyn_range[insn.src_a[a]].valid) {
+                        alu_dyn_range[a] = reg_dyn_range[insn.src_a[a]];
+                    }
+                }
+            }
+        }
         for (uint32_t a = 0; a < 2; ++a) {
             const bool out_uses_alu = (insn.out_method[0] == a + 1 || insn.out_method[1] == a + 1 ||
                                        insn.out_emit[0] == a + 1 || insn.out_emit[1] == a + 1);
             if (linear ? (!nodes[2 + a].last && !nodes[2 + a].effect)
-                       : !(flow.steps[step].execute & (1u << a))) {
+                       : (!(flow.steps[step].execute & (1u << a)) ||
+                          (direct_branch && !(insn.op[a] >= 24u && insn.op[a] <= 29u)))) {
                 continue;
             }
 
@@ -750,9 +1024,23 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
 
             const bool move = !linear && !uses_carry && insn.op[a] == 0 &&
                 (insn.src_a[a] == 24 || insn.src_b[a] == 24);
+            const bool lin_imm_y =
+                linear && !uses_carry && !nodes[2 + a].y.id &&
+                (insn.op[a] == 0 || insn.op[a] == 2 || insn.op[a] == 9 || insn.op[a] == 10 ||
+                 insn.op[a] == 11 || insn.op[a] == 12 || insn.op[a] == 14 || insn.op[a] == 15 ||
+                 insn.op[a] == 16 || (insn.op[a] >= 17 && insn.op[a] <= 21));
+            const bool lin_merge_skip_x =
+                linear && insn.op[a] == 16 &&
+                ((insn.imm[a] >> 10) >= 32u ||
+                 (!nodes[2 + a].x.id && nodes[2 + a].x.bits == 0u));
             if (linear) {
-                load_value(RAX, nodes[2 + a].x);
-                if (insn.op[a] != 30) load_value(RDX, nodes[2 + a].y);
+                if (!lin_merge_skip_x) {
+                    load_value(RAX, nodes[2 + a].x);
+                }
+                if (insn.op[a] != 30 && !lin_imm_y &&
+                    !(insn.op[a] == 16 && (((insn.imm[a] >> 5) & 31u) == 0u || (insn.imm[a] >> 10) >= 32u))) {
+                    load_value(RDX, nodes[2 + a].y);
+                }
             } else if (insn.op[a] == 30) {
                 emit_read_src(RAX, insn.src_a[a], a, insn);
             } else if (move) {
@@ -766,6 +1054,10 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
             switch (insn.op[a]) {
             case 0: // ADD
                 if (move) break;
+                if (lin_imm_y) {
+                    if (nodes[2 + a].y.bits != 0u) e.AddImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                    break;
+                }
                 if (uses_carry) e.Xor(RCX, RCX, false);
                 e.Add(RAX, RDX, false);
                 if (uses_carry) {
@@ -779,6 +1071,10 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 e.Add(RAX, RCX, false);
                 break;
             case 2: // SUB
+                if (lin_imm_y) {
+                    if (nodes[2 + a].y.bits != 0u) e.SubImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                    break;
+                }
                 if (uses_carry) e.Xor(RCX, RCX, false);
                 e.Sub(RAX, RDX, false);
                 if (uses_carry) {
@@ -817,18 +1113,37 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 e.Lzcnt(RAX, RAX, false);
                 break;
             case 9: // SLL
+                if (lin_imm_y) {
+                    const uint8_t s = static_cast<uint8_t>(nodes[2 + a].y.bits & 31u);
+                    if (s != 0u) e.ShlImm(RAX, s, false);
+                    break;
+                }
                 e.Mov(RCX, RDX, false);
                 e.ShlCl(RAX, false);
                 break;
             case 10: // SRL
+                if (lin_imm_y) {
+                    const uint8_t s = static_cast<uint8_t>(nodes[2 + a].y.bits & 31u);
+                    if (s != 0u) e.ShrImm(RAX, s, false);
+                    break;
+                }
                 e.Mov(RCX, RDX, false);
                 e.ShrCl(RAX, false);
                 break;
             case 11: // SRA
+                if (lin_imm_y) {
+                    const uint8_t s = static_cast<uint8_t>(nodes[2 + a].y.bits & 31u);
+                    if (s != 0u) e.SarImm(RAX, s, false);
+                    break;
+                }
                 e.Mov(RCX, RDX, false);
                 e.SarCl(RAX, false);
                 break;
             case 12: // AND
+                if (lin_imm_y) {
+                    e.AndImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                    break;
+                }
                 e.And(RAX, RDX, false);
                 break;
             case 13: // NAND
@@ -836,58 +1151,91 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 e.Not(RAX, false);
                 break;
             case 14: // OR
+                if (lin_imm_y) {
+                    if (nodes[2 + a].y.bits != 0u) e.OrImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                    break;
+                }
                 e.Or(RAX, RDX, false);
                 break;
             case 15: // XOR
+                if (lin_imm_y) {
+                    if (nodes[2 + a].y.bits != 0u) e.XorImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                    break;
+                }
                 e.Xor(RAX, RDX, false);
                 break;
             case 16: { // MERGE
                 const uint32_t src_bit = insn.imm[a] & 31u;
                 const uint32_t width = (insn.imm[a] >> 5) & 31u;
                 const uint32_t dst_bit = (insn.imm[a] >> 10) & 63u;
-                if (dst_bit < 32u) {
-                    const uint32_t mask = (width == 32u) ? ~0u : ((1u << width) - 1u);
-                    if (src_bit != 0) e.ShrImm(RDX, static_cast<uint8_t>(src_bit), false);
-                    e.AndImm32(RDX, static_cast<int32_t>(mask), false);
-                    if (dst_bit != 0) e.ShlImm(RDX, static_cast<uint8_t>(dst_bit), false);
-                    e.AndImm32(RAX, static_cast<int32_t>(~(mask << dst_bit)), false);
-                    e.Or(RAX, RDX, false);
-                } else {
+                if (dst_bit >= 32u) {
                     e.Xor(RAX, RAX, false);
+                } else if (width == 0u) {
+                    // no-op (keep RAX)
+                } else {
+                    const uint64_t mask64 = (1ull << width) - 1ull;
+                    const uint32_t mask = static_cast<uint32_t>(mask64);
+                    const uint32_t dst_mask = static_cast<uint32_t>((mask64 << dst_bit) & 0xFFFFFFFFull);
+                    if (linear && !nodes[2 + a].x.id && nodes[2 + a].x.bits == 0u) {
+                        load_value(RAX, nodes[2 + a].y);
+                        if (src_bit != 0u) e.ShrImm(RAX, static_cast<uint8_t>(src_bit), false);
+                        if (src_bit + width < 32u && !(src_bit == 0u && dst_bit + width >= 32u)) {
+                            e.AndImm32(RAX, static_cast<int32_t>(mask), false);
+                        }
+                        if (dst_bit != 0u) e.ShlImm(RAX, static_cast<uint8_t>(dst_bit), false);
+                    } else if (lin_imm_y) {
+                        const uint32_t ins = static_cast<uint32_t>(
+                            (static_cast<uint64_t>((nodes[2 + a].y.bits >> src_bit) & mask) << dst_bit) & 0xFFFFFFFFull);
+                        if (~dst_mask != ~0u) e.AndImm32(RAX, static_cast<int32_t>(~dst_mask), false);
+                        if (ins != 0u) e.OrImm32(RAX, static_cast<int32_t>(ins), false);
+                    } else {
+                        if (src_bit != 0) e.ShrImm(RDX, static_cast<uint8_t>(src_bit), false);
+                        if (src_bit + width < 32u && !(src_bit == 0u && dst_bit + width >= 32u)) {
+                            e.AndImm32(RDX, static_cast<int32_t>(mask), false);
+                        }
+                        if (dst_bit != 0) e.ShlImm(RDX, static_cast<uint8_t>(dst_bit), false);
+                        if (~dst_mask != ~0u) e.AndImm32(RAX, static_cast<int32_t>(~dst_mask), false);
+                        e.Or(RAX, RDX, false);
+                    }
                 }
                 break;
             }
             case 17: // SLT
                 e.Xor(RCX, RCX, false);
-                e.Cmp(RAX, RDX, false);
+                if (lin_imm_y) e.CmpImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                else e.Cmp(RAX, RDX, false);
                 e.Setcc(CC_L, RCX);
                 e.Neg(RCX, false);
                 e.Mov(RAX, RCX, false);
                 break;
             case 18: // SLTU
                 e.Xor(RCX, RCX, false);
-                e.Cmp(RAX, RDX, false);
+                if (lin_imm_y) e.CmpImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                else e.Cmp(RAX, RDX, false);
                 e.Setcc(CC_B, RCX);
                 e.Neg(RCX, false);
                 e.Mov(RAX, RCX, false);
                 break;
             case 19: // SLE
                 e.Xor(RCX, RCX, false);
-                e.Cmp(RAX, RDX, false);
+                if (lin_imm_y) e.CmpImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                else e.Cmp(RAX, RDX, false);
                 e.Setcc(CC_LE, RCX);
                 e.Neg(RCX, false);
                 e.Mov(RAX, RCX, false);
                 break;
             case 20: // SLEU
                 e.Xor(RCX, RCX, false);
-                e.Cmp(RAX, RDX, false);
+                if (lin_imm_y) e.CmpImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                else e.Cmp(RAX, RDX, false);
                 e.Setcc(CC_BE, RCX);
                 e.Neg(RCX, false);
                 e.Mov(RAX, RCX, false);
                 break;
             case 21: // SEQ
                 e.Xor(RCX, RCX, false);
-                e.Cmp(RAX, RDX, false);
+                if (lin_imm_y) e.CmpImm32(RAX, static_cast<int32_t>(nodes[2 + a].y.bits), false);
+                else e.Cmp(RAX, RDX, false);
                 e.Setcc(CC_E, RCX);
                 e.Neg(RCX, false);
                 e.Mov(RAX, RCX, false);
@@ -1015,15 +1363,22 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 break;
             }
             case 30: // DREAD: data_ram_[va & (kDataRamWords - 1)]
-                e.AndImm32(RAX, static_cast<int32_t>(Mme64Interpreter::kDataRamWords - 1), false);
-                e.ShlImm(RAX, 2, true);
-                e.Load64(RDX, RBP, kOffDataRam);
-                e.LoadIndexed32(RAX, RDX, RAX, 0);
+                if ((insn.src_a[a] == 24u || insn.src_a[a] == 25u) && insn.src_b[a] == 24u) {
+                    const uint32_t cidx = ((insn.src_a[a] == 25u ? insn.imm[a] : 0u)) &
+                                          (Mme64Interpreter::kDataRamWords - 1u);
+                    e.Load64(RDX, ctx_reg, kOffDataRam);
+                    e.Load32(RAX, RDX, static_cast<int32_t>(cidx * 4u));
+                } else {
+                    e.AndImm32(RAX, static_cast<int32_t>(Mme64Interpreter::kDataRamWords - 1), false);
+                    e.ShlImm(RAX, 2, true);
+                    e.Load64(RDX, ctx_reg, kOffDataRam);
+                    e.LoadIndexed32(RAX, RDX, RAX, 0);
+                }
                 break;
             case 31: // DWRITE: data_ram_[va & (kDataRamWords - 1)] = vb
                 e.AndImm32(RAX, static_cast<int32_t>(Mme64Interpreter::kDataRamWords - 1), false);
                 e.ShlImm(RAX, 2, true);
-                e.Load64(RCX, RBP, kOffDataRam);
+                e.Load64(RCX, ctx_reg, kOffDataRam);
                 e.StoreIndexed32(RCX, RAX, 0, RDX);
                 // DWRITE emits the default ALU result, never the temporary RAM index.
                 if (out_uses_alu || write_dst) e.Xor(RAX, RAX, false);
@@ -1073,17 +1428,33 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
             }
         }
 
-        // 4. Method/Emit output units 0 & 1
-        if (is_predicated && (insn.out_method[0] != 0 || insn.out_method[1] != 0 ||
-                              insn.out_emit[0] != 0 || insn.out_emit[1] != 0)) {
-            flush_pending_dirty();
-            materialize_known();
+        for (uint32_t a = 0; a < 2; ++a) {
+            if (insn.dst[a] < 24u && (linear ? (nodes[2 + a].last || insn.op[a] == 16u || insn.op[a] == 0u)
+                                             : ((flow.steps[step].write & (1u << a)) != 0u))) {
+                const uint32_t d = insn.dst[a];
+                if (is_predicated) {
+                    reg_const_valid[d] = false;
+                    reg_known_mask[d] = 0u;
+                    reg_known_bits[d] = 0u;
+                    reg_dyn_range[d].valid = false;
+                } else {
+                    reg_const_valid[d] = alu_const_valid[a];
+                    reg_const_val[d] = alu_const_val[a];
+                    reg_known_mask[d] = alu_known_mask[a];
+                    reg_known_bits[d] = alu_known_bits[a];
+                    reg_dyn_range[d] = alu_dyn_range[a];
+                }
+            }
         }
+        // 4. Method/Emit output units 0 & 1
         for (uint32_t o = 0; o < 2; ++o) {
             if (insn.out_method[o] == 0 && insn.out_emit[o] == 0) continue;
 
+            const bool out_pred = ((insn.mask_true & insn.mask_false) & (1u << (2u + o))) == 0u;
             size_t j_skip_out = 0;
-            if (is_predicated) {
+            if (out_pred) {
+                flush_pending_dirty();
+                materialize_known();
                 e.TestImm32(R15, static_cast<int32_t>(1u << (2u + o)), false);
                 j_skip_out = e.JccRel32Placeholder(CC_E);
             }
@@ -1102,12 +1473,16 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 else if (msel == 8) { cval = insn.imm[0] >> 12; is_const_m = true; }
                 else if (msel == 9) { cval = insn.imm[1] >> 12; is_const_m = true; }
                 else if (msel == 10) { cval = (insn.imm[0] << 16) | insn.imm[1]; is_const_m = true; }
-                if (is_const_m && !is_predicated) {
+                if (is_const_m && !out_pred) {
                     known_method = static_cast<int32_t>(cval & 0xFFFu);
                     known_inc = static_cast<int32_t>((cval >> 12) & 0xFu);
+                    known_dyn_range.valid = false;
+                    known_method_has_km = false;
                     update_safe_hint(static_cast<uint32_t>(known_method), static_cast<uint32_t>(known_inc));
                 } else if (is_const_m) {
                     known_method = -1;
+                    known_dyn_range.valid = false;
+                    known_method_has_km = false;
                     slot_const_m = static_cast<int32_t>(cval & 0xFFFu);
                     slot_const_inc = static_cast<int32_t>((cval >> 12) & 0xFu);
                     if (insn.out_emit[o] == 0) {
@@ -1116,6 +1491,18 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     }
                 } else {
                     known_method = -1;
+                    known_dyn_range.valid = false;
+                    known_method_has_km = false;
+                    if (!out_pred && (msel == 1u || msel == 2u)) {
+                        if (alu_dyn_range[msel - 1u].valid) {
+                            known_dyn_range = alu_dyn_range[msel - 1u];
+                        }
+                        if (!linear && alu_known_mask[msel - 1u] != 0u) {
+                            known_method_km = alu_known_mask[msel - 1u];
+                            known_method_kb = alu_known_bits[msel - 1u];
+                            known_method_has_km = true;
+                        }
+                    }
                     if (linear) load_value(RAX, nodes[4 + o].x);
                     else emit_resolve_out(RAX, msel, o, insn);
                     e.Mov(R12, RAX, false);
@@ -1126,10 +1513,47 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                 }
             }
             if (insn.out_emit[o] != 0) {
-                if (linear) load_value(RSI, nodes[4 + o].y);
-                else emit_resolve_out(RSI, insn.out_emit[o], o, insn);
                 const int32_t eff_m = (known_method >= 0) ? known_method : slot_const_m;
                 const int32_t eff_inc = (known_method >= 0) ? known_inc : slot_const_inc;
+                if (linear && nodes[4 + o].elided) {
+                    if (eff_m < 0 || eff_m >= 0x80) had_const_reg_write = true;
+                    const uint32_t next_m = static_cast<uint32_t>((eff_m + eff_inc) & 0xFFF);
+                    if (known_method >= 0) {
+                        known_method = static_cast<int32_t>(next_m);
+                    } else {
+                        e.MovImm32(R12, next_m);
+                        e.MovImm32(R13, static_cast<uint32_t>(eff_inc));
+                    }
+                    continue;
+                }
+                const bool is_static_pure_emit =
+                    eff_m >= 0 && fast_action_ != nullptr &&
+                    static_cast<uint32_t>(eff_m) < fast_reg_count_ &&
+                    (fast_action_[eff_m] & 1u) == 0u;
+                bool has_const_val = false;
+                uint32_t const_val = 0u;
+                if (linear) {
+                    has_const_val = !nodes[4 + o].y.id;
+                    const_val = nodes[4 + o].y.bits;
+                } else {
+                    const uint32_t esel = insn.out_emit[o];
+                    if (esel == 5u) { has_const_val = true; const_val = insn.imm[0]; }
+                    else if (esel == 6u) { has_const_val = true; const_val = insn.imm[1]; }
+                    else if (esel == 8u) { has_const_val = true; const_val = insn.imm[0] >> 12; }
+                    else if (esel == 9u) { has_const_val = true; const_val = insn.imm[1] >> 12; }
+                    else if (esel == 10u) { has_const_val = true; const_val = (insn.imm[0] << 16) | insn.imm[1]; }
+                    else if ((esel == 1u || esel == 2u) && alu_const_valid[esel - 1u]) {
+                        has_const_val = true;
+                        const_val = alu_const_val[esel - 1u];
+                    }
+                }
+                const bool skip_val_load =
+                    has_const_val && is_static_pure_emit &&
+                    !(eff_m >= 0x80 && (shadow_mode || may_emit_049));
+                if (!skip_val_load) {
+                    if (linear) load_value(emit_val_reg, nodes[4 + o].y);
+                    else emit_resolve_out(emit_val_reg, insn.out_emit[o], o, insn);
+                }
                 if (eff_m >= 0 && eff_m < 0xE00 && eff_inc == 0 && !may_emit_049) {
                     if (eff_m < 0x8E4 || eff_m > 0x8F3) {
                         written_blk_mask |= (1ull << (static_cast<uint32_t>(eff_m) >> 6));
@@ -1138,9 +1562,9 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     if (eff_m < 0x8E4 || eff_m > 0x8F3) {
                         written_blk_mask |= (1ull << (static_cast<uint32_t>(eff_m) >> 6));
                     }
-                } else if (eff_m < 0 && num_loops == 0 && !may_emit_049) {
-                    // Dynamic emits check fast_action_[R12] != 0 at runtime (shadow_saved_ sets bit 1),
-                    // so they do not need to poison written_blk_mask to ~0ull when shadow_dirty_cnt_ == 1!
+                } else if (eff_m < 0 && !may_emit_049) {
+                    // Dynamic emits check fast_action_[R12] != 0 at runtime (including inside loops;
+                    // shadow_saved_ sets bit 1), so they do not need to poison written_blk_mask to ~0ull!
                 } else {
                     written_blk_mask = ~0ull;
                 }
@@ -1153,86 +1577,156 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             // fast_action_[eff_m] != 0 (covers both shadow_saved_ bit 1 AND mid-macro
                             // shadow_ram_special_ via kAllActionTable pointer swap!).
                             // Defer pending_dirty_mask flush into the slow branch (zero RMWs on fast path).
-                            e.Load64(RAX, RBP, kOffFastAction);
+                            e.Load64(RAX, ctx_reg, kOffFastAction);
                             e.CmpMem8Imm(RAX, eff_m, 0);
                             const size_t j_slow_fa = e.JccRel32Placeholder(CC_NE);
-                            e.Store32(RBX, eff_m * 4, RSI);
-                            if (enable_cb_fast_fns_ && eff_m >= 0x8E0 && eff_m <= 0x8E3) {
-                                e.Xor(RAX, RAX, false);
-                                e.Store32(RBP, kOffCbFastRem, RAX);
-                            }
-                            if (fast_dirty_ != nullptr && fast_dirty_[eff_m] != 0u) {
-                                if (is_predicated) {
-                                    e.OrMemImm32(RBP, kOffStateDirtyMask, fast_dirty_[eff_m]);
-                                } else {
-                                    pending_dirty_mask |= fast_dirty_[eff_m];
+                            if (shadow_saved_ == nullptr && fast_dirty_ != nullptr && fast_dirty_[eff_m] != 0u) {
+                                e.Load32(RAX, fast_regs_reg, eff_m * 4);
+                                e.Cmp(RAX, emit_val_reg, false);
+                                const size_t j_unch = e.JccRel8Placeholder(CC_E);
+                                e.Store32(fast_regs_reg, eff_m * 4, emit_val_reg);
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                e.PatchRel8(j_unch, e.Size());
+                            } else {
+                                e.Store32(fast_regs_reg, eff_m * 4, emit_val_reg);
+                                if (enable_cb_fast_fns_ && eff_m >= 0x8E0 && eff_m <= 0x8E3) {
+                                    if (out_pred) e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
+                                    else pending_cb_rem_wipe = true;
                                 }
-                            }
-                            if (shadow_saved_ != nullptr && !shadow_mode) {
-                                e.Load64(RAX, RBP, kOffShadowSaved);
-                                e.StoreImm8(RAX, eff_m, 0);
+                                if (fast_dirty_ != nullptr && fast_dirty_[eff_m] != 0u) {
+                                    if (out_pred) {
+                                        e.OrMemImm32(ctx_reg, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                    } else {
+                                        pending_dirty_mask |= fast_dirty_[eff_m];
+                                    }
+                                }
+                                if (shadow_saved_ != nullptr && !shadow_mode) {
+                                    e.Load64(RAX, ctx_reg, kOffShadowSaved);
+                                    e.StoreImm8(RAX, eff_m, 0);
+                                }
                             }
                             const size_t j_done = e.JmpRel32Placeholder();
                             e.PatchRel32(j_slow_fa, e.Size());
                             if (pending_dirty_mask != 0u) {
-                                e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, pending_dirty_mask);
+                            }
+                            if (pending_cb_rem_wipe) {
+                                e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
                             }
                             e.MovImm32(RDI, static_cast<uint32_t>(eff_m));
-                            e.Load64(RDX, RBP, kOffUser);
-                            e.Load64(RAX, RBP, kOffEmitFn);
+                            e.Load64(RDX, ctx_reg, kOffUser);
+                            e.Load64(RAX, ctx_reg, kOffEmitFn);
                             e.CallReg(RAX);
                             e.PatchRel32(j_done, e.Size());
+                        } else if ((shadow_saved_ == nullptr || compare_before_dirty_) &&
+                                   fast_dirty_ != nullptr && fast_dirty_[eff_m] != 0u) {
+                            // Compare-before-dirty: avoid setting state_dirty_mask when regs_[eff_m] is unchanged!
+                            if (shadow_saved_ != nullptr && eff_m >= 0x80) {
+                                e.Load64(RDX, ctx_reg, kOffShadowSaved);
+                                e.StoreImm8(RDX, eff_m, 0);
+                            }
+                            e.Load32(RAX, fast_regs_reg, eff_m * 4);
+                            if (skip_val_load) {
+                                if (const_val == 0u) e.Test(RAX, RAX, false);
+                                else e.CmpImm32(RAX, static_cast<int32_t>(const_val), false);
+                                const size_t j_eq = e.JccRel8Placeholder(CC_E);
+                                e.StoreImm32(fast_regs_reg, eff_m * 4, const_val);
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                e.PatchRel8(j_eq, e.Size());
+                            } else {
+                                e.Cmp(RAX, emit_val_reg, false);
+                                const size_t j_eq = e.JccRel8Placeholder(CC_E);
+                                e.Store32(fast_regs_reg, eff_m * 4, emit_val_reg);
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                e.PatchRel8(j_eq, e.Size());
+                            }
                         } else {
-                            // Zero-overhead direct register store (!shadow_active_ && !may_emit_049)!
-                            e.Store32(RBX, eff_m * 4, RSI);
+                            // Direct register store (zero dirty bits)!
+                            if (skip_val_load) {
+                                e.StoreImm32(fast_regs_reg, eff_m * 4, const_val);
+                            } else {
+                                e.Store32(fast_regs_reg, eff_m * 4, emit_val_reg);
+                            }
                             if (enable_cb_fast_fns_ && eff_m >= 0x8E0 && eff_m <= 0x8E3) {
-                                e.Xor(RAX, RAX, false);
-                                e.Store32(RBP, kOffCbFastRem, RAX);
+                                if (out_pred) e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
+                                else pending_cb_rem_wipe = true;
                             }
                             if (fast_dirty_ != nullptr && fast_dirty_[eff_m] != 0u) {
-                                if (is_predicated) {
-                                    e.OrMemImm32(RBP, kOffStateDirtyMask, fast_dirty_[eff_m]);
+                                if (out_pred) {
+                                    e.OrMemImm32(ctx_reg, kOffStateDirtyMask, fast_dirty_[eff_m]);
                                 } else {
                                     pending_dirty_mask |= fast_dirty_[eff_m];
                                 }
                             }
                             if (shadow_saved_ != nullptr && eff_m >= 0x80) {
-                                e.Load64(RAX, RBP, kOffShadowSaved);
+                                e.Load64(RAX, ctx_reg, kOffShadowSaved);
                                 e.StoreImm8(RAX, eff_m, 0);
                             }
                         }
-                    } else if (enable_cb_fast_fns_ && eff_m == 0x5F8) {
-                        // kM3dIndexCount: regs_[0x5F8] = v; regs_[0x35E] = 0; (0 function calls!)
-                        e.Store32(RBX, 0x5F8 * 4, RSI);
-                        e.Xor(RAX, RAX, false);
-                        e.Store32(RBX, 0x35E * 4, RAX);
-                    } else if (enable_cb_fast_fns_ && eff_m == 0x35E) {
-                        // kM3dVertexCount: regs_[0x35E] = v; regs_[0x5F8] = 0; (0 function calls!)
-                        e.Store32(RBX, 0x35E * 4, RSI);
-                        e.Xor(RAX, RAX, false);
-                        e.Store32(RBX, 0x5F8 * 4, RAX);
-                    } else if (enable_cb_fast_fns_ && eff_m == 0x09A) {
-                        // kAmpereDrawFirstIndex: regs_[0x09A] = v; regs_[kM3dIndexFirst(0x5F7)] = v; (0 function calls!)
-                        e.Store32(RBX, 0x09A * 4, RSI);
-                        e.Store32(RBX, 0x5F7 * 4, RSI);
-                    } else if (enable_cb_fast_fns_ && eff_m == 0x09C) {
-                        // kAmpereDrawFirstVertex: regs_[0x09C] = v; regs_[kM3dVertexFirst(0x35D)] = v; (0 function calls!)
-                        e.Store32(RBX, 0x09C * 4, RSI);
-                        e.Store32(RBX, 0x35D * 4, RSI);
+                    } else if (enable_cb_fast_fns_ &&
+                               (eff_m == 0x5F8 || eff_m == 0x35E || eff_m == 0x09A || eff_m == 0x09C)) {
+                        had_const_reg_write = true;
+                        size_t j_cnt_slow1 = 0, j_cnt_slow2 = 0, j_cnt_done = 0;
+                        if (shadow_mode) {
+                            e.Load32(RAX, ctx_reg, kOffShadowModePlus1);
+                            e.CmpImm32(RAX, 2, false);
+                            j_cnt_slow1 = e.JccRel32Placeholder(CC_A);
+                            e.Load64(RAX, ctx_reg, kOffFastAction);
+                            e.CmpMem8Imm(RAX, eff_m, 1);
+                            j_cnt_slow2 = e.JccRel32Placeholder(CC_NE);
+                        }
+                        if (eff_m == 0x5F8) {
+                            // kM3dIndexCount: regs_[0x5F8] = v; regs_[0x35E] = 0; (0 function calls!)
+                            e.Store32(fast_regs_reg, 0x5F8 * 4, emit_val_reg);
+                            e.Xor(RAX, RAX, false);
+                            e.Store32(fast_regs_reg, 0x35E * 4, RAX);
+                        } else if (eff_m == 0x35E) {
+                            // kM3dVertexCount: regs_[0x35E] = v; regs_[0x5F8] = 0; (0 function calls!)
+                            e.Store32(fast_regs_reg, 0x35E * 4, emit_val_reg);
+                            e.Xor(RAX, RAX, false);
+                            e.Store32(fast_regs_reg, 0x5F8 * 4, RAX);
+                        } else if (eff_m == 0x09A) {
+                            // kAmpereDrawFirstIndex: regs_[0x09A] = v; regs_[kM3dIndexFirst(0x5F7)] = v;
+                            e.Store32(fast_regs_reg, 0x09A * 4, emit_val_reg);
+                            e.Store32(fast_regs_reg, 0x5F7 * 4, emit_val_reg);
+                        } else {
+                            // kAmpereDrawFirstVertex: regs_[0x09C] = v; regs_[kM3dVertexFirst(0x35D)] = v;
+                            e.Store32(fast_regs_reg, 0x09C * 4, emit_val_reg);
+                            e.Store32(fast_regs_reg, 0x35D * 4, emit_val_reg);
+                        }
+                        if (shadow_mode) {
+                            j_cnt_done = e.JmpRel32Placeholder();
+                            const size_t slow_cnt = e.Size();
+                            e.PatchRel32(j_cnt_slow1, slow_cnt);
+                            e.PatchRel32(j_cnt_slow2, slow_cnt);
+                            if (pending_dirty_mask != 0u) {
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, pending_dirty_mask);
+                            }
+                            if (pending_cb_rem_wipe) {
+                                e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
+                            }
+                            if (emit_val_reg != RSI) e.Mov(RSI, emit_val_reg, false);
+                            e.MovImm32(RDI, static_cast<uint32_t>(eff_m));
+                            e.Load64(RDX, ctx_reg, kOffUser);
+                            e.Load64(RAX, ctx_reg, kOffEmitFn);
+                            e.CallReg(RAX);
+                            e.PatchRel32(j_cnt_done, e.Size());
+                        }
                     } else if (enable_cb_fast_fns_ && eff_m == 0x65C) {
-                        // kAmpereDrawTopology: branchless inline AmpereToMaxwellTopology(RSI) -> regs_[0x586] (0 calls!)
+                        // kAmpereDrawTopology: branchless inline AmpereToMaxwellTopology(emit_val_reg) -> regs_[0x586] (0 calls!)
                         // In shadow_mode, guard on shadow_ram_mode_plus1 <= 2 && fast_action[0x65C] == 1 (not shadow-saved).
+                        had_const_reg_write = true;
                         size_t j_65c_slow1 = 0, j_65c_slow2 = 0, j_65c_done = 0;
                         if (shadow_mode) {
-                            e.Load32(RAX, RBP, kOffShadowModePlus1);
+                            e.Load32(RAX, ctx_reg, kOffShadowModePlus1);
                             e.CmpImm32(RAX, 2, false);
                             j_65c_slow1 = e.JccRel32Placeholder(CC_A);
-                            e.Load64(RAX, RBP, kOffFastAction);
+                            e.Load64(RAX, ctx_reg, kOffFastAction);
                             e.CmpMem8Imm(RAX, 0x65C, 1);
                             j_65c_slow2 = e.JccRel32Placeholder(CC_NE);
                         }
-                        e.Store32(RBX, 0x65C * 4, RSI);
-                        e.Mov(RCX, RSI, false);
+                        e.Store32(fast_regs_reg, 0x65C * 4, emit_val_reg);
+                        if (emit_val_reg != RCX) e.Mov(RCX, emit_val_reg, false);
                         e.AndImm32(RCX, 0xFFFF, false);
                         e.Mov(RAX, RCX, false);
                         e.AndImm32(RAX, 0xF, false);
@@ -1247,18 +1741,21 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.Xor(RDX, RDX, false);
                         e.CmpImm32(RCX, 1, false);
                         e.Cmovcc(CC_E, RAX, RDX, false);
-                        e.Store32(RBX, 0x586 * 4, RAX);
+                        e.Store32(fast_regs_reg, 0x586 * 4, RAX);
                         if (shadow_mode) {
                             j_65c_done = e.JmpRel32Placeholder();
                             const size_t slow65c = e.Size();
                             e.PatchRel32(j_65c_slow1, slow65c);
                             e.PatchRel32(j_65c_slow2, slow65c);
                             if (pending_dirty_mask != 0u) {
-                                e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, pending_dirty_mask);
+                            }
+                            if (pending_cb_rem_wipe) {
+                                e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
                             }
                             e.MovImm32(RDI, 0x65Cu);
-                            e.Load64(RDX, RBP, kOffUser);
-                            e.Load64(RAX, RBP, kOffEmitFn);
+                            e.Load64(RDX, ctx_reg, kOffUser);
+                            e.Load64(RAX, ctx_reg, kOffEmitFn);
                             e.CallReg(RAX);
                             e.PatchRel32(j_65c_done, e.Size());
                         }
@@ -1270,6 +1767,136 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.Load64(RDX, RBP, kOffUser);
                         e.Load64(RAX, RBP, kOffEmitAmpereDrawFn);
                         e.CallReg(RAX);
+                    } else if (enable_cb_fast_fns_ && inline_m3d_draw_begin_ && eff_m == 0x586) {
+                        // Inline kM3dDrawBegin: updates regs_[0x586], cb_fast_rem=0, cur_instance_idx & cur_draw_subsequent (0 calls!).
+                        had_const_reg_write = true;
+                        size_t j_586_slow1 = 0, j_586_slow2 = 0, j_586_done = 0;
+                        if (shadow_mode) {
+                            e.Load32(RAX, ctx_reg, kOffShadowModePlus1);
+                            e.CmpImm32(RAX, 2, false);
+                            j_586_slow1 = e.JccRel32Placeholder(CC_A);
+                            e.Load64(RAX, ctx_reg, kOffFastAction);
+                            e.CmpMem8Imm(RAX, 0x586, 1);
+                            j_586_slow2 = e.JccRel32Placeholder(CC_NE);
+                        }
+                        const bool had_pending_cb_rem_wipe = pending_cb_rem_wipe;
+                        e.Store32(fast_regs_reg, 0x586 * 4, emit_val_reg);
+                        if (pending_cb_rem_wipe) {
+                            e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
+                            pending_cb_rem_wipe = false;
+                        }
+                        e.Mov(RAX, emit_val_reg, false);
+                        e.ShrImm(RAX, 26, false);
+                        e.AndImm32(RAX, 3, false);
+                        e.CmpImm32(RAX, 1, false);
+                        const size_t j_inst_1 = e.JccRel8Placeholder(CC_E);
+                        const size_t j_inst_gt1 = e.JccRel8Placeholder(CC_A);
+                        e.StoreImm32(ctx_reg, kOffCurInstanceIdx, 0u);
+                        e.StoreImm32(ctx_reg, kOffCurDrawSubsequent, 0u);
+                        const size_t j_inst_done1 = e.JmpRel8Placeholder();
+                        e.PatchRel8(j_inst_1, e.Size());
+                        e.AddMemImm32(ctx_reg, kOffCurInstanceIdx, 1, false);
+                        e.StoreImm32(ctx_reg, kOffCurDrawSubsequent, 1u);
+                        const size_t j_inst_done2 = e.JmpRel8Placeholder();
+                        e.PatchRel8(j_inst_gt1, e.Size());
+                        e.StoreImm32(ctx_reg, kOffCurDrawSubsequent, 0u);
+                        e.PatchRel8(j_inst_done1, e.Size());
+                        e.PatchRel8(j_inst_done2, e.Size());
+                        if (shadow_mode) {
+                            j_586_done = e.JmpRel32Placeholder();
+                            const size_t slow586 = e.Size();
+                            e.PatchRel32(j_586_slow1, slow586);
+                            e.PatchRel32(j_586_slow2, slow586);
+                            if (pending_dirty_mask != 0u) {
+                                e.OrMemImm32(ctx_reg, kOffStateDirtyMask, pending_dirty_mask);
+                            }
+                            if (had_pending_cb_rem_wipe) {
+                                e.StoreImm32(ctx_reg, kOffCbFastRem, 0u);
+                            }
+                            if (emit_val_reg != RSI) e.Mov(RSI, emit_val_reg, false);
+                            e.MovImm32(RDI, 0x586u);
+                            e.Load64(RDX, ctx_reg, kOffUser);
+                            e.Load64(RAX, ctx_reg, kOffEmitFn);
+                            e.CallReg(RAX);
+                            e.PatchRel32(j_586_done, e.Size());
+                        }
+                    } else if (enable_cb_fast_fns_ && inline_m3d_draw_begin_ && eff_m == 0x585) {
+                        // Fast inline subsequent-instance fold for kM3dDrawEnd (~82% of DrawEnd calls in Workload C!).
+                        // In shadow_mode, guard on shadow_ram_mode_plus1 <= 2 && fast_action[0x585] == 1.
+                        had_const_reg_write = true;
+                        flush_pending_dirty();
+                        size_t j_585_sh1 = 0, j_585_sh2 = 0;
+                        if (shadow_mode) {
+                            e.Load32(RAX, RBP, kOffShadowModePlus1);
+                            e.CmpImm32(RAX, 2, false);
+                            j_585_sh1 = e.JccRel32Placeholder(CC_A);
+                            e.Load64(RAX, RBP, kOffFastAction);
+                            e.CmpMem8Imm(RAX, 0x585, 1);
+                            j_585_sh2 = e.JccRel32Placeholder(CC_NE);
+                        }
+                        e.Load32(RAX, RBP, kOffCurDrawSubsequent);
+                        e.Test(RAX, RAX, false);
+                        const size_t j_fold_slow1 = e.JccRel32Placeholder(CC_E);
+                        e.Load32(RAX, RBP, kOffStateDirtyMask);
+                        e.Test(RAX, RAX, false);
+                        const size_t j_fold_slow0 = e.JccRel32Placeholder(CC_NE);
+                        e.Load64(RDX, RBP, kOffSubseqFoldPtr);
+                        e.Test(RDX, RDX, true);
+                        const size_t j_fold_slow2 = e.JccRel32Placeholder(CC_E);
+                        e.Load32(RAX, RBX, 0x5F8 * 4);
+                        e.Test(RAX, RAX, false);
+                        const size_t j_fold_nonidx = e.JccRel8Placeholder(CC_E);
+                        e.Load32(RCX, RBP, kOffSubseqFoldIndexed);
+                        e.Test(RCX, RCX, false);
+                        const size_t j_fold_slow3 = e.JccRel32Placeholder(CC_E);
+                        e.Load32(RCX, RBP, kOffSubseqFoldVcnt);
+                        e.Cmp(RAX, RCX, false);
+                        const size_t j_fold_slow4 = e.JccRel32Placeholder(CC_NE);
+                        const size_t j_do_fold = e.JmpRel8Placeholder();
+                        e.PatchRel8(j_fold_nonidx, e.Size());
+                        e.Load32(RCX, RBP, kOffSubseqFoldIndexed);
+                        e.Test(RCX, RCX, false);
+                        const size_t j_fold_slow5 = e.JccRel32Placeholder(CC_NE);
+                        e.Load32(RAX, RBX, 0x35E * 4);
+                        e.MovImm32(RCX, 3u);
+                        e.Test(RAX, RAX, false);
+                        e.Cmovcc(CC_E, RAX, RCX, false);
+                        e.Load32(RCX, RBP, kOffSubseqFoldVcnt);
+                        e.Cmp(RAX, RCX, false);
+                        const size_t j_fold_slow6 = e.JccRel32Placeholder(CC_NE);
+                        e.PatchRel8(j_do_fold, e.Size());
+                        e.AddMemImm32(RDX, 0, 1, false);
+                        e.Xor(RAX, RAX, false);
+                        e.Store32(RBP, kOffCurDrawSubsequent, RAX);
+                        e.Store32(RBX, 0x35E * 4, RAX);
+                        e.Store32(RBX, 0x5F8 * 4, RAX);
+                        e.Store32(RBX, 0x585 * 4, RSI);
+                        const size_t j_fold_done = e.JmpRel32Placeholder();
+                        const size_t fold_slow = e.Size();
+                        e.PatchRel32(j_fold_slow0, fold_slow);
+                        e.PatchRel32(j_fold_slow1, fold_slow);
+                        e.PatchRel32(j_fold_slow2, fold_slow);
+                        e.PatchRel32(j_fold_slow3, fold_slow);
+                        e.PatchRel32(j_fold_slow4, fold_slow);
+                        e.PatchRel32(j_fold_slow5, fold_slow);
+                        e.PatchRel32(j_fold_slow6, fold_slow);
+                        e.Store32(RBX, 0x585 * 4, RSI);
+                        e.MovImm32(RDI, 1u);
+                        e.Load64(RDX, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitM3dDrawFn);
+                        e.CallReg(RAX);
+                        if (shadow_mode) {
+                            const size_t j_585_after_draw = e.JmpRel32Placeholder();
+                            const size_t sh_slow = e.Size();
+                            e.PatchRel32(j_585_sh1, sh_slow);
+                            e.PatchRel32(j_585_sh2, sh_slow);
+                            e.MovImm32(RDI, 0x585u);
+                            e.Load64(RDX, RBP, kOffUser);
+                            e.Load64(RAX, RBP, kOffEmitFn);
+                            e.CallReg(RAX);
+                            e.PatchRel32(j_585_after_draw, e.Size());
+                        }
+                        e.PatchRel32(j_fold_done, e.Size());
                     } else if (enable_cb_fast_fns_ && (eff_m == 0x585 || eff_m == 0x586)) {
                         // Direct specialized Maxwell3D DrawBegin / DrawEnd emitter!
                         flush_pending_dirty();
@@ -1298,39 +1925,62 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         if (pending_dirty_mask != 0u) {
                             e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
                         }
+                        if (pending_cb_rem_wipe) {
+                            e.StoreImm32(RBP, kOffCbFastRem, 0u);
+                        }
                         e.Mov(RDI, RSI, false);
                         e.Load64(RSI, RBP, kOffUser);
                         e.Load64(RAX, RBP, kOffEmitShadowCtrlFn);
                         e.CallReg(RAX);
                         e.PatchRel32(j_noop, e.Size());
                     } else if (enable_cb_fast_fns_ && eff_m >= 0x8E4 && eff_m <= 0x8F3) {
-                        // Fast inline cbuf word store when cb_fast_rem >= 4 (0 function calls!),
-                        // falling back to emit_cb_data_fn on page boundary, first word, or SSBO overlap.
-                        flush_pending_dirty();
-                        used_cb_fast = true;
-                        e.Load32(RAX, RBP, kOffCbFastRem);
-                        e.CmpImm32(RAX, 4, false);
-                        const size_t j_slow_cb = e.JccRel32Placeholder(CC_B);
-                        e.SubImm32(RAX, 4, false);
-                        e.Store32(RBP, kOffCbFastRem, RAX);
-                        e.Load64(RCX, RBP, kOffCbFastPtr);
-                        e.Store32(RCX, 0, RSI);
-                        e.AddImm32(RCX, 4, true);
-                        e.Store64(RBP, kOffCbFastPtr, RCX);
-                        e.Load32(RAX, RBX, 0x8E3 * 4);
-                        e.AddImm32(RAX, 4, false);
-                        e.Store32(RBX, 0x8E3 * 4, RAX);
-                        const size_t j_done_cb = e.JmpRel32Placeholder();
-                        e.PatchRel32(j_slow_cb, e.Size());
-                        e.Mov(RDI, RSI, false);
-                        e.Load64(RSI, RBP, kOffUser);
-                        e.Load64(RAX, RBP, kOffEmitCbDataFn);
-                        e.CallReg(RAX);
-                        e.PatchRel32(j_done_cb, e.Size());
+                        // Fast inline cbuf word store when cb_fast_rem >= 4 (0 function calls!).
+                        // If 0x8E3 was just written in this block (pending_cb_rem_wipe == true),
+                        // cb_fast_rem is guaranteed 0, so skip the dead Load/Cmp/fast-path.
+                        if (pending_cb_rem_wipe) {
+                            pending_cb_rem_wipe = false;
+                            e.StoreImm32(RBP, kOffCbFastRem, 0u);
+                            flush_pending_dirty();
+                            e.Mov(RDI, RSI, false);
+                            e.Load64(RSI, RBP, kOffUser);
+                            e.Load64(RAX, RBP, kOffEmitCbDataFn);
+                            e.CallReg(RAX);
+                        } else {
+                            e.Load32(RAX, RBP, kOffCbFastRem);
+                            e.CmpImm32(RAX, 4, false);
+                            const size_t j_slow_cb = e.JccRel32Placeholder(CC_B);
+                            e.SubImm32(RAX, 4, false);
+                            e.Store32(RBP, kOffCbFastRem, RAX);
+                            e.Load64(RCX, RBP, kOffCbFastPtr);
+                            e.Store32(RCX, 0, RSI);
+                            e.AddImm32(RCX, 4, true);
+                            e.Store64(RBP, kOffCbFastPtr, RCX);
+                            e.AddMemImm32(RBX, 0x8E3 * 4, 4, false);
+                            const size_t j_done_cb = e.JmpRel32Placeholder();
+                            e.PatchRel32(j_slow_cb, e.Size());
+                            if (pending_dirty_mask != 0u) {
+                                e.OrMemImm32(RBP, kOffStateDirtyMask, pending_dirty_mask);
+                            }
+                            e.Mov(RDI, RSI, false);
+                            e.Load64(RSI, RBP, kOffUser);
+                            e.Load64(RAX, RBP, kOffEmitCbDataFn);
+                            e.CallReg(RAX);
+                            e.PatchRel32(j_done_cb, e.Size());
+                        }
                     } else if (enable_cb_fast_fns_ &&
                                (eff_m == 0x904 || eff_m == 0x90C || eff_m == 0x914 || eff_m == 0x91C || eff_m == 0x924)) {
                         // Direct specialized cbuf bind with compile-time stage index!
+                        had_const_reg_write = true;
                         flush_pending_dirty();
+                        size_t j_cb_slow1 = 0, j_cb_slow2 = 0, j_cb_done = 0;
+                        if (shadow_mode) {
+                            e.Load32(RAX, RBP, kOffShadowModePlus1);
+                            e.CmpImm32(RAX, 2, false);
+                            j_cb_slow1 = e.JccRel32Placeholder(CC_A);
+                            e.Load64(RAX, RBP, kOffFastAction);
+                            e.CmpMem8Imm(RAX, eff_m, 1);
+                            j_cb_slow2 = e.JccRel32Placeholder(CC_NE);
+                        }
                         e.Store32(RBX, eff_m * 4, RSI);
                         const uint32_t st_idx = (eff_m == 0x904) ? 0u
                                               : ((eff_m == 0x924) ? 1u
@@ -1340,6 +1990,17 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.Load64(RDX, RBP, kOffUser);
                         e.Load64(RAX, RBP, kOffEmitCbBindFn);
                         e.CallReg(RAX);
+                        if (shadow_mode) {
+                            j_cb_done = e.JmpRel32Placeholder();
+                            const size_t slow_cb = e.Size();
+                            e.PatchRel32(j_cb_slow1, slow_cb);
+                            e.PatchRel32(j_cb_slow2, slow_cb);
+                            e.MovImm32(RDI, static_cast<uint32_t>(eff_m));
+                            e.Load64(RDX, RBP, kOffUser);
+                            e.Load64(RAX, RBP, kOffEmitFn);
+                            e.CallReg(RAX);
+                            e.PatchRel32(j_cb_done, e.Size());
+                        }
                     } else {
                         flush_pending_dirty();
                         e.MovImm32(RDI, static_cast<uint32_t>(eff_m));
@@ -1361,6 +2022,116 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.MovImm32(R13, static_cast<uint32_t>(slot_const_inc));
                     }
                     materialize_known();
+                    bool dyn_pure_zero_dirty = false;
+                    uint16_t dyn_pure_uniform_dirty = 0u;
+                    bool dyn_cb_bind_only = false;
+                    if (!shadow_mode && fast_action_ != nullptr) {
+                        if (known_dyn_range.valid) {
+                            bool all_pure = !may_emit_049;
+                            for (uint32_t k = 0u; all_pure && k < known_dyn_range.count; ++k) {
+                                const uint32_t m = known_dyn_range.lo + k * known_dyn_range.stride;
+                                if (m >= fast_reg_count_ || (fast_action_[m] & 1u) != 0u ||
+                                    (m >= 0x8E0u && m <= 0x8E3u)) {
+                                    all_pure = false;
+                                    break;
+                                }
+                                const uint16_t fd = (fast_dirty_ != nullptr) ? fast_dirty_[m] : 0u;
+                                if (k == 0u) dyn_pure_uniform_dirty = fd;
+                                else if (fd != dyn_pure_uniform_dirty) {
+                                    all_pure = false;
+                                    break;
+                                }
+                            }
+                            dyn_pure_zero_dirty = all_pure;
+                            if (!all_pure && enable_cb_fast_fns_ &&
+                                known_dyn_range.lo == 0x904u && known_dyn_range.stride == 8u &&
+                                static_cast<uint32_t>(known_dyn_range.lo) +
+                                    static_cast<uint32_t>(known_dyn_range.count - 1u) * known_dyn_range.stride <= 0x93Cu) {
+                                dyn_cb_bind_only = true;
+                            }
+                            if (dyn_pure_zero_dirty || dyn_cb_bind_only) {
+                                for (uint32_t k = 0u; k < known_dyn_range.count; ++k) {
+                                    const uint32_t m = known_dyn_range.lo + k * known_dyn_range.stride;
+                                    written_blk_mask |= (1ull << (m >> 6));
+                                }
+                            }
+                        } else if (linear || known_method_has_km) {
+                            const uint32_t km = linear ? nodes[4 + o].x.known_mask : known_method_km;
+                            const uint32_t kb = linear ? nodes[4 + o].x.known_bits : known_method_kb;
+                            if (!may_emit_049 &&
+                                mme::LinearPlan::IsKnownPureRange(km, kb, fast_reg_count_, fast_action_, fast_dirty_, &dyn_pure_uniform_dirty)) {
+                                dyn_pure_zero_dirty = true;
+                            } else if (enable_cb_fast_fns_ && mme::LinearPlan::IsKnownCbBindRange(km, kb)) {
+                                dyn_cb_bind_only = true;
+                            }
+                            if (dyn_pure_zero_dirty || dyn_cb_bind_only) {
+                                const uint32_t unk = (~km) & 0xFFFu;
+                                const int pop = __builtin_popcount(unk);
+                                uint32_t bp[4]{};
+                                uint32_t u = unk;
+                                for (int bi = 0; bi < pop; ++bi) {
+                                    bp[bi] = static_cast<uint32_t>(__builtin_ctz(u));
+                                    u &= u - 1u;
+                                }
+                                const uint32_t base_m = kb & 0xFFFu;
+                                const uint32_t combos = 1u << pop;
+                                for (uint32_t c = 0u; c < combos; ++c) {
+                                    uint32_t m = base_m;
+                                    for (int bi = 0; bi < pop; ++bi) {
+                                        if ((c >> bi) & 1u) m |= (1u << bp[bi]);
+                                    }
+                                    written_blk_mask |= (1ull << (m >> 6));
+                                }
+                            }
+                        }
+                    }
+                    known_dyn_range.valid = false;
+                    known_method_has_km = false;
+                    if (dyn_pure_zero_dirty || dyn_cb_bind_only) {
+                        had_const_reg_write = true;
+                    }
+                    if (dyn_pure_zero_dirty) {
+                        // Proven pure zero-action, uniform-dirty range (e.g. 0x800..0x85F in 0xe3a/0xe08):
+                        // skip store and dirty-bit OR when register value is unchanged!
+                        e.Mov(RCX, R12, false);
+                        e.ShlImm(RCX, 2, true);
+                        e.LoadIndexed32(RAX, RBX, RCX, 0);
+                        e.Cmp(RAX, RSI, false);
+                        const size_t j_dp_same = e.JccRel8Placeholder(CC_E);
+                        e.StoreIndexed32(RBX, RCX, 0, RSI);
+                        if (dyn_pure_uniform_dirty != 0u) {
+                            e.OrMemImm32(RBP, kOffStateDirtyMask, dyn_pure_uniform_dirty);
+                        }
+                        e.PatchRel8(j_dp_same, e.Size());
+                    } else if (dyn_cb_bind_only) {
+                        // Proven kM3dCbBind* MERGE range (0x904 + (0..7)*8 in 0xe02): skip fast_action & 0x8E4 checks!
+                        e.Mov(RAX, R12, false);
+                        e.SubImm32(RAX, 0x904, false);
+                        e.CmpImm32(RAX, 0x20, false);
+                        const size_t j_cb_fb1 = e.JccRel32Placeholder(CC_A);
+                        e.Load32(RCX, RBP, kOffShadowModePlus1);
+                        e.CmpImm32(RCX, 2, false);
+                        const size_t j_cb_fb2 = e.JccRel32Placeholder(CC_A);
+                        e.Mov(RCX, R12, false);
+                        e.ShlImm(RCX, 2, true);
+                        e.StoreIndexed32(RBX, RCX, 0, RSI);
+                        e.ShrImm(RAX, 3, false);
+                        e.MovImm32(RDI, 5);
+                        e.Sub(RDI, RAX, false);
+                        e.Test(RAX, RAX, false);
+                        e.Cmovcc(CC_E, RDI, RAX, false);
+                        e.Load64(RDX, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitCbBindFn);
+                        e.CallReg(RAX);
+                        const size_t j_cb_done = e.JmpRel32Placeholder();
+                        e.PatchRel32(j_cb_fb1, e.Size());
+                        e.PatchRel32(j_cb_fb2, e.Size());
+                        e.Mov(RDI, R12, false);
+                        e.Load64(RDX, RBP, kOffUser);
+                        e.Load64(RAX, RBP, kOffEmitFn);
+                        e.CallReg(RAX);
+                        e.PatchRel32(j_cb_done, e.Size());
+                    } else {
                     // Fast inlined register store when R12 < fast_reg_count && fast_action[R12] == 0
                     size_t j_slow2 = 0;
                     const bool check_bound = !trust_fast_tables_ || fast_reg_count_ < 0x1000u;
@@ -1421,7 +2192,6 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     if (enable_cb_fast_fns_) {
                         // Fast dynamic dispatch for 0x8E4..0x8F3 (inline cbuf) and kM3dCbBind* (0x904..0x924)
                         // before falling back to the 20-branch emit_fn (hits ~13.6k/frame in 0xe02!).
-                        used_cb_fast = true;
                         e.Mov(RAX, R12, false);
                         e.SubImm32(RAX, 0x8E4, false);
                         e.CmpImm32(RAX, 0xF, false);
@@ -1435,9 +2205,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                         e.Store32(RCX, 0, RSI);
                         e.AddImm32(RCX, 4, true);
                         e.Store64(RBP, kOffCbFastPtr, RCX);
-                        e.Load32(RAX, RBX, 0x8E3 * 4);
-                        e.AddImm32(RAX, 4, false);
-                        e.Store32(RBX, 0x8E3 * 4, RAX);
+                        e.AddMemImm32(RBX, 0x8E3 * 4, 4, false);
                         j_dyn_cb_done = e.JmpRel32Placeholder();
                         e.PatchRel32(j_dyn_cbd_slow, e.Size());
                         e.Mov(RDI, RSI, false);
@@ -1492,13 +2260,14 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
 
                     e.PatchRel32(j_noop_dyn, e.Size());
                     e.PatchRel32(j_done, e.Size());
+                    } // end !dyn_pure_zero_dirty && !dyn_cb_bind_only
 
                     e.Add(R12, R13, false);
                     e.AndImm32(R12, 0xFFF, false);
                 }
             }
 
-            if (is_predicated) {
+            if (out_pred) {
                 e.PatchRel32(j_skip_out, e.Size());
             }
         }
@@ -1579,7 +2348,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                     // Generic fast burst path for 1-instruction counted inline-cbuf (0x8E4..0x8F3, inc==0)
                     // and register-upload / constant-fill loops.
                     const auto& lp = loops[step_simple_loop_idx];
-                    if (lp.end == lp.start + 1 && !uses_dma_fifo && shadow_saved_ == nullptr && fast_action_ != nullptr) {
+                    if (lp.end == lp.start + 1 && !uses_dma_fifo && fast_action_ != nullptr) {
                         const auto& bi = code[start_pc + lp.start + 1];
                         const auto& bf = flow.steps[lp.start + 1];
                         const bool body_unpred = (bi.mask_true == 15 && bi.mask_false == 15);
@@ -1648,7 +2417,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             e.PatchRel32(j_cb4, cb_fb);
                             e.PatchRel32(j_cb5, cb_fb);
                         }
-                        if (!shadow_mode && !may_emit_049 && hint_safe_hi > hint_safe_lo) {
+                        if (!shadow_mode && !may_emit_049 && shadow_saved_ == nullptr && hint_safe_hi > hint_safe_lo) {
                         auto resolve_loop_const_emit = [&](uint32_t sel, bool* is_imm, uint32_t* imm_val, uint32_t* reg_src) -> bool {
                             if (sel == 5u || sel == 6u) {
                                 *is_imm = true; *imm_val = bi.imm[sel - 5u]; return true;
@@ -1677,6 +2446,7 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
                             resolve_loop_const_emit(bi.out_emit[0], &f0_imm, &f0_val, &f0_reg) &&
                             resolve_loop_const_emit(bi.out_emit[1], &f1_imm, &f1_val, &f1_reg);
                         if (body_fifo_pair || body_fill_pair) {
+                            if (hint_safe_hi > 0x80u) had_const_reg_write = true;
                             const uint32_t inc = hint_safe_inc;
                             const uint32_t inc_shift = (inc == 1u) ? 0u : ((inc == 2u) ? 1u : ((inc == 4u) ? 2u : 3u));
                             // Guard 1: N <= step_budget (RAX holds N > 0)
@@ -1820,36 +2590,64 @@ Mme64JitFn Mme64Jit::CompileSlotInternal(uint32_t slot, const Mme64Interpreter::
         const size_t off = (tgt == 999u || tgt >= count) ? epilogue_off : step_off[tgt];
         e.PatchRel32(fixups[fi].j_off, off);
     }
-    if (used_cb_fast) {
+    const uint32_t zero_cf = cf_mask & (kCfEnd | kCfStopped | kCfLoop);
+    if (zero_cf != 0u) {
         e.Xor(RAX, RAX, false);
-        e.Store32(RBP, kOffCbFastRem, RAX);
+        if (cf_mask & kCfEnd) e.Store32(ctx_reg, kOffEndNext, RAX);
+        if (cf_mask & kCfStopped) e.Store32(ctx_reg, kOffStopped, RAX);
+        if (cf_mask & kCfLoop) e.Store32(ctx_reg, kOffLoopCount, RAX);
     }
-    if (stack) e.AddImm32(RSP, stack, true);
-    if (save15) e.Pop(R15);
-    if (save14) e.Pop(R14);
-    if (save13) e.Pop(R13);
-    if (save12) e.Pop(R12);
-    e.Pop(RBX);
-    e.Pop(RBP);
+    if (cf_mask & kCfBudget) {
+        e.StoreImm32(ctx_reg, kOffStepBudget, 4096u);
+    }
+    if (!leaf_mode) {
+        if (stack) e.AddImm32(RSP, stack, true);
+        if (save15) e.Pop(R15);
+        if (save14) e.Pop(R14);
+        if (save13) e.Pop(R13);
+        if (save12) e.Pop(R12);
+        e.Pop(RBX);
+        e.Pop(RBP);
+    }
     e.Ret();
     if (guard_fifo) {
         e.PatchRel32(short_jump, e.Size());
-        e.Lea(R14, RSP, plan.stack_bytes);
-        e.Mov(RDI, RBP, true);
-        e.Mov(RSI, R14, true);
-        e.MovImm32(RDX, required);
-        e.MovImm64(RAX, reinterpret_cast<uint64_t>(&PadShortFifo));
-        e.CallReg(RAX);
-        e.JmpRel32To(fifo_ready);
+        if (leaf_mode) {
+            e.Store64(RDI, kOffParams, RSI);
+            e.Store64(RDI, kOffParamCount, RDX);
+            e.Push(RDI);
+            e.Lea(RSI, RDI, kOffShortFifoPad);
+            e.MovImm32(RDX, required);
+            e.MovImm64(RAX, reinterpret_cast<uint64_t>(&PadShortFifo));
+            e.CallReg(RAX);
+            e.Pop(RDI);
+            e.Lea(RSI, RDI, kOffShortFifoPad);
+            e.JmpRel32To(fifo_ready);
+        } else {
+            e.Store64(RBP, kOffParams, R14);
+            e.Store64(RBP, kOffParamCount, RDX);
+            if (pad_in_ctx) {
+                e.Lea(R14, RBP, kOffShortFifoPad);
+            } else {
+                e.Lea(R14, RSP, plan.stack_bytes);
+            }
+            e.Mov(RDI, RBP, true);
+            e.Mov(RSI, R14, true);
+            e.MovImm32(RDX, required);
+            e.MovImm64(RAX, reinterpret_cast<uint64_t>(&PadShortFifo));
+            e.CallReg(RAX);
+            e.JmpRel32To(fifo_ready);
+        }
     }
 
     if (e.Overflowed()) return reject("overflow", count);
     mem_.Commit(slice, e.Size());
 
     auto fn = reinterpret_cast<Mme64JitFn>(slice.rx);
+    if (uses_dma_fifo) cf_mask |= kCfDmaFifo;
     if (!shadow_mode) {
         slots_[slot] = fn;
-        fast_slots_[slot] = {uses_dma_fifo ? nullptr : fn, cf_mask};
+        fast_slots_[slot] = {fn, uses_dma_fifo ? kCfDmaFifo : 0u};
         direct_[slot] = !has_cf && fixed_inputs ? fn : nullptr;
         impure_[slot] = is_impure;
         linear_[slot] = linear;
