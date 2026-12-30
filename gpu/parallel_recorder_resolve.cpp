@@ -2856,7 +2856,16 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 uint32_t last_no_ovl_sz[3][18]{};
                 uint32_t last_pid = 0;
                 const shader::CompiledPipeline* last_cp = nullptr;
-                bool local_has_wr = false;
+                const uint64_t ubo_base = self->ubo_ring_.GpuBase();
+                const uint64_t ubo_size = self->ubo_ring_.Capacity();
+                const auto map_ubo = [&](uint64_t address, uint32_t offset) -> const uint8_t* {
+                    if (!ubo_base || address < ubo_base || address - ubo_base >= ubo_size) return nullptr;
+                    return self->TryMapCbufHostPtr(address, offset, 16);
+                };
+                const auto exact = [&](uint64_t address, uint32_t bytes) {
+                    return resolve_internal::ExactWriterCovers(self->ssbo_hash_, self->ssbo_entries_,
+                                                               address, bytes);
+                };
                 bool local_dormant_gw = false;
                 bool local_ovl = false;
                 auto& my_cands = c->ovl_cands[wid & (kMaxWorkers - 1u)];
@@ -2873,10 +2882,11 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         (pid == 0u) ? nullptr : ((pid == last_pid) ? last_cp : self->pipe_cache_.FindById(pid));
                     last_pid = pid;
                     last_cp = cp;
-                    if (c->check_wr_ssbo && cp != nullptr && cp->has_wr_ssbo) {
-                        local_has_wr = true;
+                    const bool writes = c->check_wr_ssbo && cp && cp->has_wr_ssbo;
+                    if (writes && (!is_owner || ti) &&
+                        !resolve_internal::SharesWriterCheck(c->draws, c->draw_res, di))
                         my_wr_draws.push_back(di);
-                    }
+                    const auto pending_before = my_cands.size();
                     if (__builtin_expect(ti != nullptr, 0)) {
                         for (uint32_t ts = 0u; ts < 2u; ++ts) {
                             uint32_t m = ti->cb_guest_mask[ts];
@@ -2991,8 +3001,13 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                             }
                         }
                     }
+                    // An owner has finished patching its own block. Splices
+                    // may still replace it, and SSBO sources can still sync.
+                    if (writes && !ti && (my_cands.size() != pending_before ||
+                        !resolve_internal::DirectWritersCovered(*cp, *blk, map_ubo, exact)))
+                        my_wr_draws.push_back(di);
                 }
-                if (local_has_wr) c->any_draw_has_wr->store(true, std::memory_order_relaxed);
+                if (!my_wr_draws.empty()) c->any_draw_has_wr->store(true, std::memory_order_relaxed);
                 if (local_dormant_gw) c->any_dormant_gw->store(true, std::memory_order_relaxed);
                 if (local_ovl) c->any_ovl_cand->store(true, std::memory_order_relaxed);
             },

@@ -210,6 +210,43 @@ inline bool ExactWriterCovers(const std::vector<int32_t>& buckets, const Entries
            (!e.gw_active_size || size <= e.gw_active_size);
 }
 
+// Only immutable UBO descriptors can be proved during the owner pass.
+// The caller excludes splices and leaves all GPU-backed and indirect
+// sources for the ordered check after alias resolution.
+template<class Pipeline, class MapUbo, class Covers>
+inline bool DirectWritersCovered(const Pipeline& pipeline, const DrawCbufBlock& block,
+                                 MapUbo map_ubo, Covers covers) {
+    for (uint8_t i : pipeline.ssbo_binding_indices) {
+        const auto& b = pipeline.bindings[i];
+        if (!b.is_written) continue;
+        if (b.indirect_offset != UINT32_MAX || b.cbuf_index >= 18u || b.count != 1u ||
+            b.is_bare_pointer) return false;
+        const uint32_t st = shader::StageMaskToCbufStage(b.stage_mask);
+        const uint32_t bit = 1u << b.cbuf_index;
+        if (st >= 3 || !(block.valid_mask[st] & block.present_mask[st] & bit)) return false;
+        const auto& ce = block.Entry(st, b.cbuf_index);
+        if (ce.size < 16 || b.cbuf_offset > ce.size - 16) return false;
+        const auto* ptr = map_ubo(ce.host_va, b.cbuf_offset);
+        if (!ptr) return false;
+        uint64_t desc[2];
+        std::memcpy(desc, ptr, sizeof(desc));
+        const uint64_t va = desc[0] & 0xfffffffff0ull;
+        const uint64_t size = desc[1];
+        if (va < 0x100000ull || size < 4 || size > 64u * 1024u * 1024u || (size & 3u) ||
+            !covers(va, static_cast<uint32_t>(size))) return false;
+    }
+    return true;
+}
+
+inline bool SharesWriterCheck(const DrawPacket* draws, const DrawResources* resources, uint32_t di) {
+    const auto& dr = resources[di];
+    const auto* block = dr.cbufs;
+    if (!block || dr.tess || block->owner_draw >= di) return false;
+    const uint32_t owner = block->owner_draw;
+    return resources[owner].cbufs == block && !resources[owner].tess &&
+           draws[owner].pipeline_id == draws[di].pipeline_id;
+}
+
 // Slice the logical concatenation without copying any draw IDs. Producer
 // chunks may have very different numbers of shader writes.
 template<size_t N, class Fn>

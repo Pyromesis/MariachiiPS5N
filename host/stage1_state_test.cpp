@@ -1244,6 +1244,64 @@ void CheckWriterCoverage() {
     slot = 1;
     CHECK(!covers(1));
 
+    // A stable, direct descriptor can use the owner's proof. Aliases,
+    // indirect pointers and distinct pipelines retain the full late check.
+    entries[0] = owner;
+    slot = 0;
+    DrawFrameArenas arena;
+    arena.Reserve();
+    auto* block = arena.AllocCbufBlock(1, 0);
+    block->stage_off[0] = 0;
+    block->present_mask[0] = block->valid_mask[0] = 1u;
+    block->Entry(0, 0) = {0x400000, 0x300000, 32, 0, 0, 0, 0};
+    struct Writer {
+        std::array<uint8_t, 1> ssbo_binding_indices{0};
+        mariachii::shader::DescriptorBindingSpec bindings[1];
+    } pipeline{};
+    auto& spec = pipeline.bindings[0];
+    spec.type = 1;
+    spec.stage_mask = 1;
+    spec.is_written = true;
+    spec.cbuf_offset = 16;
+    uint64_t descriptor[]{va | 7, 8192};
+    const auto stable = [&] {
+        return DirectWritersCovered(pipeline, *block, [&](uint64_t host, uint32_t off) {
+            return host == 0x300000 && off == 16 ? descriptor : nullptr;
+        }, [&](uint64_t address, uint32_t size) { return ExactWriterCovers(buckets, entries, address, size); });
+    };
+    CHECK(stable());
+    spec.indirect_offset = 0;
+    CHECK(!stable());
+    spec.indirect_offset = UINT32_MAX;
+    block->Entry(0, 0).host_va += 16;
+    CHECK(!stable());
+    block->Entry(0, 0).host_va -= 16;
+    block->Entry(0, 0).size = 31;
+    CHECK(!stable());
+    block->Entry(0, 0).size = 32;
+    entries[0].gw_active_size = 4096;
+    CHECK(!stable());
+    descriptor[1] = 4096;
+    CHECK(stable());
+    block->valid_mask[0] = 0;
+    CHECK(!stable());
+    DrawResources res[2]{};
+    DrawPacket draws[2]{};
+    draws[0].pipeline_id = draws[1].pipeline_id = 1;
+    res[0].tess = res[1].tess = nullptr;
+    res[0].cbufs = res[1].cbufs = block;
+    CHECK(!SharesWriterCheck(draws, res, 0));
+    CHECK(SharesWriterCheck(draws, res, 1));
+    draws[1].pipeline_id = 2;
+    CHECK(!SharesWriterCheck(draws, res, 1));
+    draws[1].pipeline_id = 1;
+    DrawTessInfo tess{};
+    res[1].tess = &tess;
+    CHECK(!SharesWriterCheck(draws, res, 1));
+    res[1].tess = nullptr;
+    res[0].cbufs = nullptr;
+    CHECK(!SharesWriterCheck(draws, res, 1));
+
     std::vector<uint32_t> lists[4];
     for (uint32_t i = 0; i < 1027; ++i) lists[i < 7 ? 0 : i < 1026 ? 2 : 3].push_back(i);
     uint32_t next = 0;
