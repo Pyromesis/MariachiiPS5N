@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2026 Mariachii contributors
+// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Memory the guest gives back must stop being reachable through its old GPU addresses.
