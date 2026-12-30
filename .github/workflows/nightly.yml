@@ -5,10 +5,16 @@ name: Nightly PS5 Pre-Release
 on:
   push:
     branches: [main]
+  repository_dispatch:
+    types: [ps5-mesa-updated]
   workflow_dispatch:
     inputs:
       build_id:
         description: "Optional custom build ID suffix (defaults to 7-char commit SHA)"
+        required: false
+        default: ""
+      ps5_mesa_ref:
+        description: "Optional PS5_Mesa commit/branch override (defaults to latest PS5_Mesa main)"
         required: false
         default: ""
       force_rebuild_deps:
@@ -27,7 +33,7 @@ concurrency:
 env:
   SOURCE_KIT_TAG: "01.000.004"
   PS5_MESA_REPO: "https://github.com/mihawk-99/PS5_Mesa.git"
-  PS5_MESA_REF: "a5d38abe5c55545d7babc97422249b34e2055252"
+  PS5_MESA_BRANCH: "main"
   KEEP_NIGHTLY_RELEASES: "15"
 
 jobs:
@@ -42,9 +48,10 @@ jobs:
         with:
           fetch-depth: 25
 
-      - name: Resolve Nightly Build Identity
+      - name: Resolve Nightly Build Identity & Latest PS5_Mesa
         env:
           INPUT_BUILD_ID: ${{ inputs.build_id }}
+          INPUT_PS5_MESA_REF: ${{ inputs.ps5_mesa_ref }}
         run: |
           set -euo pipefail
           short_sha=$(git rev-parse --short=7 HEAD)
@@ -53,6 +60,22 @@ jobs:
           build_id="${INPUT_BUILD_ID:-$short_sha}"
           if [[ ! "$build_id" =~ ^[A-Za-z0-9._-]{1,28}$ ]]; then
             echo "::error::Invalid build_id '$build_id' (must match ^[A-Za-z0-9._-]{1,28}$)"
+            exit 1
+          fi
+          mesa_req="${INPUT_PS5_MESA_REF:-$PS5_MESA_BRANCH}"
+          if [[ "$mesa_req" =~ ^[0-9a-f]{40}$ ]]; then
+            mesa_sha="$mesa_req"
+          else
+            mesa_sha=$(git ls-remote "$PS5_MESA_REPO" "refs/heads/${mesa_req}" | awk 'NR==1 {print $1}')
+            if [[ -z "$mesa_sha" ]]; then
+              mesa_sha=$(git ls-remote "$PS5_MESA_REPO" "refs/tags/${mesa_req}^{}" | awk 'NR==1 {print $1}')
+            fi
+            if [[ -z "$mesa_sha" ]]; then
+              mesa_sha=$(git ls-remote "$PS5_MESA_REPO" "refs/tags/${mesa_req}" | awk 'NR==1 {print $1}')
+            fi
+          fi
+          if [[ ! "$mesa_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve PS5_Mesa ref '${mesa_req}' from ${PS5_MESA_REPO}"
             exit 1
           fi
           display_version="Nightly-${build_id}"
@@ -66,8 +89,9 @@ jobs:
             echo "REV12=$rev12"
             echo "FULL_SHA=$full_sha"
             echo "BUILD_DATE=$build_date"
+            echo "PS5_MESA_REF=$mesa_sha"
           } >> "$GITHUB_ENV"
-          echo "Resolved Nightly build: $display_version (tag=$tag_name, commit=$rev12)"
+          echo "Resolved Nightly build: $display_version (tag=$tag_name, commit=$rev12, PS5_Mesa=${mesa_sha:0:12})"
 
       - name: Run Offline Packaging & Display-Version Unit Tests
         run: |
