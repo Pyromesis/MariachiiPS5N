@@ -7,7 +7,7 @@ from pathlib import Path
 LEDGER = "LICENSES/Lichii-history.txt"
 LEDGER_HASH = "548391188e48d1a3e3c4f3eefe4c91b80f2a2ddcba5add3c7cb0486580797dd3"
 # Sorted path, NUL and file digest after the recompiler patch and before restoring notices.
-INPUT_HASH = "a599b8874e66f963d9afa394c40a1ea9b7af818c51cc40ac9cf89438a3ac242a"
+INPUT_HASH = "99488907d33461f992107532cc60d3503a7e02e9882db2f13526dfbcd8b78868"
 SHADER = "gpu/shaders/astc_decoder.comp"
 # These drivers and legacy RPC interfaces are outside the PS5 build.
 OMIT = ("sources/PS5_Mesa/src/amd/vpelib/",
