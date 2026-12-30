@@ -192,6 +192,39 @@ inline bool GwPointInRange(uint64_t va, uint64_t base, uint64_t size) noexcept {
     return size != 0ull && va >= base && (va - base) < size;
 }
 
+inline size_t StorageBucket(uint64_t gva, size_t mask) {
+    const uint64_t h = (gva >> 4) * 0x9e3779b97f4a7c15ull;
+    return static_cast<size_t>(h ^ (h >> 33)) & mask;
+}
+
+// Only an exact resident writer can prove coverage. Collisions, subranges
+// and partially active allocations still go through the interval index.
+template<class Entries>
+inline bool ExactWriterCovers(const std::vector<int32_t>& buckets, const Entries& entries,
+                              uint64_t gva, uint32_t size) {
+    if (buckets.empty() || !size) return false;
+    const auto idx = static_cast<size_t>(buckets[StorageBucket(gva, buckets.size() - 1)]);
+    if (idx >= entries.size()) return false;
+    const auto& e = entries[idx];
+    return e.guest_va == gva && e.gpu_written && e.host_va[0] && size <= e.size &&
+           (!e.gw_active_size || size <= e.gw_active_size);
+}
+
+// Slice the logical concatenation without copying any draw IDs. Producer
+// chunks may have very different numbers of shader writes.
+template<size_t N, class Fn>
+inline void VisitWriteCandidates(const std::vector<uint32_t> (&lists)[N], uint32_t begin,
+                                 uint32_t end, Fn visit) {
+    for (const auto& list : lists) {
+        if (begin >= end) break;
+        const uint32_t n = static_cast<uint32_t>(list.size());
+        if (begin < n) visit(list.data() + begin, std::min(end, n) - begin);
+        if (end <= n) break;
+        end -= n;
+        begin = begin > n ? begin - n : 0u;
+    }
+}
+
 using BdaSpanEntry = mariachii::gpu::BdaSpanEntry;
 using BdaMergeScratch = mariachii::gpu::BdaMergeScratch;
 

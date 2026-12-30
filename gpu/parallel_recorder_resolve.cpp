@@ -2811,7 +2811,8 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     const bool check_gfx_wr_ssbo = pipe_cache_.HasAnyGraphicsSsboWrite();
     std::atomic<bool> any_draw_has_wr_ssbo{false};
     std::atomic<bool> any_dormant_cb_gw{false};
-    std::vector<uint32_t> wr_ssbo_draws[kMaxWorkers];
+    auto& wr_ssbo_draws = worker_write_candidates_;
+    for (auto& ids : wr_ssbo_draws) ids.clear();
     const bool gw_cb_ran = (!gpu_written_ranges_.empty() && n > 0u);
     if (gw_cb_ran) {
         struct CbOvlCand {
@@ -2860,6 +2861,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 bool local_ovl = false;
                 auto& my_cands = c->ovl_cands[wid & (kMaxWorkers - 1u)];
                 auto& my_wr_draws = c->wr_draws[wid & (kMaxWorkers - 1u)];
+                if (c->check_wr_ssbo) my_wr_draws.reserve(end - begin);
                 std::vector<const GpuSsboRange*> tmp_ovl;
                 for (uint32_t di = begin; di < end; ++di) {
                     DrawCbufBlock* blk = c->draw_res[di].cbufs;
@@ -3331,6 +3333,8 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 const uint64_t max_e = self->all_gw_max_e_;
                 auto is_covered = [&](uint64_t gva, uint32_t sz) -> bool {
                     if (all_gw.empty() || gva < min_g || gva >= max_e) return false;
+                    if (resolve_internal::ExactWriterCovers(self->ssbo_hash_, self->ssbo_entries_, gva, sz))
+                        return true;
                     if (!self->AllGwBloomMayContainPoint(gva)) return false;
                     const uint64_t g_end = gva + sz;
                     size_t lo = 0, hi = all_gw.size();
@@ -3350,13 +3354,16 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 const shader::CompiledPipeline* chk_cp = nullptr;
                 const DrawCbufBlock* last_chk_blk = nullptr;
                 uint32_t last_chk_pid = 0u;
-                struct CovSrcSlot { uint64_t src; uint32_t off; uint32_t ind; };
+                struct CovSrcSlot { uint64_t host, guest; uint32_t size, off, ind; };
                 struct CovGvaSlot { uint64_t gva; uint32_t sz; uint32_t pad; };
-                CovSrcSlot cov_src_tab[16]{};
-                CovGvaSlot cov_gva_tab[16]{};
+                constexpr uint32_t kCoverageSlots = 64;
+                CovSrcSlot cov_src_tab[kCoverageSlots]{};
+                CovGvaSlot cov_gva_tab[kCoverageSlots]{};
                 const uint32_t i_end = (draw_ids != nullptr) ? cnt : end;
                 const uint32_t i_beg = (draw_ids != nullptr) ? 0u : begin;
                 for (uint32_t idx_i = i_beg; idx_i < i_end; ++idx_i) {
+                    if (draw_ids && idx_i + 6u < i_end)
+                        __builtin_prefetch(&c->draw_res[draw_ids[idx_i + 6u]], 0, 1);
                     const uint32_t di = (draw_ids != nullptr) ? draw_ids[idx_i] : idx_i;
                     const uint32_t pid = c->draws[di].pipeline_id;
                     if (pid == 0u) continue;
@@ -3381,15 +3388,15 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         uint64_t sgva = 0ull, ssz = 0ull;
                         const auto cs = dr_chk.GetCbufSlot(st_idx, b.cbuf_index);
                         const uint64_t src_key = cs.has_valid ? cs.host_va : cs.guest_va;
-                        const uint32_t src_h = static_cast<uint32_t>((src_key >> 6) ^ (b.cbuf_offset >> 2) ^ b.indirect_offset) & 15u;
-                        if (src_key != 0ull && cov_src_tab[src_h].src == src_key &&
-                            cov_src_tab[src_h].off == b.cbuf_offset && cov_src_tab[src_h].ind == b.indirect_offset) {
-                            continue;
-                        }
                         if (shader::IsHandleProgramSsboBinding(b) || shader::IsBdaBufferTableBinding(b) || shader::IsBdaSpanTableBinding(b)) {
                             c->any_unreg->store(true, std::memory_order_relaxed);
                             return;
                         }
+                        const auto src_h = ((src_key >> 6) ^ (src_key >> 14) ^ (b.cbuf_offset >> 2) ^
+                                            b.indirect_offset) & (kCoverageSlots - 1u);
+                        auto& prev = cov_src_tab[src_h];
+                        if (src_key && prev.host == cs.host_va && prev.guest == cs.guest_va &&
+                            prev.size == cs.size && prev.off == b.cbuf_offset && prev.ind == b.indirect_offset) continue;
                         const bool is_bindless_cbuf = shader::IsBindlessCbufBinding(b);
                         const bool is_bindless_table = shader::IsBindlessCbufTableBinding(b);
                         const bool has_indirect = shader::IsIndirectSsboBinding(b);
@@ -3456,7 +3463,8 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                             } else if (ssz >= 16u && ssz <= 64u * 1024u * 1024u) {
                                 wsz = static_cast<uint32_t>(ssz);
                             }
-                            const uint32_t gva_h = static_cast<uint32_t>((sgva >> 6) ^ (sgva >> 18)) & 15u;
+                            const uint32_t gva_h = static_cast<uint32_t>((sgva >> 6) ^ (sgva >> 18)) &
+                                                   (kCoverageSlots - 1u);
                             if (!(cov_gva_tab[gva_h].gva == sgva && wsz <= cov_gva_tab[gva_h].sz)) {
                                 if (!is_covered(sgva, wsz)) {
                                     c->any_unreg->store(true, std::memory_order_relaxed);
@@ -3465,7 +3473,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                                 cov_gva_tab[gva_h] = {sgva, wsz, 0u};
                             }
                             if (src_key != 0ull) {
-                                cov_src_tab[src_h] = {src_key, b.cbuf_offset, b.indirect_offset};
+                                prev = {cs.host_va, cs.guest_va, cs.size, b.cbuf_offset, b.indirect_offset};
                             }
                         }
                     }
@@ -3476,36 +3484,20 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 }
             };
             if (gw_cb_ran) {
-                size_t total_wr_cand = 0u;
-                for (uint32_t wi = 0u; wi < kMaxWorkers; ++wi) total_wr_cand += wr_ssbo_draws[wi].size();
-                if (total_wr_cand == 0u) {
-                    // No candidate draws with written SSBOs.
-                } else if (total_wr_cand <= 256u) {
-                    for (uint32_t wi = 0u; wi < kMaxWorkers && !unreg_flag.load(std::memory_order_relaxed); ++wi) {
-                        if (!wr_ssbo_draws[wi].empty()) {
-                            check_wr_list(wr_ssbo_draws[wi].data(),
-                                          static_cast<uint32_t>(wr_ssbo_draws[wi].size()), 0u, 0u, 0u, &wr_ctx);
-                        }
-                    }
-                } else {
-                    struct WrCandParWrap {
-                        WrChkCtx* ctx;
-                        decltype(check_wr_list)* fn;
-                        const std::vector<uint32_t>* lists;
-                    } wcp{&wr_ctx, &check_wr_list, wr_ssbo_draws};
-                    RunParallelExact(
-                        kMaxWorkers, kMaxWorkers,
-                        [](uint32_t begin, uint32_t end, uint32_t wid, void* u) {
-                            auto* w = static_cast<WrCandParWrap*>(u);
-                            for (uint32_t wi = begin; wi < end && !w->ctx->any_unreg->load(std::memory_order_relaxed); ++wi) {
-                                if (!w->lists[wi].empty()) {
-                                    (*w->fn)(w->lists[wi].data(),
-                                             static_cast<uint32_t>(w->lists[wi].size()), 0u, 0u, wid, w->ctx);
-                                }
-                            }
-                        },
-                        &wcp);
-                }
+                uint32_t total = 0;
+                for (const auto& ids : wr_ssbo_draws) total += static_cast<uint32_t>(ids.size());
+                struct WrCandidates {
+                    WrChkCtx* ctx;
+                    decltype(check_wr_list)* fn;
+                } job{&wr_ctx, &check_wr_list};
+                RunParallelExact(total, kMaxWorkers,
+                    [](uint32_t begin, uint32_t end, uint32_t wid, void* data) {
+                        auto* w = static_cast<WrCandidates*>(data);
+                        resolve_internal::VisitWriteCandidates(w->ctx->self->worker_write_candidates_, begin, end,
+                            [&](const uint32_t* ids, uint32_t count) {
+                                (*w->fn)(ids, count, 0, 0, wid, w->ctx);
+                            });
+                    }, &job);
             } else {
                 struct WrParWrap {
                     WrChkCtx* ctx;
@@ -3600,9 +3592,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
 
     auto find_probed_ssbo_sz = [&](uint64_t gva) -> uint32_t {
         if (ssbo_hash_.empty() || gva < 0x100000ull) return 0u;
-        uint64_t h = (gva >> 4) * 0x9e3779b97f4a7c15ull;
-        h ^= h >> 33;
-        size_t slot = static_cast<size_t>(h) & (kSsboCacheBuckets - 1u);
+        size_t slot = resolve_internal::StorageBucket(gva, kSsboCacheBuckets - 1u);
         for (size_t pr = 0; pr < 64u; ++pr) {
             const int32_t idx = ssbo_hash_[slot];
             if (idx < 0) break;
@@ -3623,9 +3613,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     };
     auto mark_probed_ssbo = [&](uint64_t gva) {
         if (ssbo_hash_.empty() || gva < 0x100000ull) return;
-        uint64_t h = (gva >> 4) * 0x9e3779b97f4a7c15ull;
-        h ^= h >> 33;
-        size_t slot = static_cast<size_t>(h) & (kSsboCacheBuckets - 1u);
+        size_t slot = resolve_internal::StorageBucket(gva, kSsboCacheBuckets - 1u);
         for (size_t pr = 0; pr < 64u; ++pr) {
             const int32_t idx = ssbo_hash_[slot];
             if (idx < 0) return;
@@ -8848,7 +8836,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                       prof_ro_cnt, prof_ro_lt4k, prof_lrg_cnt,
                       parallel_def_cb ? static_cast<size_t>(job_def_cb_cnt_.load(std::memory_order_relaxed)) : deferred_cbufs_.size(),
                       rt_pool_active_, vol_pool_active_, depth_pool_active_);
-        platform::Log("PROF_LIVE_PAR: pub=%.2f wr_chk=%.2f copy=%.2f gw=%.2f bset=%.2f ssbo=%.2f tex=%.2f ms",
+        platform::Log("PROF_LIVE_PAR: pub=%.2f wr_chk=%.3f copy=%.2f gw=%.2f bset=%.2f ssbo=%.2f tex=%.2f ms",
                       static_cast<double>(pub_geom_ns) / 1e6,
                       static_cast<double>(wr_chk_ns) / 1e6,
                       static_cast<double>(job_prof_par_w0_ns_[0]) / 1e6,

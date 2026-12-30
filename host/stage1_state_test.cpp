@@ -1059,6 +1059,51 @@ void CheckDirectDrawMacroShadowMask() {
     CHECK(fe->Draws()[0].first_vertex == 0u);
 }
 
+void CheckWriterCoverage() {
+    using namespace mariachii::gpu::resolve_internal;
+    struct Owner {
+        uint64_t guest_va, host_va[2];
+        uint32_t size, gw_active_size;
+        bool gpu_written;
+    };
+    constexpr uint64_t va = 0x100000;
+    Owner owner{va, {0x8000, 0}, 8192, 0, true};
+    std::vector<Owner> entries{owner};
+    std::vector<int32_t> buckets(8, -1);
+    auto& slot = buckets[StorageBucket(va, 7)];
+    const auto covers = [&](uint32_t size) { return ExactWriterCovers(buckets, entries, va, size); };
+    CHECK(!covers(1));
+    slot = 0;
+    CHECK(covers(8192) && !covers(8193));
+    entries[0].gw_active_size = 64;
+    CHECK(covers(64) && !covers(65));
+    entries[0].guest_va += 16;
+    CHECK(!covers(1));
+    entries[0] = owner;
+    entries[0].gpu_written = false;
+    CHECK(!covers(1));
+    entries[0] = owner;
+    entries[0].host_va[0] = 0;
+    CHECK(!covers(1));
+    slot = 1;
+    CHECK(!covers(1));
+
+    std::vector<uint32_t> lists[4];
+    for (uint32_t i = 0; i < 1027; ++i) lists[i < 7 ? 0 : i < 1026 ? 2 : 3].push_back(i);
+    uint32_t next = 0;
+    for (uint32_t lane = 0; lane < 4; ++lane) {
+        uint32_t count = 0;
+        VisitWriteCandidates(lists, 1027 * lane / 4, 1027 * (lane + 1) / 4,
+            [&](const uint32_t* ids, uint32_t n) {
+                for (uint32_t i = 0; i < n; ++i) CHECK(ids[i] == next++);
+                count += n;
+            });
+        CHECK(count == 256 || count == 257);
+    }
+    CHECK(next == 1027);
+    VisitWriteCandidates(lists, 0, 0, [](const uint32_t*, uint32_t) { CHECK(false); });
+}
+
 void CheckSnapshotDrawReads() {
     SnapshotDrawReads reads;
     reads.Begin(131, true);
@@ -1830,6 +1875,7 @@ int main(int argc, char** argv) {
     CheckVerifiedIndirect();
     CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
+    CheckWriterCoverage();
     CheckSnapshotDrawReads();
     CheckBdaSpanOwnership();
     CheckMergePriorityBdaSpans();

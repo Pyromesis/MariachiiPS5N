@@ -2677,6 +2677,7 @@ private:
     void CommitDeferredGwGrowths();
     std::vector<uint32_t> frame_written_gw_indices_;
     std::vector<uint32_t> worker_written_gw_[kMaxWorkers];
+    std::vector<uint32_t> worker_write_candidates_[kMaxWorkers];
     std::vector<uint32_t> recent_written_gw_ring_[4];
     uint32_t gw_written_list_epoch_ = 1u;
     void AdvanceGwWrittenListEpoch() {
