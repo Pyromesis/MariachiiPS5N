@@ -81,26 +81,35 @@ struct BdaSpanDedupSlot {
 // Workers own full 32-draw words. Keep the guest pointer walk in draw order
 // without searching every pipeline a second time after the workers join.
 struct SnapshotDrawReads {
-    std::vector<uint32_t> fills;
-    bool indexed = false;
+    struct Index {
+        std::vector<uint32_t> words;
+        bool enabled = false;
 
-    void Begin(size_t n, bool collect) {
-        indexed = collect;
-        if (collect) fills.assign((n + 31u) / 32u, 0u);
-    }
-    void AddFill(uint32_t di) {
-        if (indexed) fills[di >> 5] |= 1u << (di & 31);
-    }
-    size_t NextFill(size_t i, size_t n) const {
-        if (!indexed || i >= n) return i;
-        size_t word = i >> 5;
-        uint32_t bits = fills[word] & (UINT32_MAX << (i & 31));
-        while (!bits) {
-            if (++word == fills.size()) return n;
-            bits = fills[word];
+        void Begin(size_t n, bool collect) {
+            enabled = collect;
+            if (collect) words.assign((n + 31u) / 32u, 0u);
         }
-        return word * 32u + static_cast<unsigned>(__builtin_ctz(bits));
+        void Add(uint32_t di) {
+            if (enabled) words[di >> 5] |= 1u << (di & 31);
+        }
+        size_t Next(size_t i, size_t n) const {
+            if (!enabled || i >= n) return i;
+            size_t word = i >> 5;
+            uint32_t bits = words[word] & (UINT32_MAX << (i & 31));
+            while (!bits) {
+                if (++word == words.size()) return n;
+                bits = words[word];
+            }
+            return word * 32u + static_cast<unsigned>(__builtin_ctz(bits));
+        }
+    } fills, feedback;
+
+    void Begin(size_t n, bool collect, bool collect_feedback = false) {
+        fills.Begin(n, collect);
+        feedback.Begin(n, collect_feedback);
     }
+    void AddFill(uint32_t di) { fills.Add(di); }
+    size_t NextFill(size_t i, size_t n) const { return fills.Next(i, n); }
 
     // Bindless demand reads draw descriptors. Pointer fills can dereference
     // uniforms and change guest bytes. An existing indirect IB can be rebound.

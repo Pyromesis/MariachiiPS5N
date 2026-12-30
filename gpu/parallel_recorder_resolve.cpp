@@ -3541,7 +3541,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         next_tex_draw_.store(0, std::memory_order_relaxed);
         frame_has_quad_draws_.store(0u, std::memory_order_relaxed);
 
-        snapshot_draw_reads_.Begin(n, pipe_cache_.HasAnyPtrListFill());
+        snapshot_draw_reads_.Begin(n, pipe_cache_.HasAnyPtrListFill(), ctx_ && ctx_->has_transform_feedback);
         DispatchWorkers(WorkerJobKind::ResolveTextures, kMaxWorkers);
         early_bindings = false;
         for (uint32_t w = 0u; w < kMaxWorkers; ++w) {
@@ -6134,6 +6134,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     // fragment or trigger cascading mid-frame SSBO relocations.
     draw_xfb_res_.clear();
     if (ctx_ != nullptr && ctx_->has_transform_feedback) {
+        const auto& feedback = snapshot_draw_reads_.feedback;
         auto hash_xfb_guest = [&](uint64_t gva, uint64_t len) -> uint64_t {
             if (!HasDirtyPageTracking() || !fastmem_base || (!translate_span && !translate_va) || len == 0ull) {
                 return 0ull;
@@ -6193,7 +6194,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         };
         struct XfbSpan { uint64_t va; uint64_t end; uint32_t write_di; uint64_t hva; uint32_t hsz; };
         std::vector<XfbSpan> xfb_spans;
-        for (size_t di = 0; di < n; ++di) {
+        for (size_t di = feedback.Next(0, n); di < n; di = feedback.Next(di + 1, n)) {
             const DrawXfbInfo* xi = draw_res[di].xfb;
             if (xi == nullptr || xi->buf_enable_mask == 0u) continue;
             for (uint32_t b = 0u; b < 4u; ++b) {
@@ -6306,7 +6307,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             EvictStaleXfbSsbos(cur_frame32, nullptr, nullptr, 0u);
         }
         const uint64_t ssbo_base_xfb = ssbo_pool_.GpuBase();
-        if (!xfb_spans.empty()) for (size_t di = 0; di < n; ++di) {
+        if (!xfb_spans.empty()) for (size_t di = feedback.Next(0, n); di < n; di = feedback.Next(di + 1, n)) {
             const DrawXfbInfo* xi = draw_res[di].xfb;
             if (xi == nullptr || xi->buf_enable_mask == 0u) continue;
             if (draw_xfb_res_.empty()) draw_xfb_res_.resize(n);

@@ -3459,6 +3459,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                 frame_has_quad_draws_.store(1u, std::memory_order_relaxed);
             }
             auto& dr = draw_res[di];
+            // Transform feedback can have a target even on an unresolved pipeline.
+            if (snapshot_draw_reads_.feedback.enabled && __builtin_expect(dr.xfb != nullptr, 0))
+                snapshot_draw_reads_.feedback.Add(di);
             uint32_t db_cnt = 0u;
             DrawBoundSlot* const db = MutableDrawBoundsFor(di, &db_cnt);
             const bool indirect_ib = dr.indirect_gpu_va && dr.ib_in_ssbo;

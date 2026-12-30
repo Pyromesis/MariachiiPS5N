@@ -1326,7 +1326,20 @@ void CheckSnapshotDrawReads() {
     std::vector<size_t> seen;
     for (size_t i = reads.NextFill(0, 131); i < 131; i = reads.NextFill(i + 1, 131)) seen.push_back(i);
     CHECK((seen == std::vector<size_t>{0, 31, 32, 64, 127, 130}));
+    reads.Begin(259, false, true);
+    CHECK(reads.feedback.Next(0, 259) == 259);
+    for (uint32_t di : {258u, 33u, 128u, 31u, 33u}) reads.feedback.Add(di);
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        seen.clear();
+        for (size_t di = reads.feedback.Next(0, 259); di < 259; di = reads.feedback.Next(di + 1, 259))
+            seen.push_back(di);
+        CHECK((seen == std::vector<size_t>{31, 33, 128, 258}));
+    }
+    CHECK(reads.NextFill(12, 259) == 12);
+    reads.Begin(33, true, true);
+    CHECK(reads.feedback.Next(0, 33) == 33);
     reads.Begin(33, true);
+    CHECK(reads.feedback.Next(1, 33) == 1);
     CHECK(reads.NextFill(0, 33) == 33);
     reads.Begin(33, false);
     for (uint32_t i = 0; i <= 33; ++i) CHECK(reads.NextFill(i, 33) == i);
