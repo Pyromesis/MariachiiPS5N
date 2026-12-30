@@ -363,7 +363,7 @@ private:
     pthread_cond_t main_sched_cv_ = PTHREAD_COND_INITIALIZER;
     pthread_cond_t main_mutex_cv_ = PTHREAD_COND_INITIALIZER;
     pthread_cond_t main_addr_cv_ = PTHREAD_COND_INITIALIZER;
-    uint64_t program_id_ = 0x0100000000010000ull;
+    uint64_t program_id_ = IpcHle::kHomebrewProgramId;
     bool is_nro_ = false;
     uint64_t guest_total_mem_ = kDefaultGuestTotalMem;
     uint64_t system_resource_size_ = 0x8000000ull;

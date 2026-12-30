@@ -17,6 +17,16 @@ using namespace mariachii;
 
 namespace {
 
+int TestHomebrewIdentity() {
+    auto kernel = std::make_unique<mariachii::kernel::Microkernel>();
+    const uint64_t fallback = kernel->ProgramId();
+    if (fallback != mariachii::kernel::IpcHle::kHomebrewProgramId ||
+        (fallback >> 56) == 1 || (fallback >> 56) == 4 || !fallback) return 1;
+    constexpr uint64_t supplied = 0x53414d504c450001ull;
+    kernel->SetProgramId(supplied);
+    return kernel->ProgramId() == supplied ? 0 : 1;
+}
+
 // Exercise the same single-batch entry point used by the main thread. A FIFO
 // wake must interrupt the loop once, then let the following batch finish.
 int TestMainBatchWake() {
@@ -2393,6 +2403,7 @@ int TestResetSignalVsClearEvent() {
 } // namespace
 
 int RunCoreSchedSelfTest() {
+    if (TestHomebrewIdentity() != 0) return 1;
     if (TestMainBatchWake() != 0) return 1;
     if (TestAddressHandoff() != 0) return 1;
     if (TestMutexHandoff() != 0) return 1;

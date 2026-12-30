@@ -1628,7 +1628,7 @@ void TestNupArchiveAndRomFs() {
     // Build a valid minimal NUP v1 with 1 standalone update package:
     //   dir 0: "" (root), dir 1: "exefs", dir 2: "romfs", dir 3: "menu"
     //   file 0: "main" (raw, dummy bytes)
-    //   file 1: "main.npdm" (zstd, valid META + ACI0 with synthetic program_id 0x0100000000010000)
+    //   file 1: "main.npdm" (zstd, valid META + ACI0 with synthetic program ID)
     //   file 2: "Wheel.png" (raw, inside romfs/)
     //   file 3: "Banner.jpg" (zstd, inside romfs/menu/)
     std::vector<uint8_t> npdm(0x98, 0);
@@ -1638,7 +1638,7 @@ void TestNupArchiveAndRomFs() {
     std::memcpy(npdm.data() + 0x70, &aci_off, 4);
     std::memcpy(npdm.data() + 0x74, &aci_sz, 4);
     std::memcpy(npdm.data() + 0x80, "ACI0", 4);
-    const uint64_t tid = 0x0100000000010000ull;
+    const uint64_t tid = 0x53594E5448455449ull;
     std::memcpy(npdm.data() + 0x90, &tid, 8);
 
     std::vector<uint8_t> f_main(256, 0x5Au);

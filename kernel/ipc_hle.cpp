@@ -382,6 +382,7 @@ void IpcHle::SetOunceHomebrewMode(bool enabled) {
 void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
                   gpu::Stage1FrontEnd* stage1, gpu::ParallelRecorder* recorder,
                   memory::GuestMemory* guest_mem) {
+    if (!save_dir_[0]) SetProgramId(program_id_);
     read_stages_.reset(new (std::nothrow) ReadStage[4]);
     overwritten_units_ = 0;
     g_ounce_tipc_move_handles.store(false, std::memory_order_relaxed);

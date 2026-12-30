@@ -101,6 +101,8 @@ enum class ServiceKind : uint32_t {
 // - fsp-srv, appletOE/AE (am), time:u, set, audout:u
 class IpcHle {
 public:
+    // "HOMEBREW" is used only until a loader supplies an application ID.
+    static constexpr uint64_t kHomebrewProgramId = 0x484F4D4542524557ull;
     static constexpr size_t kMaxHandles = 8192;
     static constexpr uint32_t kHidShmemHandle = 0x20001u;
     static constexpr uint32_t kTimeShmemHandle = 0x20002u;
@@ -607,7 +609,7 @@ public:
 #endif
 
 private:
-    char save_dir_[256] = "/data/mariachii/save/0100000000010000";
+    char save_dir_[256]{};
     char sdmc_dir_[256] = "/data/mariachii/sdmc";
     bool headless_fast_present_ = false;
     bool uncapped_ = false;
@@ -651,7 +653,7 @@ private:
     uint32_t supported_languages_ = 0u;
     unsigned system_language_ = 0;
     bool ReplyLanguageQuery(uint32_t* tls, uint32_t cmd, const uint32_t* args, bool domain);
-    uint64_t program_id_ = 0x0100000000010000ull;
+    uint64_t program_id_ = kHomebrewProgramId;
     uint64_t vromfs_reads_ = 0;
     uint64_t overwritten_units_ = 0;
     std::atomic<uint64_t> storage_pace_until_ns_{0};
