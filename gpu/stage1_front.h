@@ -564,16 +564,18 @@ private:
     }
     inline void ResetUnregVb() {
         vb_unreg_summary_ = 0;
-        vb_unreg_last_ = UINT64_MAX;
+        std::memset(vb_unreg_last_, 0, sizeof(vb_unreg_last_));
         vb_unreg_fold_mask_ = 0;
         std::memset(vb_unreg_bloom_, 0, sizeof(vb_unreg_bloom_));
     }
-    inline void MarkUnregVb(uint64_t gva, uint64_t bytes) {
+    inline void MarkUnregVb(uint32_t stream, uint64_t gva, uint64_t bytes) {
         if (__builtin_expect(gva < 0x100000ull || !bytes || bytes > kMaxSnapshotSpan || gva > UINT64_MAX - bytes, 0)) return;
         const uint64_t first = gva >> 18, last = (gva + bytes - 1) >> 18;
         const uint64_t key = (first << 7) | (last - first);
-        if (key == vb_unreg_last_) return;
-        vb_unreg_last_ = key;
+        // Successive draws interleave vertex streams and the index buffer.
+        // Key the full page interval so a longer limit still extends coverage.
+        if (key == vb_unreg_last_[stream]) return;
+        vb_unreg_last_[stream] = key;
         const uint32_t a = UnregWord(first >> 6), b = UnregWord(last >> 6);
         const uint64_t left = UINT64_MAX << (first & 63), right = UINT64_MAX >> (63 - (last & 63));
         vb_unreg_summary_ |= 1ull << (a & 63);
@@ -761,7 +763,7 @@ private:
     uint32_t unsnapped_vb_cursor_ = 0u;
     uint32_t vb_ranges_registered_up_to_ = 0u;
     static constexpr uint64_t kMaxSnapshotSpan = 16ull * 1024 * 1024;
-    uint64_t vb_unreg_last_ = UINT64_MAX;
+    uint64_t vb_unreg_last_[kMaxVbStreams + 1]{};
     uint64_t vb_unreg_summary_ = 0;
     uint32_t vb_unreg_instances_ = 0;
     uint32_t vb_unreg_fold_mask_ = 0;

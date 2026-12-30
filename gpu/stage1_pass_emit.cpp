@@ -269,7 +269,7 @@ void Stage1FrontEnd::MarkFoldedUnregVbs() {
     const auto& res = draw_resources_.back();
     for (uint32_t m = vb_unreg_fold_mask_; m; m &= m - 1) {
         const unsigned s = __builtin_ctz(m);
-        MarkUnregVb(res.vb_gpu_va[s], DrawVbSpan(res, pkt, s).bytes);
+        MarkUnregVb(s, res.vb_gpu_va[s], DrawVbSpan(res, pkt, s).bytes);
     }
 }
 
@@ -3149,9 +3149,9 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
     if (!res.is_mesh_draw) {
         for (uint32_t vm = res.vb_valid_mask; vm; vm &= vm - 1) {
             const unsigned s = __builtin_ctz(vm);
-            MarkUnregVb(res.vb_gpu_va[s], DrawVbSpan(res, pkt, s).bytes);
+            MarkUnregVb(s, res.vb_gpu_va[s], DrawVbSpan(res, pkt, s).bytes);
         }
-        if (indexed) MarkUnregVb(res.ib_gpu_va, DrawIbBytes(res, pkt));
+        if (indexed) MarkUnregVb(kMaxVbStreams, res.ib_gpu_va, DrawIbBytes(res, pkt));
         if (!indirect_gva) {
             vb_unreg_fold_mask_ = res.vb_valid_mask & res.State().vb_instanced_mask;
             vb_unreg_instances_ = pkt.instance_count;

@@ -51,7 +51,10 @@ struct Stage1MacroTest {
 struct Stage1VbTest {
     static bool May(const Stage1FrontEnd& f, uint64_t g) { return f.MayUnregVbOverlap(g, g + 1); }
     static void Write(Stage1FrontEnd& f, uint64_t g) { f.PreSnapshotOverlappingVbRanges(g, 4); }
-    static void Mark(Stage1FrontEnd& f, uint64_t g, uint64_t len) { f.MarkUnregVb(g, len); }
+    static void Mark(Stage1FrontEnd& f, uint64_t g, uint64_t len, uint32_t stream = 0) {
+        f.MarkUnregVb(stream, g, len);
+    }
+    static uint64_t Pages(const Stage1FrontEnd& f, uint32_t stream) { return f.vb_unreg_last_[stream]; }
     static uint32_t Registered(const Stage1FrontEnd& f) { return f.vb_ranges_registered_up_to_; }
 };
 struct Stage1SemaphoreTest {
@@ -712,6 +715,30 @@ void CheckUnregisteredVbSpans() {
     CHECK(Probe::Registered(*f) == 2);
     CHECK(!Probe::May(*f, vb));
     f->EndFrame();
+
+    // Alternating through every stream and the IB must leave a reusable
+    // interval for each. Growing just one must not mask a write next door.
+    for (uint32_t step = 0; step < 2; ++step) {
+        f->BeginFrame();
+        for (uint32_t i = 0; i <= kMaxVbStreams; ++i) {
+            CHECK(!Probe::Pages(*f, i));
+            CHECK(!Probe::May(*f, vb + i * 4 * page));
+        }
+        for (uint32_t j = 0; j < 4; ++j) {
+            for (uint32_t i = 0; i <= kMaxVbStreams; ++i) {
+                Probe::Mark(*f, vb + i * 4 * page + j, 32, i);
+            }
+        }
+        for (uint32_t i = 0; i <= kMaxVbStreams; ++i) {
+            const auto base = vb + i * 4 * page;
+            CHECK(Probe::Pages(*f, i) && Probe::May(*f, base));
+            CHECK(!Probe::May(*f, base + page));
+            Probe::Mark(*f, base, page + 1, i);
+            CHECK(Probe::May(*f, base + page));
+            CHECK(!Probe::May(*f, base + 2 * page));
+        }
+        f->EndFrame();
+    }
 
     // Exercise both word boundaries and exact half-open endpoints.
     f->BeginFrame();
