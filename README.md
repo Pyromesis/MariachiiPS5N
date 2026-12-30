@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/alpha-1.3.md">Notas de Alpha 1.3</a> &nbsp;·&nbsp;
+  <a href="docs/releases/alpha-1.4.md">Notas de Alpha 1.4</a> &nbsp;·&nbsp;
   <a href="README.fr.md" lang="fr">Français</a> &nbsp;·&nbsp;
   <a href="#arquitectura">Arquitectura</a> &nbsp;·&nbsp;
   <a href="#compatibilidad">Compatibilidad</a> &nbsp;·&nbsp;

@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
+# SPDX-License-Identifier: GPL-3.0-only
+name: PS5 Alpha 1.4 Release Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ps5-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-release:
+    name: Build & Verify PS5 Alpha 1.4 Release Pair
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout MariachiiPS5N
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Fetch pinned source kit and SDK
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/kit" dist
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kit/Mariachii-Source.tar.gz" \
+            "https://github.com/mihawk-99/PS5_Mariachii/releases/download/01.000.004/Mariachii-Source.tar.gz"
+          printf '%s  %s\n' \
+            "3e6cc7b9ca66e273ccaef7dd31de8a7d449631030ce5e108943f6e1d35f482e" \
+            "$RUNNER_TEMP/kit/Mariachii-Source.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/kit/Mariachii-Source.tar.gz" -C "$RUNNER_TEMP/kit"
+          curl -fsSL --retry 3 -o dist/ps5-payload-sdk.zip \
+            "https://github.com/ps5-payload-dev/sdk/releases/download/v0.45/ps5-payload-sdk.zip"
+          printf '%s  %s\n' \
+            "5fac64093d0e3e69f2584ce7935f24f703f622d9681f1495c85b9f00d1291a2c" \
+            "dist/ps5-payload-sdk.zip" | sha256sum --check --strict
+
+      - name: Verify offline packaging and source tests
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -B tools/test_package_source.py
+
+      - name: Export fork source archive
+        run: |
+          set -euo pipefail
+          python3 -B tools/ci_export_source.py \
+            --kit "$RUNNER_TEMP/kit" \
+            --output dist/Mariachii-Source.tar.gz
+          tar -tzf dist/Mariachii-Source.tar.gz >/dev/null
+          ls -lh dist/Mariachii-Source.tar.gz
+          rm -rf "$RUNNER_TEMP/kit"
+
+      - name: Build verified release pair in Arch container
+        run: |
+          set -euo pipefail
+          chmod +x tools/ci_release_container.sh
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            -e JOBS=4 \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            archlinux:latest \
+            bash /work/tools/ci_release_container.sh
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: MariachiiPS5N-01.000.005
+          path: |
+            dist/release/PPSA99021.zip
+            dist/release/Mariachii-Source.tar.gz
+            dist/release/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
