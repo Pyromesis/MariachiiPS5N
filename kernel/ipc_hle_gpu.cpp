@@ -2736,19 +2736,17 @@ void IpcHle::RenderSealedFrame() {
             if (residency_probed) {
                 const auto done = residency.Accept(recorder_->ReadbackRevision());
                 const auto n = static_cast<uint32_t>(geometry.roots.size());
-                if (done < n) {
-                    struct Remaining {
-                        gpu::GeometryResidency& lookup;
-                        const gpu::ParallelRecorder& recorder;
-                        uint32_t first;
-                    } rest{residency, *recorder_, done};
-                    recorder_->RunParallelFor(n - done, [](uint32_t begin, uint32_t end, uint32_t, void* u) {
-                        auto& r = *static_cast<Remaining*>(u);
-                        r.lookup.Probe(r.first + begin, r.first + end, [&](uint64_t cpu, uint64_t bytes) {
-                            return r.recorder.IsDirtyPageRange(cpu, bytes);
-                        });
-                    }, &rest);
-                }
+                struct Remaining {
+                    gpu::GeometryResidency& lookup;
+                    const gpu::ParallelRecorder& recorder;
+                    uint32_t accepted;
+                } rest{residency, *recorder_, done};
+                recorder_->RunParallelFor(n, [](uint32_t begin, uint32_t end, uint32_t, void* u) {
+                    auto& r = *static_cast<Remaining*>(u);
+                    r.lookup.Finish(begin, end, r.accepted, [&](uint64_t cpu, uint64_t bytes) {
+                        return r.recorder.IsDirtyPageRange(cpu, bytes);
+                    });
+                }, &rest);
                 timeline::Set(pres_num, timeline::GeometryRoots, n);
                 timeline::Set(pres_num, timeline::GeometryProbed, done);
             }
@@ -2821,30 +2819,22 @@ void IpcHle::RenderSealedFrame() {
                 return alloc_dyn_vtx(cpu_va, sz, out_off);
             };
 
-            // Pre-upload every unique root VB/IB span once (fused with residency publish so each
-            // root touches table[rsl] once instead of twice) so per-draw writeback is O(1) parallel!
+            // All accepted offsets are pinned for this frame before a
+            // colliding miss can reuse a dormant static slot.
             const size_t n_roots = geometry.roots.size();
             uint32_t resident_hits = 0u;
             for (size_t ri = 0; ri < n_roots; ++ri) {
-                if (ri + 8u < n_roots) {
+                if (ri + 8u < n_roots &&
+                    (!residency_probed || residency.matches[ri + 8u] == gpu::GeometryResidency::kMiss)) {
                     const auto& pr = geometry.table[geometry.roots[ri + 8u]];
                     __builtin_prefetch(&pr, 1, 1);
-                    if (!residency_probed || residency.matches[ri + 8u] == gpu::GeometryResidency::kMiss) {
-                        __builtin_prefetch(&s_static_vb[gpu::GeometryResidency::Hash(pr.cpu_va)], 0, 1);
-                    }
+                    __builtin_prefetch(&s_static_vb[gpu::GeometryResidency::Hash(pr.cpu_va)], 0, 1);
                 }
-                const uint32_t rsl = geometry.roots[ri];
-                auto& root = geometry.table[rsl];
-                if (residency_probed) {
-                    const uint16_t midx = residency.matches[ri];
-                    if (midx != gpu::GeometryResidency::kMiss) {
-                        root.host_off = s_static_vb[midx].host_off;
-                        root.copied = root.static_hit = 1u;
-                        s_static_vb_last_frame[midx].store(cur_pres32, std::memory_order_relaxed);
-                        ++resident_hits;
-                        continue;
-                    }
+                if (residency_probed && residency.matches[ri] != gpu::GeometryResidency::kMiss) {
+                    ++resident_hits;
+                    continue;
                 }
+                auto& root = geometry.table[geometry.roots[ri]];
                 if (!root.copied && root.sz > 0u) {
                     uint64_t roff = 0;
                     const uint8_t ms = residency_probed ? residency.miss_state[ri] : gpu::GeometryResidency::kMissNone;

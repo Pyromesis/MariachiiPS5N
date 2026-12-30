@@ -157,13 +157,13 @@ struct GeometryResidency {
 
     uint32_t Accept(uint64_t generation) const { return generation == revision ? checked : 0u; }
 
-    uint32_t Publish() {
+    uint32_t PublishRange(uint32_t begin, uint32_t end) {
         auto& p = *view.plan;
         uint32_t count = 0;
-        const size_t n = p.roots.size();
-        for (size_t i = 0; i < n; ++i) {
-            if (i + 8u < n) {
+        for (uint32_t i = begin; i < end; ++i) {
+            if (i + 8u < end && matches[i + 8u] != kMiss) {
                 __builtin_prefetch(&p.table[p.roots[i + 8u]], 1, 1);
+                __builtin_prefetch(&view.slots[matches[i + 8u]], 0, 1);
             }
             const auto idx = matches[i];
             if (idx == kMiss) continue;
@@ -174,6 +174,22 @@ struct GeometryResidency {
             ++count;
         }
         return count;
+    }
+
+    // After the producer joins, each worker gets a proportional share
+    // of both accepted hits and outstanding probes. Roots have unique
+    // addresses. Keep all replacements and ring allocations serial.
+    template<class Dirty>
+    void Finish(uint32_t begin, uint32_t end, uint32_t accepted, Dirty dirty) {
+        if (begin >= end) return;
+        const auto n = static_cast<uint32_t>(view.plan->roots.size());
+        static_assert(GeometryPlan::kSlots <= 65535u);
+        const auto first = begin * accepted / n;
+        const auto last = end * accepted / n;
+        PublishRange(first, last);
+        const auto lo = accepted + begin - first, hi = accepted + end - last;
+        Probe(lo, hi, dirty);
+        PublishRange(lo, hi);
     }
 };
 

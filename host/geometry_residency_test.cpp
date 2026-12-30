@@ -141,7 +141,7 @@ int main() {
     guest[stride + 40] = 55;
     auto changed = [&](uint64_t addr, uint64_t size) { return addr <= stride && addr + size > stride; };
     resident.Probe(resident.Accept(revision + 1), n, changed);
-    CHECK(resident.Publish() == n - 1);
+    CHECK(resident.PublishRange(0, n) == n - 1);
     CHECK(!p->table[1].copied && p->table[2].host_off == 2 * stride);
     CHECK(last[GeometryResidency::Hash(stride)] == 0 && last[GeometryResidency::Hash(2 * stride)] == 101);
 
@@ -171,11 +171,37 @@ int main() {
     CHECK(done > 0 && done < n);
     guest[(n - 1) * stride + 8] = 4;
     std::array<std::thread, 4> workers;
-    for (unsigned i = 0; i < workers.size(); ++i) workers[i] = std::thread([&, i] {
-        resident.Probe(done + (n - done) * i / 4, done + (n - done) * (i + 1) / 4, clean);
-    });
-    for (auto& w : workers) w.join();
-    for (uint32_t i = 0; i < n; ++i) CHECK((resident.matches[i] == GeometryResidency::kMiss) == (i == n - 1));
+    constexpr uint32_t bounds[] = {0, 31, 106, 199, n};
+    for (uint32_t accepted : {done, 0u, n - 1, n}) {
+        std::array<uint32_t, 4> probes{};
+        for (uint32_t i = 0; i < n; ++i) {
+            auto& r = p->table[i];
+            r.copied = r.static_hit = false;
+            r.host_off = UINT64_MAX;
+            last[GeometryResidency::Hash(r.cpu_va)].store(0);
+        }
+        for (unsigned i = 0; i < workers.size(); ++i) workers[i] = std::thread([&, i] {
+            resident.Finish(bounds[i], bounds[i + 1], accepted, [&](uint64_t addr, uint64_t bytes) {
+                ++probes[i];
+                return clean(addr, bytes);
+            });
+        });
+        for (auto& w : workers) w.join();
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto& r = p->table[i];
+            CHECK((resident.matches[i] == GeometryResidency::kMiss) == (i == n - 1));
+            CHECK(bool(r.copied) == (i != n - 1) && r.static_hit == r.copied);
+            CHECK(r.host_off == (i != n - 1 ? r.cpu_va : UINT64_MAX));
+            CHECK(last[GeometryResidency::Hash(r.cpu_va)] == (i != n - 1 ? 102u : 0u));
+        }
+        for (unsigned i = 0; i < workers.size(); ++i) {
+            const auto share = bounds[i + 1] - bounds[i] -
+                (bounds[i + 1] * accepted / n - bounds[i] * accepted / n);
+            // A dirty check is repeated to classify the sampled miss.
+            const auto stop = accepted + bounds[i + 1] - bounds[i + 1] * accepted / n;
+            CHECK(probes[i] == share + (share && stop == n ? 1u : 0u));
+        }
+    }
     begin(103);
     resident.Assist([](auto, auto) { return false; }, clean);
     CHECK(resident.Accept(revision) == 0);
