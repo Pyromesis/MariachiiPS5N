@@ -54,6 +54,13 @@ SOURCES = {
 MEMBERS = tuple(sorted((*RUNTIME, *SOURCES)))
 
 
+def archive_members():
+    # Offline translation labels and application IDs share a single asset.
+    if os.environ.get("MARIACHII_OMIT_CATALOG") == "1":
+        return tuple(key for key in MEMBERS if key != "ui/gamedb.cc0")
+    return MEMBERS
+
+
 def check_title(data):
     param = json.loads(data)
     if not isinstance(param, dict) or param.get("titleId") != TITLE or \
@@ -174,10 +181,11 @@ def check_variant(data, tester_sha256):
 
 
 def verify(path, root, *, tester_sha256=None):
+    members = archive_members()
     with zipfile.ZipFile(path) as z:
-        if sorted(z.namelist()) != [TITLE + "/" + key for key in MEMBERS]:
+        if sorted(z.namelist()) != [TITLE + "/" + key for key in members]:
             raise ValueError("Missing, duplicate or unapproved file in homebrew ZIP")
-        for key in MEMBERS:
+        for key in members:
             packed = z.read(TITLE + "/" + key)
             if key == "eboot.bin":
                 check_variant(packed, tester_sha256)
@@ -197,7 +205,7 @@ def package(root, output, *, tester_sha256=None):
         pending = Path(temp.name)
     try:
         with zipfile.ZipFile(pending, "w", compresslevel=6) as z:
-            for key in MEMBERS:
+            for key in archive_members():
                 data = read(root, key)
                 if key == "eboot.bin":
                     check_variant(data, tester_sha256)
@@ -254,7 +262,7 @@ def main():
     else:
         stage(root)
         package(root, archive)
-    print(f"Verified {archive.name} ({len(MEMBERS)} files)  SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()}")
+    print(f"Verified {archive.name} ({len(archive_members())} files)  SHA256 {hashlib.sha256(archive.read_bytes()).hexdigest()}")
 
 
 if __name__ == "__main__":

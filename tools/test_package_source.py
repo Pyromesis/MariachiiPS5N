@@ -216,6 +216,24 @@ class SourcePackageTest(unittest.TestCase):
                     package_homebrew.check_variant(data, digest)
         package_homebrew.check_variant(b"\x7fELF\0opus/decoder.c\0", None)
 
+    def test_catalog_free_package(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"MARIACHII_OMIT_CATALOG": "1"}):
+            root = Path(tmp)
+            self.assertEqual(set(package_homebrew.MEMBERS) - set(package_homebrew.archive_members()),
+                             {"ui/gamedb.cc0"})
+            (root / "ui").mkdir()
+            (root / "ui/gamedb.cc0").write_bytes(b"fixture")
+            (root / "eboot.bin").write_bytes(b"application")
+            output = root / "fixture.zip"
+            with patch.object(package_homebrew, "MEMBERS", ("eboot.bin", "ui/gamedb.cc0")):
+                package_homebrew.package(root, output)
+                with zipfile.ZipFile(output) as archive:
+                    self.assertEqual(archive.namelist(), [package_homebrew.TITLE + "/eboot.bin"])
+                with zipfile.ZipFile(output, "a") as archive:
+                    archive.writestr(package_homebrew.TITLE + "/ui/gamedb.cc0", b"fixture")
+                with self.assertRaisesRegex(ValueError, "unapproved"):
+                    package_homebrew.verify(output, root)
+
     def test_private_dist_path(self):
         with patch.dict(os.environ, {"MARIACHII_DIST_DIR": ""}):
             self.assertEqual(package_homebrew.archive_path(), package_homebrew.ARCHIVE)
