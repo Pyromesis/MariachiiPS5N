@@ -193,80 +193,9 @@ inline bool GwPointInRange(uint64_t va, uint64_t base, uint64_t size) noexcept {
 }
 
 using BdaSpanEntry = mariachii::gpu::BdaSpanEntry;
-using BdaMergeEvent = mariachii::gpu::BdaMergeEvent;
 using BdaMergeScratch = mariachii::gpu::BdaMergeScratch;
 
-inline void MergePriorityBdaSpans(std::vector<BdaSpanEntry>& raw_spans,
-                                  size_t max_spans,
-                                  std::vector<BdaSpanEntry>& out,
-                                  BdaMergeScratch& scratch) {
-    out.clear();
-    if (raw_spans.empty() || max_spans == 0u) return;
-    std::sort(raw_spans.begin(), raw_spans.end(), [](const BdaSpanEntry& a, const BdaSpanEntry& b) {
-        if (a.prio != b.prio) return a.prio > b.prio;
-        if (a.gva != b.gva) return a.gva < b.gva;
-        if ((a.gend - a.gva) != (b.gend - b.gva)) return (a.gend - a.gva) > (b.gend - b.gva);
-        return a.bda < b.bda;
-    });
-    const size_t n = raw_spans.size();
-    auto& events = scratch.events;
-    events.clear();
-    if (events.capacity() < n * 2u) events.reserve(n * 2u);
-    for (size_t i = 0u; i < n; ++i) {
-        if (raw_spans[i].gva >= raw_spans[i].gend) continue;
-        events.push_back({raw_spans[i].gva, static_cast<uint32_t>(i), 1u});
-        events.push_back({raw_spans[i].gend, static_cast<uint32_t>(i), 0u});
-    }
-    if (events.empty()) return;
-    std::sort(events.begin(), events.end(), [](const BdaMergeEvent& a, const BdaMergeEvent& b) {
-        if (a.x != b.x) return a.x < b.x;
-        return a.is_start < b.is_start;
-    });
-    auto& closed = scratch.closed;
-    closed.assign(n, 0u);
-    auto& heap = scratch.heap;
-    heap.clear();
-    if (heap.capacity() < 64u) heap.reserve(64u);
-    auto heap_push = [&](uint32_t r) {
-        heap.push_back(r);
-        std::push_heap(heap.begin(), heap.end(), std::greater<uint32_t>{});
-    };
-    auto heap_top = [&]() -> uint32_t {
-        while (!heap.empty() && closed[heap.front()]) {
-            std::pop_heap(heap.begin(), heap.end(), std::greater<uint32_t>{});
-            heap.pop_back();
-        }
-        return heap.empty() ? UINT32_MAX : heap.front();
-    };
-    if (out.capacity() < std::min(n, max_spans)) out.reserve(std::min(n, max_spans));
-    size_t ei = 0u;
-    uint64_t cur_x = events[0].x;
-    while (ei < events.size()) {
-        while (ei < events.size() && events[ei].x == cur_x) {
-            const BdaMergeEvent ev = events[ei++];
-            if (ev.is_start) {
-                heap_push(ev.rank);
-            } else {
-                closed[ev.rank] = 1u;
-            }
-        }
-        if (ei >= events.size()) break;
-        const uint64_t next_x = events[ei].x;
-        if (next_x > cur_x) {
-            const uint32_t best = heap_top();
-            if (best != UINT32_MAX) {
-                const auto& sp = raw_spans[best];
-                const uint64_t bda = sp.bda + (cur_x - sp.gva);
-                if (!out.empty() && out.back().gend == cur_x && out.back().prio == sp.prio &&
-                    out.back().bda + (cur_x - out.back().gva) == bda) {
-                    out.back().gend = next_x;
-                } else {
-                    out.push_back({cur_x, next_x, bda, sp.prio});
-                }
-            }
-        }
-        cur_x = next_x;
-    }
+inline void LimitBdaSpans(std::vector<BdaSpanEntry>& out, size_t max_spans) {
     if (out.size() > max_spans) {
         size_t cnt[3]{};
         for (const auto& sp : out) {
@@ -292,16 +221,7 @@ inline void MergePriorityBdaSpans(std::vector<BdaSpanEntry>& raw_spans,
     }
 }
 
-inline void MergePriorityBdaSpans(std::vector<BdaSpanEntry>& raw_spans,
-                                  size_t max_spans,
-                                  std::vector<BdaSpanEntry>& out) {
-    BdaMergeScratch scratch;
-    MergePriorityBdaSpans(raw_spans, max_spans, out, scratch);
-}
-
-// Fast O(N + M) overlay of a pre-merged, sorted, disjoint priority-2 base list over a pre-merged,
-// sorted, disjoint priority<=1 extra list. Produces the exact same output as MergePriorityBdaSpans
-// on the union of both input sets.
+// Overlay a disjoint, ordered list above an ordered lower-priority list.
 inline void OverlayPriorityBdaBase(const std::vector<BdaSpanEntry>& base,
                                    const std::vector<BdaSpanEntry>& extra,
                                    size_t max_spans,
@@ -309,9 +229,7 @@ inline void OverlayPriorityBdaBase(const std::vector<BdaSpanEntry>& base,
     out.clear();
     if (max_spans == 0u || (base.empty() && extra.empty())) return;
     const size_t want = base.size() + extra.size();
-    if (out.capacity() < std::min(want, max_spans + 64u)) {
-        out.reserve(std::min(want, max_spans + 64u));
-    }
+    if (out.capacity() < want) out.reserve(want);
     auto emit = [&](uint64_t gva, uint64_t gend, uint64_t bda, uint8_t prio) {
         if (gva >= gend) return;
         if (!out.empty() && out.back().gend == gva && out.back().prio == prio &&
@@ -357,29 +275,82 @@ inline void OverlayPriorityBdaBase(const std::vector<BdaSpanEntry>& base,
         emit(base[i].gva, base[i].gend, base[i].bda, base[i].prio);
         ++i;
     }
-    if (out.size() > max_spans) {
-        size_t cnt[3]{};
-        for (const auto& sp : out) {
-            const uint32_t p = (sp.prio <= 2u) ? sp.prio : 2u;
-            ++cnt[p];
+    LimitBdaSpans(out, max_spans);
+}
+
+// For a common start and priority the longest span covers every shorter
+// contender. Equal lengths pick the smaller BDA, just as in the final sort.
+inline bool EarlierBdaSpan(const BdaSpanEntry& a, const BdaSpanEntry& b) {
+    if (a.prio != b.prio) return a.prio > b.prio;
+    if (a.gva != b.gva) return a.gva < b.gva;
+    if (a.gend != b.gend) return a.gend > b.gend;
+    return a.bda < b.bda;
+}
+
+inline void AddCbufSpan(std::vector<BdaSpanEntry>& spans, BdaSpanDedupSlot* table,
+                        uint32_t mask, uint32_t epoch, const BdaSpanEntry& span) {
+    uint64_t h = (span.gva >> 4) * 0x9e3779b97f4a7c15ull;
+    const uint32_t slot = static_cast<uint32_t>(h ^ (h >> 32));
+    for (uint32_t probe = 0; probe < 4; ++probe) {
+        auto& key = table[(slot + probe) & mask];
+        if (key.epoch != epoch) {
+            key = {span.gva, static_cast<uint32_t>(spans.size()), epoch};
+            break;
         }
-        size_t rem = max_spans;
-        size_t keep[3]{};
-        for (int p = 2; p >= 0; --p) {
-            const size_t take = std::min(cnt[p], rem);
-            keep[p] = take;
-            rem -= take;
+        if (key.gva == span.gva) {
+            auto& best = spans[key.index];
+            if (EarlierBdaSpan(span, best)) best = span;
+            return;
         }
-        size_t w = 0u;
-        for (size_t idx = 0u; idx < out.size(); ++idx) {
-            const uint32_t p = (out[idx].prio <= 2u) ? out[idx].prio : 2u;
-            if (keep[p] > 0u) {
-                --keep[p];
-                out[w++] = out[idx];
-            }
-        }
-        out.resize(w);
     }
+    spans.push_back(span);
+}
+
+inline void MergePriorityBdaSpans(std::vector<BdaSpanEntry>& raw_spans,
+                                  size_t max_spans,
+                                  std::vector<BdaSpanEntry>& out,
+                                  BdaMergeScratch& scratch) {
+    out.clear();
+    if (raw_spans.empty() || !max_spans) return;
+    if (!std::is_sorted(raw_spans.begin(), raw_spans.end(), EarlierBdaSpan))
+        std::sort(raw_spans.begin(), raw_spans.end(), EarlierBdaSpan);
+
+    // Within a priority, earlier starts always win. Only an uncovered suffix
+    // can contribute. Finish a whole priority before overlaying the next one,
+    // so neither fragmentation nor an output cap changes who owns a byte.
+    size_t i = 0;
+    while (i < raw_spans.size()) {
+        const auto prio = raw_spans[i].prio;
+        const bool first = out.empty();
+        auto& layer = first ? out : scratch.layer;
+        layer.clear();
+        while (i < raw_spans.size() && raw_spans[i].prio == prio) {
+            const auto& s = raw_spans[i++];
+            if (s.gend <= s.gva) continue;
+            uint64_t lo = s.gva;
+            if (!layer.empty()) {
+                auto& prev = layer.back();
+                lo = std::max(lo, prev.gend);
+                if (lo >= s.gend) continue;
+                if (lo == prev.gend && prev.bda + (lo - prev.gva) == s.bda + (lo - s.gva)) {
+                    prev.gend = s.gend;
+                    continue;
+                }
+            }
+            layer.push_back({lo, s.gend, s.bda + (lo - s.gva), prio});
+        }
+        if (!first && !layer.empty()) {
+            OverlayPriorityBdaBase(out, layer, SIZE_MAX, scratch.combined);
+            out.swap(scratch.combined);
+        }
+    }
+    LimitBdaSpans(out, max_spans);
+}
+
+inline void MergePriorityBdaSpans(std::vector<BdaSpanEntry>& raw_spans, size_t max_spans,
+                                  std::vector<BdaSpanEntry>& out) {
+    BdaMergeScratch scratch;
+    MergePriorityBdaSpans(raw_spans, max_spans, out, scratch);
 }
 
 } // namespace mariachii::gpu::resolve_internal

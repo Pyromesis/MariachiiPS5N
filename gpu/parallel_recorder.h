@@ -58,7 +58,7 @@ namespace mariachii::gpu {
 class DepthReservation;
 
 
-// O(N log N) sweep-line priority interval merger for graphics BDA span tables.
+// Graphics BDA tables use one address-ordered list per priority.
 // Higher `prio` wins; ties break by smaller `gva`, then larger `(gend - gva)`.
 struct BdaSpanEntry {
     uint64_t gva = 0ull;
@@ -67,16 +67,15 @@ struct BdaSpanEntry {
     uint8_t prio = 0u;
 };
 
-struct BdaMergeEvent {
-    uint64_t x = 0ull;
-    uint32_t rank = 0u;
-    uint8_t is_start = 0u; // 1 = start, 0 = end
+struct BdaMergeScratch {
+    std::vector<BdaSpanEntry> layer;
+    std::vector<BdaSpanEntry> combined;
 };
 
-struct BdaMergeScratch {
-    std::vector<BdaMergeEvent> events;
-    std::vector<uint8_t> closed;
-    std::vector<uint32_t> heap;
+struct BdaSpanDedupSlot {
+    uint64_t gva;
+    uint32_t index;
+    uint32_t epoch;
 };
 
 // Workers own full 32-draw words. Keep the guest pointer walk in draw order
@@ -4795,7 +4794,6 @@ private:
     size_t bda_gw_base_count_ = 0u;
     bool bda_gw_base_dirty_ = true;
     struct BdaSeenCbSlot { const DrawCbufBlock* ptr; uint32_t epoch; uint32_t pad; };
-    struct BdaSpanDedupSlot { uint64_t gva; uint64_t bda; uint32_t sz; uint32_t epoch; };
     static constexpr uint32_t kBdaSeenCbSlots = 16384u;
     static constexpr uint32_t kBdaSpanDedupSlots = 8192u;
     std::unique_ptr<BdaSeenCbSlot[]> bda_seen_cb_tab_;

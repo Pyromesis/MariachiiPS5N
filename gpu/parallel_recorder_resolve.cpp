@@ -8472,11 +8472,13 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         }
 #endif
     }
+    const uint64_t t_bda_begin = prof_tex ? TexProfNowNs() : 0;
     // Build a single frame-level BDA span table for any graphics/mesh draw whose VS/FS/Mesh
     // lowered arbitrary 64-bit GVA memory ops via TryEmitBdaSpanTableAccess.
     if (frame_has_gfx_bda_span_table_.load(std::memory_order_relaxed) != 0u) {
-        if (bda_gw_base_dirty_ || bda_gw_base_pool_ep_ != ssbo_pool_epoch_ ||
-            bda_gw_base_count_ != gpu_written_ssbo_indices_.size()) {
+        const bool rebuild = bda_gw_base_dirty_ || bda_gw_base_pool_ep_ != ssbo_pool_epoch_ ||
+                             bda_gw_base_count_ != gpu_written_ssbo_indices_.size();
+        if (rebuild) {
             auto& gw_raw = bda_raw_spans_;
             gw_raw.clear();
             if (gw_raw.capacity() < gpu_written_ssbo_indices_.size()) {
@@ -8498,6 +8500,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             bda_gw_base_gen_ = gpu_written_ranges_gen_;
             bda_gw_base_count_ = gpu_written_ssbo_indices_.size();
         }
+        const uint64_t t_bda_base = prof_tex ? TexProfNowNs() : 0;
         if (!bda_seen_cb_tab_) {
             bda_seen_cb_tab_.reset(new BdaSeenCbSlot[kBdaSeenCbSlots]{});
         }
@@ -8536,19 +8539,8 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             if (gva < 0x100000ull || sz == 0u || bda == 0ull) return;
             const uint64_t gend = gva + static_cast<uint64_t>(sz);
             if (gend <= gva) return;
-            uint64_t h = (gva >> 4) ^ (bda >> 4) * 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(sz) * 0xbf58476d1ce4e5b9ull;
-            h ^= h >> 30;
-            uint32_t slot = static_cast<uint32_t>(h) & (kBdaSpanDedupSlots - 1u);
-            for (uint32_t probe = 0u; probe < 4u; ++probe) {
-                auto& ds = span_dedup_tab[(slot + probe) & (kBdaSpanDedupSlots - 1u)];
-                if (ds.epoch != dedup_ep) {
-                    ds = {gva, bda, sz, dedup_ep};
-                    extra_spans.push_back({gva, gend, bda, 0u});
-                    return;
-                }
-                if (ds.gva == gva && ds.bda == bda && ds.sz == sz) return;
-            }
-            extra_spans.push_back({gva, gend, bda, 0u});
+            resolve_internal::AddCbufSpan(extra_spans, span_dedup_tab,
+                                          kBdaSpanDedupSlots - 1u, dedup_ep, {gva, gend, bda, 0u});
         };
         if (computes != nullptr) {
             for (const auto& cc : *computes) {
@@ -8592,11 +8584,18 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 }
             }
         }
+        const uint64_t t_bda_collect = prof_tex ? TexProfNowNs() : 0;
         constexpr size_t kMaxBdaSpans = 4096u;
         resolve_internal::MergePriorityBdaSpans(extra_spans, SIZE_MAX, bda_extra_merged_, bda_merge_scratch_);
         auto& merged = bda_merged_spans_;
         resolve_internal::OverlayPriorityBdaBase(bda_gw_base_spans_, bda_extra_merged_, kMaxBdaSpans, merged);
         const uint32_t span_cnt = static_cast<uint32_t>(merged.size());
+        if (prof_tex) {
+            platform::Log("PROF_LIVE_BDA: base=%.3f(rebuilt=%u n=%zu) collect=%.3f(n=%zu) merge=%.3f(n=%u)",
+                          (t_bda_base - t_bda_begin) / 1e6, rebuild ? 1u : 0u, bda_gw_base_spans_.size(),
+                          (t_bda_collect - t_bda_base) / 1e6, extra_spans.size(),
+                          (TexProfNowNs() - t_bda_collect) / 1e6, span_cnt);
+        }
         const uint32_t total_bytes = 16u + span_cnt * 32u;
         void* dst_ptr = nullptr;
         uint64_t thva = 0ull;
@@ -8808,15 +8807,15 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         const uint64_t t_tex_end = TexProfNowNs();
         const uint64_t t_prep_hi = (t_prep_real_end != 0ull) ? t_prep_real_end : t_snap;
         const uint64_t prof_writes_ns = (t_snap > t_prep_hi) ? (t_snap - t_prep_hi) : 0ull;
-        platform::Log("PROF_LIVE_TAIL: reloc=%.3f(xfb=%.3f ssbo=%.3f bl=%.3f) aliases+indirect=%.3f ptr=%.3f(%zu) prep=%.3f snap+flush=%.3f(wake=%.3f host=%.3f drain=%.3f alias=%.3f[ran=%u] flush=%.3f) srt_brk=(rt=%u dep=%u cm=%u pr=%u sw=%u ov=%u)",
+        platform::Log("PROF_LIVE_TAIL: reloc=%.3f(xfb=%.3f ssbo=%.3f bl=%.3f) aliases+indirect=%.3f ptr=%.3f(%zu) prep=%.3f snap+flush=%.3f(wake=%.3f host=%.3f drain=%.3f alias=%.3f[ran=%u] bda+quad=%.3f flush=%.3f) srt_brk=(rt=%u dep=%u cm=%u pr=%u sw=%u ov=%u)",
                       (t_reloc - t_tex_ser) / 1e6, (t_reloc_xfb - t_tex_ser) / 1e6,
                       (t_reloc_ssbo - t_reloc_xfb) / 1e6, (t_reloc - t_reloc_ssbo) / 1e6,
                       (t_indirect - t_reloc) / 1e6, (t_fill - t_indirect) / 1e6,
                       ptr_list_copy_regions_.size(), (t_prep_hi - t_fill) / 1e6, (t_tex_end - t_snap) / 1e6,
                       (t_after_wake - t_snap) / 1e6, (t_post_end - t_post_begin) / 1e6,
                       ((t_after_drain - t_after_wake) - (t_post_end - t_post_begin)) / 1e6,
-                      (t_after_post_alias - t_after_drain) / 1e6, ran_post_alias ? 1u : 0u,
-                      (t_tex_end - t_after_post_alias) / 1e6,
+                      (t_bda_begin - t_after_drain) / 1e6, ran_post_alias ? 1u : 0u,
+                      (t_after_post_alias - t_bda_begin) / 1e6, (t_tex_end - t_after_post_alias) / 1e6,
                       ser_r[5], ser_r[8], ser_r[9], ser_r[10], ser_r[11], ser_r[12]);
         const double w0_vtx = (job_prof_w0_ns_[1] >= job_prof_w0_ns_[0]) ? (static_cast<double>(job_prof_w0_ns_[1] - job_prof_w0_ns_[0]) / 1e6) : 0.0;
         const double w0_dcb = (job_prof_w0_ns_[2] >= job_prof_w0_ns_[1]) ? (static_cast<double>(job_prof_w0_ns_[2] - job_prof_w0_ns_[1]) / 1e6) : 0.0;

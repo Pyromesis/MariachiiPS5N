@@ -1078,6 +1078,52 @@ void CheckSnapshotDrawReads() {
     }
 }
 
+void CheckBdaSpanOwnership() {
+    using namespace mariachii::gpu::resolve_internal;
+    BdaSpanDedupSlot table[4]{};
+    std::vector<BdaSpanEntry> inputs, reduced, out;
+    // Force collisions and repeated bindings at one address with changing
+    // lengths, ordering and ring offsets. A full probe must retain the input.
+    for (unsigned i = 0; i < 8192u; ++i) {
+        const uint64_t va = 0x100000 + (i % 17u) * 32;
+        const BdaSpanEntry sp{va, va + 32u * (1u + (i % 4u)), 0x900000 - i * 16u, 0u};
+        inputs.push_back(sp);
+        AddCbufSpan(reduced, table, 3, 1, sp);
+    }
+    CHECK(reduced.size() < inputs.size());
+    for (auto priority : {1u, 2u}) {
+        const BdaSpanEntry s{0x100047 + 6u * priority, 0x100099 - 4u * priority, 0xB00000, uint8_t(priority)};
+        inputs.push_back(s);
+        reduced.push_back(s);
+    }
+    MergePriorityBdaSpans(reduced, SIZE_MAX, out);
+    for (uint64_t va = 0x100000; va < 0x100280; ++va) {
+        const BdaSpanEntry* best = nullptr;
+        for (const auto& s : inputs) {
+            if (va < s.gva || va >= s.gend) continue;
+            if (!best || s.prio > best->prio || (s.prio == best->prio &&
+                (s.gva < best->gva || (s.gva == best->gva &&
+                (s.gend > best->gend || (s.gend == best->gend && s.bda < best->bda)))))) best = &s;
+        }
+        unsigned hits = 0;
+        for (const auto& s : out) {
+            if (va < s.gva || va >= s.gend) continue;
+            ++hits;
+            CHECK(best && best->prio == s.prio && best->bda + va - best->gva == s.bda + va - s.gva);
+        }
+        CHECK(hits == unsigned(best != nullptr));
+    }
+    reduced.clear();
+    AddCbufSpan(reduced, table, 3, 2, {0x100000, 0x100004, 12, 0});
+    CHECK(reduced.size() == 1u && reduced[0].bda == 12u);
+    for (unsigned i = 1; i <= 4096; ++i) {
+        const uint64_t va = 0x200000 + i * 16u;
+        reduced.push_back({va, va + 8, 4, 2});
+    }
+    MergePriorityBdaSpans(reduced, 4096, out);
+    CHECK(out.size() == 4096 && out.front().prio == 2 && out.back().gva == 0x210000);
+}
+
 void CheckMergePriorityBdaSpans() {
     using mariachii::gpu::resolve_internal::BdaSpanEntry;
     using mariachii::gpu::resolve_internal::MergePriorityBdaSpans;
@@ -1785,6 +1831,7 @@ int main(int argc, char** argv) {
     CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
     CheckSnapshotDrawReads();
+    CheckBdaSpanOwnership();
     CheckMergePriorityBdaSpans();
     CheckVbRangePageIndexPreSnapshot();
     CheckGeometryPlanFlattenMergedChildren();
