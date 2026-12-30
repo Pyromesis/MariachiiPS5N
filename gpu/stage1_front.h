@@ -1858,6 +1858,9 @@ private:
     bool pending_direct_dp_skip_ = false;
     struct IndirectPlan { uint32_t cb_pos; bool vertex_id; bool valid; };
     IndirectPlan mme_indirect_plan_[256]{};
+    uint8_t mme_packed_bind_[256]{}; // 0 unknown, 1 verified, 2 rejected
+    bool ProbePackedBind(uint32_t slot);
+    inline bool TryPackedBind(uint32_t slot, const uint32_t* params);
     bool TryVerifiedIndirect(uint32_t slot, const uint32_t* p, size_t count, uint64_t gva);
     uint8_t mme_indirect_kind_[256]{}; // 0=unknown, 1=DrawArraysIndirect, 2=DrawIndexedIndirect, 3=other
     uint8_t mme_direct_dp_kind_[256]{}; // 0=unknown, 1=DrawIndexedHleDp (0xea0), 2=other, 3=DrawIndexedPlain (0xe52), 4=DrawIndexedInlineIb5 (0xe04)

@@ -629,6 +629,7 @@ struct MacroTrace {
     using Value = uint64_t;
     static constexpr Value Param(unsigned i) { return (1ull << 32) + i; }
     static constexpr Value Unknown = UINT64_MAX;
+    enum : Value { Bank = 2ull << 32, Bind, Size, AddrHi };
     struct Write { uint32_t method; Value value; };
     Write writes[20]{};
     unsigned count = 0;
@@ -666,13 +667,17 @@ struct MacroTrace {
                 case 0: // ADD
                     if (known) result[a] = uint32_t(x + y);
                     else if (!x || !y) result[a] = x | y;
+                    else if (x == Param(1) && y == 3) result[a] = Bank;
                     break;
                 case 2: // SUB
                     if (known) result[a] = uint32_t(x - y);
                     break;
                 case 16: { // MERGE
                     const unsigned dst = imm >> 10, width = (imm >> 5) & 31, bit = imm & 31;
-                    if (known && dst < 32) {
+                    if (x == 0 && y == Param(3) && dst == 0 && width == 20 && bit == 12) result[a] = Size;
+                    else if (x == 0 && y == Param(3) && dst == 0 && width == 8 && bit == 0) result[a] = AddrHi;
+                    else if (x == 1 && y == Bank && dst == 4 && width == 28 && bit == 0) result[a] = Bind;
+                    else if (known && dst < 32) {
                         const uint32_t mask = ((1u << width) - 1) << dst;
                         result[a] = (uint32_t(x) & ~mask) | (((uint32_t(y) >> bit) << dst) & mask);
                     }
@@ -751,6 +756,20 @@ bool VerifyIndirect(const Mme64Interpreter& bank, uint32_t slot, bool indexed, u
     return true;
 }
 } // namespace
+
+bool Stage1FrontEnd::ProbePackedBind(uint32_t slot) {
+    using T = MacroTrace;
+    // Higher stage selectors can update the shared macro RAM. Prove only the
+    // five direct stages, keeping the address and binding inputs symbolic.
+    for (uint32_t stage = 0; stage < 5; ++stage) {
+        const T::Value args[]{stage, T::Param(1), T::Param(2), T::Param(3)};
+        T t;
+        if (!t.Trace(mme64_, slot, args, 4) || !t.Take(kM3dCbSize, T::Size) ||
+            !t.Take(kM3dCbAddrHi, T::AddrHi) || !t.Take(kM3dCbAddrLo, args[2]) ||
+            !t.Take(kM3dCbBindVs + 8 * stage, T::Bind) || t.pos != t.count) return false;
+    }
+    return true;
+}
 
 // The GPU consumes the actual count. Keep the sanitized CPU range hint for
 // preflight and pre-overwrite snapshots even when no IB limit was supplied.
@@ -1051,6 +1070,7 @@ inline uint64_t HashMmeBankWords(const std::vector<uint32_t>& ram, const uint32_
                             : mme64_jit_.GetFastSlot(slot);
         if (__builtin_expect(fs.fn != nullptr, 1)) {
             ++stats_.macro_calls;
+            if (param_count == 4 && !shadow && TryPackedBind(slot, params)) return;
             if (__builtin_expect((param_count == 6u || param_count == 5u) &&
                                  TryExecDirectDrawParamFast(slot, method, params, param_count, shadow), 0)) {
                 ClearPendingFifoIndirect();
@@ -1199,6 +1219,7 @@ inline uint64_t HashMmeBankWords(const std::vector<uint32_t>& ram, const uint32_
             const uint32_t slots = mme64_.LoadSharedMacroBank(
                 mme_code_ram_.data(), mme_code_ram_.size(), mme_positions_, 256);
             std::memset(mme_indirect_kind_, 0, sizeof(mme_indirect_kind_));
+            std::memset(mme_packed_bind_, 0, sizeof(mme_packed_bind_));
             std::memset(mme_direct_dp_kind_, 0, sizeof(mme_direct_dp_kind_));
             std::memset(mme_direct_dp_abs_, 0, sizeof(mme_direct_dp_abs_));
             for (uint32_t i = 0; i < 256u; ++i) {

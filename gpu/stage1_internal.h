@@ -497,6 +497,21 @@ inline bool Stage1FrontEnd::PrepareDirectDrawParamSkip(uint32_t slot) {
 }
 
 
+inline bool Stage1FrontEnd::TryPackedBind(uint32_t slot, const uint32_t* p) {
+    if (p[0] >= 5u || slot >= 256u) return false;
+    auto& kind = mme_packed_bind_[slot];
+    if (__builtin_expect(kind == 0u, 0)) kind = ProbePackedBind(slot) ? 1 : 2;
+    if (kind != 1u) return false;
+    jit_ctx_.cb_fast_rem = 0;
+    regs_[kM3dCbSize] = p[3] >> 12;
+    regs_[kM3dCbAddrHi] = p[3] & 255u;
+    regs_[kM3dCbAddrLo] = p[2];
+    const uint32_t bind = ((p[1] + 3u) << 4) | 1u;
+    regs_[kM3dCbBindVs + 8 * p[0]] = bind;
+    BindConstBufferInline(p[0] ? 5u - p[0] : 0u, bind);
+    return true;
+}
+
 inline bool Stage1FrontEnd::TryExec3dMacroFast(uint32_t m, const uint32_t* mp, size_t mc) {
     if (__builtin_expect(fast_macro_3d_, 1)) {
         const uint32_t slot = (m - kM3dMacroBase) >> 1;
@@ -508,6 +523,7 @@ inline bool Stage1FrontEnd::TryExec3dMacroFast(uint32_t m, const uint32_t* mp, s
                             : mme64_jit_.CachedShadowSlot(slot);
         if (__builtin_expect(fs.fn != nullptr, 1)) {
             ++stats_.macro_calls;
+            if (mc == 4 && !slot_shadow && TryPackedBind(slot, mp)) return true;
             if (__builtin_expect((mc == 6u || mc == 5u) && TryExecDirectDrawParamFast(slot, m, mp, mc, slot_shadow), 0)) {
                 return true;
             }
@@ -700,6 +716,7 @@ inline bool Stage1FrontEnd::TryFastM3dAction(uint32_t m, uint32_t v) {
             const auto fs = shadow ? mme64_jit_.CachedShadowSlot(slot) : mme64_jit_.GetFastSlot(slot);
             if (__builtin_expect(fs.fn != nullptr, 1)) {
                 ++stats_.macro_calls;
+                if (param_count == 4 && !shadow && TryPackedBind(slot, params)) return;
                 if (__builtin_expect((param_count == 6u || param_count == 5u) &&
                                      TryExecDirectDrawParamFast(slot, method, params, param_count, shadow), 0)) {
                     return;

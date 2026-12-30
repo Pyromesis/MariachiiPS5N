@@ -32,6 +32,18 @@ struct Stage1MacroTest {
         if (!f.mme_dirty_ && f.ExecuteIndirectMacro(kSlot, p, n, kArgs)) return;
         f.ExecuteMacroSlow(0xe00 + kSlot * 2, p, n, 0, 0, false, kArgs, true);
     }
+    static uint32_t BindKind(const Stage1FrontEnd& f) { return f.mme_packed_bind_[kSlot]; }
+    static uint32_t Data(Stage1FrontEnd& f) { return f.mme64_.DataRam()[0]; }
+    static uint64_t Bound(const Stage1FrontEnd& f, unsigned st, unsigned bank) {
+        return f.bound_cbuf_va_[st][bank];
+    }
+    static void IndirectConstants(Stage1FrontEnd& f, bool replace) {
+        f.regs_[0x8e0] = 4096;
+        f.regs_[0x8e1] = 0;
+        f.regs_[0x8e2] = 0x400000;
+        f.regs_[0x8e3] = 0x180;
+        f.hle_dp_skip_cached_ = replace;
+    }
     static bool Verified(const Stage1FrontEnd& f) { return f.mme_indirect_plan_[kSlot].valid; }
     static uint32_t Reg(const Stage1FrontEnd& f, uint32_t m) { return f.regs_[m]; }
 };
@@ -852,6 +864,48 @@ void CheckVerifiedIndirect() {
     fe->EndFrame();
 }
 
+void CheckPackedBind() {
+    using Probe = Stage1MacroTest;
+    auto fe = std::make_unique<Stage1FrontEnd>();
+    fe->Init(nullptr, 16);
+    fe->BeginFrame();
+    const uint32_t bind[]{(1u << 29) | (1u << 16), 0xc797};
+    fe->ProcessPushbuffer(bind, std::size(bind));
+    for (bool side_effect : {false, true}) {
+        SyntheticMacro m;
+        for (unsigned i = 0; i < 4; ++i) m.Op(0, i, 28, 24);
+        m.Op(16, 4, 24, 3, (20 << 5) | 12);
+        m.Op(16, 5, 24, 3, 8 << 5);
+        m.Write(0x8e0, 4);
+        m.Write(0x8e1, 5);
+        m.Write(0x8e2, 2);
+        m.Op(0, 6, 1, 25, 3);
+        m.Op(0, 7, 25, 24, 1);
+        m.Op(16, 8, 7, 6, (4 << 10) | (28 << 5));
+        m.Op(0, 9, 25, 24, 0x904);
+        m.Op(16, 24, 9, 0, (3 << 10) | (3 << 5), 1, 0, true);
+        m.Op(0, 24, 8, 24, 0, 0, 1);
+        if (side_effect) {
+            SyntheticMacro prefix;
+            prefix.Op(31, 24, 24, 25, 87); // shared data RAM write
+            m.words.insert(m.words.begin(), prefix.words.begin(), prefix.words.end());
+        }
+        m.Load(*fe);
+        for (uint32_t stage : {0u, 1u, 2u, 3u, 4u, 0u}) {
+            const uint32_t lo = 0x100000 + stage * 0x1000 + unsigned(side_effect) * 0x100;
+            const uint32_t pb[]{(5u << 29) | (4u << 16) | (0xe00 + 2 * Probe::kSlot),
+                                stage, 2, lo, (512u << 12) | 3u, 4u << 29};
+            fe->ProcessPushbuffer(pb, std::size(pb));
+            CHECK(Probe::Reg(*fe, 0x904 + stage * 8) == 0x51);
+            CHECK(Probe::Bound(*fe, stage ? 5 - stage : 0, 5) == ((3ull << 32) | lo));
+            CHECK(Probe::Reg(*fe, 0x8e0) == 512);
+        }
+        CHECK(Probe::BindKind(*fe) == (side_effect ? 2u : 1u));
+        CHECK(Probe::Data(*fe) == (side_effect ? 87u : 0u));
+    }
+    fe->EndFrame();
+}
+
 void CheckDirectDrawMacroShadowMask() {
     using mariachii::gpu::Mme64Interpreter;
     // Build a 5-param indexed+IB draw macro (like 0xe04):
@@ -1659,6 +1713,7 @@ int main(int argc, char** argv) {
     CheckFoldedInstancedVbBloomHash();
     CheckAmpereDmaPitchToBlNativeOrder();
     CheckVerifiedIndirect();
+    CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
     CheckMergePriorityBdaSpans();
     CheckVbRangePageIndexPreSnapshot();

@@ -323,6 +323,7 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
     pending_hle_bi_off_ = UINT32_MAX;
     pending_direct_dp_skip_ = false;
     std::memset(mme_indirect_kind_, 0, sizeof(mme_indirect_kind_));
+    std::memset(mme_packed_bind_, 0, sizeof(mme_packed_bind_));
     std::memset(mme_direct_dp_kind_, 0, sizeof(mme_direct_dp_kind_));
     std::memset(mme_direct_dp_abs_, 0, sizeof(mme_direct_dp_abs_));
     std::memset(mme_direct_dp_fast_, 0, sizeof(mme_direct_dp_fast_));
