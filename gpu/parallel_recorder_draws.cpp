@@ -3378,7 +3378,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
         mslot = {gva, need_bytes, 0u};
         return nullptr;
     };
-    uint64_t last_gw_vb_miss_pg[kMaxVbStreams]{};
+    VbPointChecks points;
+    const bool share_points = pending_vb_assign_fn_ && !gpu_written_ranges_.empty();
     uint64_t last_gw_ib_miss_pg = 0;
     uint32_t prev_ok_di = UINT32_MAX;
     uint32_t prev_ok_pid = 0;
@@ -3438,7 +3439,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
         reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(1u));
 
     bool needs_bindings = false;
-    const uint32_t tex_chunk = (n >= 4096u) ? 128u : ((n >= 512u) ? 64u : 32u);
+    const uint32_t tex_chunk = (n >= 4096u) ? VbPointChecks::kChunk : ((n >= 512u) ? 64u : 32u);
     TextureCache::SourceHints sources;
     const bool warm_sources = HOT_PARAM(tex_warm_sources) && fastmem;
     for (;;) {
@@ -3446,7 +3447,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
         if (base >= n) break;
         const uint32_t end = (base + tex_chunk < n) ? (base + tex_chunk) : n;
         if (pending_vb_assign_fn_ != nullptr) {
-            pending_vb_assign_fn_(base, end, pending_vb_assign_user_);
+            pending_vb_assign_fn_(base, end, pending_vb_assign_user_, share_points ? &points : nullptr);
         }
         for (uint32_t di = base; di < end; ++di) {
             if (di + 8u < end) {
@@ -3523,7 +3524,8 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                         }
                     }
                 }
-                uint32_t vm = dr.vb_valid_mask;
+                const auto known = share_points ? points.draws[di - base] : VbPointChecks::Result{};
+                uint32_t vm = dr.vb_valid_mask & ~known.misses;
                 if (vm != 0u) {
                     const bool has_bias = (dr.vb_vertex_bias > 0);
                     const DrawRenderState* st_vb_ptr = has_bias ? &dr.State() : nullptr;
@@ -3538,15 +3540,9 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
                             }
                         }
                         const uint64_t vgva = dr.vb_gpu_va[s] + vb_bias_b;
-                        if (vgva < min_g || vgva >= max_e) continue;
-                        const uint64_t vpg = vgva & ~0xFFFFull;
-                        if (!gw_bloom_all) {
-                            if (vpg == last_gw_vb_miss_pg[s]) continue;
-                            if (!GwBloomMayContain(gpu_written_bloom_, vpg)) {
-                                last_gw_vb_miss_pg[s] = vpg;
-                                continue;
-                            }
-                        }
+                        if (!(known.possible & (1u << s)) &&
+                            !points.MayHit(s, vgva, [this](uint64_t va) { return MayPointHitGpuWrittenFast(va); }))
+                            continue;
                         if (st_vb_ptr == nullptr) st_vb_ptr = &dr.State();
                         const DrawRenderState& st_vb = *st_vb_ptr;
                         const bool is_inst = ((st_vb.vb_instanced_mask & (1u << s)) != 0u);

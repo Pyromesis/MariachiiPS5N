@@ -1059,6 +1059,37 @@ void CheckDirectDrawMacroShadowMask() {
     CHECK(fe->Draws()[0].first_vertex == 0u);
 }
 
+void CheckVbPointChecks() {
+    VbPointChecks points;
+    unsigned probes = 0;
+    uint64_t active = 0x110010;
+    const auto test = [&](uint64_t gva) {
+        ++probes;
+        return gva == active;
+    };
+    // Two views on one page disagree. A bias changes the address before
+    // probing, while the same address on two streams keeps independent state.
+    for (unsigned i = 0; i < 128; ++i) {
+        auto& r = points.draws[i];
+        r = {};
+        r.Record(0, points.MayHit(0, 0x110000, test));
+        r.Record(1, points.MayHit(1, 0x110010, test));
+        CHECK(r.misses == 1u && r.possible == 2u);
+    }
+    CHECK(probes == 2);
+    CHECK(points.MayHit(0, 0x110000 + 16, test) && probes == 3);
+    CHECK(!points.MayHit(0, 0x110000, test) && probes == 4);
+    const uint32_t untested = 7u & ~(points.draws[127].possible | points.draws[127].misses);
+    CHECK(untested == 4u);
+    // A new dispatch must probe even if the address is identical.
+    active = 0x110000;
+    VbPointChecks next;
+    CHECK(next.MayHit(0, 0x110000, test) && probes == 5);
+    next.draws[0] = {};
+    next.draws[0].Record(15, true);
+    CHECK(next.draws[0].possible == 0x8000 && next.draws[0].misses == 0);
+}
+
 void CheckWriterCoverage() {
     using namespace mariachii::gpu::resolve_internal;
     struct Owner {
@@ -1875,6 +1906,7 @@ int main(int argc, char** argv) {
     CheckVerifiedIndirect();
     CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
+    CheckVbPointChecks();
     CheckWriterCoverage();
     CheckSnapshotDrawReads();
     CheckBdaSpanOwnership();

@@ -109,6 +109,33 @@ struct SnapshotDrawReads {
     }
 };
 
+// One texture worker owns a chunk from assignment through alias resolution.
+// Only point tests are reusable. Stream lengths, snapshots and pass order
+// must still be checked on every positive result.
+struct VbPointChecks {
+    static constexpr uint32_t kChunk = 128;
+    struct Result {
+        uint16_t misses, possible;
+        void Record(uint32_t s, bool may_hit) {
+            (may_hit ? possible : misses) |= static_cast<uint16_t>(1u << s);
+        }
+    };
+    Result draws[kChunk];
+    uint64_t prev_vb_gva[kMaxVbStreams]{};
+    uint32_t valid = 0, hits = 0;
+
+    template<class Probe>
+    bool MayHit(uint32_t stream, uint64_t address, Probe probe) {
+        const uint32_t bit = 1u << stream;
+        if ((valid & bit) && prev_vb_gva[stream] == address) return (hits & bit) != 0;
+        prev_vb_gva[stream] = address;
+        valid |= bit;
+        const bool hit = probe(address);
+        hits = (hits & ~bit) | (hit ? bit : 0);
+        return hit;
+    }
+};
+
 struct FrameTimings {
     double cpu_record_ms = 0.0;
     double cpu_submit_wait_ms = 0.0;
@@ -222,7 +249,7 @@ public:
 
     using TranslateSpanFn = uint64_t (*)(uint64_t gpu_va, uint64_t* out_contig, void* user);
     using TranslateSpanWorkerFn = uint64_t (*)(uint64_t gpu_va, uint64_t* out_contig, uint32_t worker_id, void* user);
-    using VbAssignRangeFn = void (*)(uint32_t begin, uint32_t end, void* user);
+    using VbAssignRangeFn = void (*)(uint32_t begin, uint32_t end, void* user, VbPointChecks* points);
     void SetPendingVbAssign(VbAssignRangeFn fn, void* user) {
         pending_vb_assign_fn_ = fn;
         pending_vb_assign_user_ = user;

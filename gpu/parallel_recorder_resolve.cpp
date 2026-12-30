@@ -3577,7 +3577,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             ps.overflow_mask = PassSampledSlots::kOvAll;
         }
         if (pending_vb_assign_fn_ != nullptr) {
-            pending_vb_assign_fn_(0u, static_cast<uint32_t>(n), pending_vb_assign_user_);
+            pending_vb_assign_fn_(0u, static_cast<uint32_t>(n), pending_vb_assign_user_, nullptr);
             pending_vb_assign_fn_ = nullptr;
             pending_vb_assign_user_ = nullptr;
         }

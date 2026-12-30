@@ -2651,10 +2651,11 @@ void IpcHle::RenderSealedFrame() {
             const gpu::ParallelRecorder* recorder;
             bool force_vb_limits;
         } va_ctx{};
-        auto vb_assign_range = [](uint32_t begin, uint32_t end, void* u) {
+        auto vb_assign_range = [](uint32_t begin, uint32_t end, void* u, gpu::VbPointChecks* points) {
             const auto* c = static_cast<const VbAssignCtx*>(u);
             const auto* rec = c->recorder;
             for (uint32_t di = begin; di < end; ++di) {
+                if (points) points->draws[di - begin] = {};
                 if (__builtin_expect(di + 2u < end, 1)) {
                     __builtin_prefetch(&c->cdvs[di + 2u], 0, 1);
                     __builtin_prefetch(&c->dres[di + 2u], 1, 1);
@@ -2687,9 +2688,10 @@ void IpcHle::RenderSealedFrame() {
                             (dst_va_ptr->vb_instanced_mask & (1u << s)) == 0u) {
                             bias_b = static_cast<uint64_t>(cdv.vb_vertex_bias) * dst_va_ptr->vb_stride[s];
                         }
-                        if (rec->MayPointHitGpuWrittenFast(dr.vb_gpu_va[s] + bias_b)) {
-                            need_lim = true;
-                        }
+                        const uint64_t address = dr.vb_gpu_va[s] + bias_b;
+                        const auto test = [rec](uint64_t gva) { return rec->MayPointHitGpuWrittenFast(gva); };
+                        need_lim = points ? points->MayHit(s, address, test) : test(address);
+                        if (points) points->draws[di - begin].Record(s, need_lim);
                     }
                 }
                 if (can_exact_lim && need_lim) {
@@ -2869,7 +2871,7 @@ void IpcHle::RenderSealedFrame() {
                 if (use_par_vb_assign) {
                     recorder_->SetPendingVbAssign(vb_assign_range, &va_ctx);
                 } else {
-                    vb_assign_range(0u, static_cast<uint32_t>(draws.size()), &va_ctx);
+                    vb_assign_range(0u, static_cast<uint32_t>(draws.size()), &va_ctx, nullptr);
                 }
             }
             if (!geometry.serial.empty()) {
