@@ -834,7 +834,113 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
             const uint32_t method = hdr & 0xFFFu;
             const uint32_t arg_count = (hdr >> 16) & 0x1FFFu;
 
-            if (mode == 4u) {
+            if (mode == 1u) {
+                const size_t n = arg_count < count - i ? arg_count : count - i;
+                // Classify once before flushing a pending macro. The flush can
+                // change ownership or suspend the channel at this header.
+                if (__builtin_expect(subchannel == 0u && fast_3d_pure_ && n &&
+                                     method - 0x1fu < kM3dMacroBase - 0x1fu, 1)) {
+                    const bool pure = n == 1u ? !method_needs_action_[method] :
+                        n <= pure_reg_span_[method] &&
+                        (!shadow_active_ || ((shadow_saved_blk_mask_ >> (method >> 6)) &
+                            (((method + n - 1u) >> 6) == (method >> 6) ? 1ull : 3ull)) == 0ull);
+                    const bool inline_cb = method >= kM3dCbPos && method + n <= kM3dCbDataLast + 1u &&
+                                           (method != kM3dCbPos || n >= 2u);
+                    if (__builtin_expect(pure || inline_cb, 1)) {
+                        if (__builtin_expect(pending_macro_method_ != 0u, 0)) {
+                            FlushPendingMacro();
+                            if (__builtin_expect(suspend_now_ | resume_pending_, 0) && check_sched() != 0) return i;
+                        }
+                        uint32_t* dst = &regs_[method];
+                        const uint32_t* src = words + i;
+                        if (__builtin_expect(method <= kM3dCbPos && method + n > kM3dCbSize, 0))
+                            jit_ctx_.cb_fast_rem = 0u;
+                        if (!pure) {
+                            const bool set_pos = method == kM3dCbPos;
+                            if (set_pos) regs_[kM3dCbPos] = src[0];
+                            UploadInlineWords(src + set_pos, n - set_pos);
+                        } else if (n == 1u) {
+                            const uint32_t v = *src;
+                            if (v != *dst) {
+                                *dst = v;
+                                jit_ctx_.state_dirty_mask |= reg_dirty_bits_[method];
+                            }
+                        } else if (n <= 4u) {
+                            // Pair loads need no alignment and never read the
+                            // following header or cross a pushbuffer boundary.
+                            uint64_t a, b;
+                            std::memcpy(&a, dst, sizeof(a));
+                            std::memcpy(&b, src, sizeof(b));
+                            const uint64_t diff = a ^ b;
+                            std::memcpy(dst, &b, sizeof(b));
+                            const uint32_t d2 = n >= 3u ? dst[2] ^ src[2] : 0u;
+                            const uint32_t d3 = n == 4u ? dst[3] ^ src[3] : 0u;
+                            if (n >= 3u) dst[2] = src[2];
+                            if (n == 4u) dst[3] = src[3];
+                            if ((diff | d2 | d3) != 0u) {
+                                uint32_t mask = reg_dirty_bits_[method];
+                                if (n > same_dirty_span_[method]) {
+                                    mask = (static_cast<uint32_t>(diff) ? mask : 0u) |
+                                           (diff >> 32 ? reg_dirty_bits_[method + 1u] : 0u) |
+                                           (d2 ? reg_dirty_bits_[method + 2u] : 0u) |
+                                           (d3 ? reg_dirty_bits_[method + 3u] : 0u);
+                                }
+                                jit_ctx_.state_dirty_mask |= mask;
+                            }
+                        } else {
+                            const bool uniform = n <= same_dirty_span_[method];
+                            if (uniform && !reg_dirty_bits_[method]) {
+                                std::memcpy(dst, src, n * sizeof(uint32_t));
+                            } else {
+                                uint32_t diff = 0u;
+                                for (size_t k = 0; k < n; ++k) diff |= dst[k] ^ src[k];
+                                if (diff) {
+                                    std::memcpy(dst, src, n * sizeof(uint32_t));
+                                    uint32_t mask = reg_dirty_bits_[method];
+                                    if (!uniform) {
+                                        for (size_t k = 1; k < n; ++k) mask |= reg_dirty_bits_[method + k];
+                                    }
+                                    jit_ctx_.state_dirty_mask |= mask;
+                                }
+                            }
+                        }
+                        i += n;
+                        if (__builtin_expect(n < arg_count, 0)) {
+                            rem_words_ = arg_count - static_cast<uint32_t>(n);
+                            rem_mode_ = 1u;
+                            rem_method_ = method + static_cast<uint32_t>(n);
+                            rem_subch_ = 0u;
+                        }
+                        continue;
+                    }
+                }
+                if (__builtin_expect(subchannel == 0u && fast_macro_3d_ && n == 2u && arg_count == 2u &&
+                                     !entry_may_overlap_gw_ssbo &&
+                                     method >= kM3dMacroBase && (method & 1u) == 0u &&
+                                     ((i + 2u < count) || next_hdr != 0u) &&
+                                     (((i + 2u < count ? words[i + 2u] : next_hdr) & 0xEFFFu) != method + 1u) &&
+                                     pending_macro_method_ == 0u &&
+                                     TryExec3dMacroFast(method, words + i, 2u), 0)) {
+                    i += 2u;
+                    continue;
+                } else {
+                    bool handled_split = false;
+                    const size_t res = ParseWordsSlowMode1(method, subchannel, words, n, arg_count,
+                                                           base_gpu_va, false, entry_may_overlap_gw_ssbo,
+                                                           count, i, next_hdr, &handled_split);
+                    if (handled_split) {
+                        i = res;
+                    } else {
+                        i += res;
+                        if (res < arg_count) {
+                            rem_words_ = arg_count - static_cast<uint32_t>(res);
+                            rem_mode_ = 1u;
+                            rem_method_ = method + static_cast<uint32_t>(res);
+                            rem_subch_ = subchannel;
+                        }
+                    }
+                }
+            } else if (mode == 4u) {
                 if (__builtin_expect(method < kM3dMacroBase, 1)) {
                     if (__builtin_expect(pending_macro_method_ != 0u, 0)) {
                         FlushPendingMacro();
@@ -981,137 +1087,20 @@ size_t Stage1FrontEnd::ParseWords(const uint32_t* words, size_t count, uint64_t 
                     i = ParseWordsMode5(method, subchannel, arg_count, words, i, count, base_gpu_va, false,
                                         entry_may_overlap_gw_ssbo, next_hdr);
                 }
-            } else if (mode == 1u) {
-                const size_t n = arg_count < (count - i) ? arg_count : (count - i);
-                if (__builtin_expect(n == 1u && subchannel == 0u && fast_3d_pure_ &&
-                                     method > 0x01Eu && method < kNumRegs && !method_needs_action_[method], 1)) {
-                    if (__builtin_expect(pending_macro_method_ != 0u, 0)) { FlushPendingMacro(); if (__builtin_expect(suspend_now_ | resume_pending_, 0) && check_sched() != 0) return i; }
-                    const uint32_t v0 = words[i];
-                    const uint32_t old_v = regs_[method];
-                    regs_[method] = v0;
-                    if (__builtin_expect((method - kM3dCbSize) <= 3u, 0)) jit_ctx_.cb_fast_rem = 0u;
-                    jit_ctx_.state_dirty_mask |= (old_v != v0) ? reg_dirty_bits_[method] : 0u;
-                    ++i;
-                    if (__builtin_expect(1u < arg_count, 0)) {
-                        rem_words_ = arg_count - 1u;
-                        rem_mode_ = 1u;
-                        rem_method_ = method + 1u;
-                        rem_subch_ = 0u;
-                    }
-                    continue;
-                } else if (__builtin_expect(subchannel == 0u && fast_3d_pure_ &&
-                                            method > 0x01Eu && method < kM3dMacroBase && n > 0u && n <= pure_reg_span_[method] &&
-                                            (!shadow_active_ ||
-                                                ((shadow_saved_blk_mask_ >> (method >> 6)) &
-                                                 ((((method + static_cast<uint32_t>(n) - 1u) >> 6) == (method >> 6)) ? 1ull : 3ull)) == 0ull), 1)) {
-                    if (__builtin_expect(pending_macro_method_ != 0u, 0)) { FlushPendingMacro(); if (__builtin_expect(suspend_now_ | resume_pending_, 0) && check_sched() != 0) return i; }
-                    if (__builtin_expect(method <= kM3dCbPos && method + n > kM3dCbSize, 0)) {
-                        jit_ctx_.cb_fast_rem = 0u;
-                    }
-                    uint32_t* dst = &regs_[method];
-                    const uint32_t* src = words + i;
-                    if (n <= 4u) {
-                        const uint32_t d0 = dst[0] ^ src[0]; dst[0] = src[0];
-                        const uint32_t d1 = (n >= 2u) ? (dst[1] ^ src[1]) : 0u; if (n >= 2u) dst[1] = src[1];
-                        const uint32_t d2 = (n >= 3u) ? (dst[2] ^ src[2]) : 0u; if (n >= 3u) dst[2] = src[2];
-                        const uint32_t d3 = (n == 4u) ? (dst[3] ^ src[3]) : 0u; if (n == 4u) dst[3] = src[3];
-                        if ((d0 | d1 | d2 | d3) != 0u) {
-                            if (n <= same_dirty_span_[method]) {
-                                jit_ctx_.state_dirty_mask |= reg_dirty_bits_[method];
-                            } else {
-                                uint32_t dm = (d0 ? reg_dirty_bits_[method] : 0u) |
-                                              (d1 ? reg_dirty_bits_[method + 1u] : 0u) |
-                                              (d2 ? reg_dirty_bits_[method + 2u] : 0u) |
-                                              (d3 ? reg_dirty_bits_[method + 3u] : 0u);
-                                jit_ctx_.state_dirty_mask |= dm;
-                            }
-                        }
-                    } else if (n <= 8u) {
-                        uint32_t diff = 0u;
-                        for (size_t k = 0u; k < n; ++k) diff |= (dst[k] ^ src[k]);
-                        if (diff != 0u) {
-                            std::memcpy(dst, src, n * sizeof(uint32_t));
-                            if (n <= same_dirty_span_[method]) {
-                                jit_ctx_.state_dirty_mask |= reg_dirty_bits_[method];
-                            } else {
-                                uint32_t dm = 0u;
-                                for (size_t k = 0u; k < n; ++k) dm |= reg_dirty_bits_[method + k];
-                                jit_ctx_.state_dirty_mask |= dm;
-                            }
-                        }
-                    } else if (n <= same_dirty_span_[method] && reg_dirty_bits_[method] == 0u) {
-                        std::memcpy(dst, src, n * sizeof(uint32_t));
-                    } else if (std::memcmp(dst, src, n * sizeof(uint32_t)) != 0) {
-                        std::memcpy(dst, src, n * sizeof(uint32_t));
-                        if (n <= same_dirty_span_[method]) {
-                            jit_ctx_.state_dirty_mask |= reg_dirty_bits_[method];
-                        } else {
-                            uint32_t dm = 0u;
-                            for (size_t k = 0u; k < n; ++k) dm |= reg_dirty_bits_[method + k];
-                            jit_ctx_.state_dirty_mask |= dm;
-                        }
-                    }
-                    i += n;
-                    if (__builtin_expect(n < arg_count, 0)) {
-                        rem_words_ = arg_count - static_cast<uint32_t>(n);
-                        rem_mode_ = 1u;
-                        rem_method_ = method + static_cast<uint32_t>(n);
-                        rem_subch_ = 0u;
-                    }
-                    continue;
-                } else if (__builtin_expect(subchannel == 0u && fast_3d_pure_ && n >= 2u &&
-                                            method == kM3dCbPos && method + n - 1u <= kM3dCbDataLast, 0)) {
-                    if (__builtin_expect(pending_macro_method_ != 0u, 0)) { FlushPendingMacro(); if (__builtin_expect(suspend_now_ | resume_pending_, 0) && check_sched() != 0) return i; }
-                    regs_[kM3dCbPos] = words[i];
-                    jit_ctx_.cb_fast_rem = 0u;
-                    UploadInlineWords(words + i + 1u, n - 1u);
-                    i += n;
-                    if (__builtin_expect(n < arg_count, 0)) {
-                        rem_words_ = arg_count - static_cast<uint32_t>(n);
-                        rem_mode_ = 1u;
-                        rem_method_ = method + static_cast<uint32_t>(n);
-                        rem_subch_ = 0u;
-                    }
-                    continue;
-                } else if (__builtin_expect(subchannel == 0u && fast_macro_3d_ && n == 2u && arg_count == 2u &&
-                                            !entry_may_overlap_gw_ssbo &&
-                                            method >= kM3dMacroBase && (method & 1u) == 0u &&
-                                            ((i + 2u < count) || next_hdr != 0u) &&
-                                            (((i + 2u < count ? words[i + 2u] : next_hdr) & 0xEFFFu) != method + 1u) &&
-                                            pending_macro_method_ == 0u &&
-                                            TryExec3dMacroFast(method, words + i, 2u), 0)) {
-                    i += 2u;
-                    continue;
-                } else if (__builtin_expect(subchannel == 0u && fast_3d_pure_ && n > 0u &&
-                                            method >= kM3dCbDataFirst && method + n - 1u <= kM3dCbDataLast, 0)) {
-                    if (__builtin_expect(pending_macro_method_ != 0u, 0)) { FlushPendingMacro(); if (__builtin_expect(suspend_now_ | resume_pending_, 0) && check_sched() != 0) return i; }
-                    UploadInlineWords(words + i, n);
-                    i += n;
-                    if (__builtin_expect(n < arg_count, 0)) {
-                        rem_words_ = arg_count - static_cast<uint32_t>(n);
-                        rem_mode_ = 1u;
-                        rem_method_ = method + static_cast<uint32_t>(n);
-                        rem_subch_ = 0u;
-                    }
-                    continue;
-                } else {
-                    bool handled_split = false;
-                    const size_t res = ParseWordsSlowMode1(method, subchannel, words, n, arg_count,
-                                                           base_gpu_va, false, entry_may_overlap_gw_ssbo,
-                                                           count, i, next_hdr, &handled_split);
-                    if (handled_split) {
-                        i = res;
-                    } else {
-                        i += res;
-                        if (res < arg_count) {
-                            rem_words_ = arg_count - static_cast<uint32_t>(res);
-                            rem_mode_ = 1u;
-                            rem_method_ = method + static_cast<uint32_t>(res);
-                            rem_subch_ = subchannel;
-                        }
-                    }
-                }
             } else if (mode == 3u) {
+                // Complete non-incrementing writes to plain methods only
+                // expose the last word. Keep split and action packets ordered.
+                if (subchannel == 0u && fast_3d_pure_ && pending_macro_method_ == 0u &&
+                    method - 0x1fu < kM3dMacroBase - 0x1fu && !method_needs_action_[method] &&
+                    arg_count != 0u && arg_count <= count - i) {
+                    i += arg_count;
+                    const uint32_t value = words[i - 1u];
+                    if (value != regs_[method]) {
+                        regs_[method] = value;
+                        jit_ctx_.state_dirty_mask |= reg_dirty_bits_[method];
+                    }
+                    continue;
+                }
                 i = ParseWordsMode3(method, subchannel, arg_count, words, i, count, base_gpu_va, false,
                                     entry_may_overlap_gw_ssbo, next_hdr);
             }

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1059,6 +1060,99 @@ void CheckDirectDrawMacroShadowMask() {
     CHECK(fe->Draws()[0].first_vertex == 0u);
 }
 
+// Model method effects independently of the packet decoder. Non-contiguous
+// pushbuffers prevent the submission combiner from hiding header boundaries.
+void CheckPacketLoop(bool profile) {
+    Fixture fixture;
+    auto& fe = *fixture.front;
+    fe.BeginFrame();
+    const uint32_t bind[]{Packet(0, 1), 0xc797u, Packet(0x8e0, 4), 4096, 0, kBase, 0};
+    fe.ProcessPushbuffer(bind, std::size(bind));
+    std::vector<uint32_t> words, lengths;
+    std::vector<uint64_t> addresses;
+    std::array<uint32_t, 64> regs{};
+    for (unsigned r = 0; r < regs.size(); ++r) regs[r] = Stage1MacroTest::Reg(fe, 0x700 + r);
+    std::array<uint32_t, 1024> data{};
+    const unsigned entries = profile ? 18500u : 128u;
+    uint32_t inline_count = 0, pos = 0;
+    for (unsigned i = 0; i < entries; ++i) {
+        const size_t start = words.size();
+        addresses.push_back(0x400000ull + i * 0x1000ull);
+        for (unsigned k = 0; k < 8; ++k) {
+            const unsigned n = 1 + ((k + i) & 3);
+            const unsigned slot = 4 * k;
+            words.push_back(Packet(0x700 + slot, n) | ((i & 1u) << 12));
+            for (unsigned j = 0; j < n; ++j) {
+                regs[slot + j] = 16 * i + j;
+                words.push_back(regs[slot + j]);
+            }
+        }
+        regs[32] = i & 0x1fffu;
+        regs[33] = i + 2;
+        words.push_back(Packet(0x720, regs[32], 4));
+        words.insert(words.end(), {Packet(0x721, 3, 3), i, i + 1, i + 2});
+        pos = (i * 4) & 1023u;
+        words.insert(words.end(), {Packet(0x8e3, 5, i % 2 ? 1 : 5), pos * 4u});
+        for (unsigned j = 0; j < 4; ++j) {
+            data[pos + j] = 0x87400000u ^ (i * 13 + j);
+            words.push_back(data[pos + j]);
+        }
+        inline_count += 4;
+        if (i & 1u) {
+            words.insert(words.end(), {Packet(0x8e4, 1, 3), i, 0u});
+            if (pos + 4 < data.size()) data[pos + 4] = i;
+            ++inline_count;
+        }
+        lengths.push_back(static_cast<uint32_t>(words.size() - start));
+    }
+    const auto submit = [&] {
+        fe.ProcessSubmissionEntries(words.data(), words.size(), lengths.data(), addresses.data(),
+                                    addresses.size(), lengths.size());
+    };
+    submit();
+    for (unsigned r = 0; r <= 33; ++r) CHECK(Stage1MacroTest::Reg(fe, 0x700 + r) == regs[r]);
+    CHECK(Stage1MacroTest::Reg(fe, 0x8e3) == (pos + 5) * 4);
+    CHECK(fe.Stats().cb_inline_words == inline_count);
+    CHECK(std::memcmp(data.data(), fixture.guest.data(), sizeof(data)) == 0);
+    if (profile) {
+        std::array<double, 41> samples{};
+        for (double& ms : samples) {
+            const auto before = std::chrono::steady_clock::now();
+            submit();
+            ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count();
+        }
+        std::sort(samples.begin(), samples.end());
+        std::printf("GPFIFO %zu words in %zu buffers, median %.4f ms, p95 %.4f ms\n",
+                    words.size(), lengths.size(), samples[20], samples[38]);
+    }
+    // A partial incrementing packet resumes before decoding the next header.
+    const uint32_t first[]{Packet(0x73e, 4), 77, 78};
+    const uint32_t second[]{79, 80, Packet(0x742, 41, 4), Packet(0x743, 0)};
+    fe.ProcessPushbuffer(first, std::size(first));
+    fe.ProcessPushbuffer(second, std::size(second));
+    for (uint32_t j = 0; j < 4; ++j) CHECK(Stage1MacroTest::Reg(fe, 0x73e + j) == 77 + j);
+    CHECK(Stage1MacroTest::Reg(fe, 0x742) == 41);
+    // Saved values on both sides of a register block boundary must be
+    // replayed, then retired when normal tracking resumes.
+    const uint32_t shadow[]{Packet(0x49, 1), 2, Packet(0x73e, 4), 1, 2, 3, 4,
+                            Packet(0x49, 1), 3, Packet(0x73e, 4), 9, 8, 7, 6,
+                            Packet(0x49, 1), 1};
+    fe.ProcessPushbuffer(shadow, std::size(shadow));
+    for (uint32_t j = 0; j < 4; ++j) CHECK(Stage1MacroTest::Reg(fe, 0x73e + j) == 77 + j);
+    const uint32_t repeated[]{Packet(0x720, 4, 3), 101, 102};
+    const uint32_t rest[]{103, 104, Packet(0x721, 19, 4)};
+    fe.ProcessPushbuffer(repeated, std::size(repeated));
+    fe.ProcessPushbuffer(rest, std::size(rest));
+    CHECK(Stage1MacroTest::Reg(fe, 0x720) == 104 && Stage1MacroTest::Reg(fe, 0x721) == 19);
+    for (unsigned n : {5u, 8u, 9u, 32u}) {
+        std::vector<uint32_t> long_run{Packet(0x700, n)};
+        for (unsigned i = 0; i < n; ++i) long_run.push_back(42 + i);
+        fe.ProcessPushbuffer(long_run.data(), long_run.size());
+        fe.ProcessPushbuffer(long_run.data(), long_run.size());
+        for (unsigned i = 0; i < n; ++i) CHECK(Stage1MacroTest::Reg(fe, 0x700 + i) == 42 + i);
+    }
+}
+
 void CheckSkippedVertexSnapshots() {
     SkippedVertexStreams skips;
     std::vector<DrawResources> dr(130);
@@ -1887,6 +1981,10 @@ void CheckCbufTemplateVersionStampAndRebind() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--profile-words") == 0) {
+        CheckPacketLoop(true);
+        return 0;
+    }
     if (argc == 3 && std::strcmp(argv[1], "--restore") == 0) {
         Fixture restored;
         restored.Load(argv[2]);
@@ -1937,6 +2035,7 @@ int main(int argc, char** argv) {
     CheckVerifiedIndirect();
     CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
+    CheckPacketLoop(false);
     CheckSkippedVertexSnapshots();
     CheckVbPointChecks();
     CheckWriterCoverage();
