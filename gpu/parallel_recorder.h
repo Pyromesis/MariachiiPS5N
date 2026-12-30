@@ -79,6 +79,37 @@ struct BdaMergeScratch {
     std::vector<uint32_t> heap;
 };
 
+// Workers own full 32-draw words. Keep the guest pointer walk in draw order
+// without searching every pipeline a second time after the workers join.
+struct SnapshotDrawReads {
+    std::vector<uint32_t> fills;
+    bool indexed = false;
+
+    void Begin(size_t n, bool collect) {
+        indexed = collect;
+        if (collect) fills.assign((n + 31u) / 32u, 0u);
+    }
+    void AddFill(uint32_t di) {
+        if (indexed) fills[di >> 5] |= 1u << (di & 31);
+    }
+    size_t NextFill(size_t i, size_t n) const {
+        if (!indexed || i >= n) return i;
+        size_t word = i >> 5;
+        uint32_t bits = fills[word] & (UINT32_MAX << (i & 31));
+        while (!bits) {
+            if (++word == fills.size()) return n;
+            bits = fills[word];
+        }
+        return word * 32u + static_cast<unsigned>(__builtin_ctz(bits));
+    }
+
+    // Bindless demand reads draw descriptors. Pointer fills can dereference
+    // uniforms and change guest bytes. An existing indirect IB can be rebound.
+    static bool NeedsBindings(bool bindless, bool fill, bool indirect_ib) {
+        return bindless || fill || indirect_ib;
+    }
+};
+
 struct FrameTimings {
     double cpu_record_ms = 0.0;
     double cpu_submit_wait_ms = 0.0;
@@ -4750,6 +4781,8 @@ private:
     std::atomic<uint32_t> dirty_pitch_min_y_[kMaxDirtyPitchJobs]{};
     std::atomic<uint32_t> dirty_pitch_max_y_[kMaxDirtyPitchJobs]{};
     std::vector<uint8_t> tex_needs_serial_;
+    SnapshotDrawReads snapshot_draw_reads_;
+    bool worker_needs_bindings_[kMaxWorkers]{};
     std::atomic<uint8_t> frame_has_quad_draws_{0u};
     std::atomic<uint8_t> frame_has_gfx_bda_span_table_{0u};
     std::vector<BdaSpanEntry> bda_raw_spans_;

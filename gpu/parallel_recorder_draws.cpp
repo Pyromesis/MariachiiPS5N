@@ -3437,6 +3437,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
     static const CachedTexture* const kUnmappedTexSentinel =
         reinterpret_cast<const CachedTexture*>(static_cast<uintptr_t>(1u));
 
+    bool needs_bindings = false;
     const uint32_t tex_chunk = (n >= 4096u) ? 128u : ((n >= 512u) ? 64u : 32u);
     TextureCache::SourceHints sources;
     const bool warm_sources = HOT_PARAM(tex_warm_sources) && fastmem;
@@ -3459,13 +3460,24 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             auto& dr = draw_res[di];
             uint32_t db_cnt = 0u;
             DrawBoundSlot* const db = MutableDrawBoundsFor(di, &db_cnt);
-            if (d.pipeline_id == 0) continue;
+            const bool indirect_ib = dr.indirect_gpu_va && dr.ib_in_ssbo;
+            if (d.pipeline_id == 0) {
+                needs_bindings |= indirect_ib;
+                continue;
+            }
             const shader::CompiledPipeline* cp = (d.pipeline_id == last_pid)
                                                      ? last_cp
                                                      : pipe_cache_.FindById(d.pipeline_id);
             last_pid = d.pipeline_id;
             last_cp = cp;
-            if (cp == nullptr) continue;
+            if (cp == nullptr) {
+                needs_bindings = true;
+                snapshot_draw_reads_.AddFill(di);
+                continue;
+            }
+            const bool fill = cp->ptr_list_fill.valid;
+            needs_bindings |= SnapshotDrawReads::NeedsBindings(cp->uses_bindless_tic_heap, fill, indirect_ib);
+            if (__builtin_expect(fill, 0)) snapshot_draw_reads_.AddFill(di);
             if (__builtin_expect(cp->has_bda_span_table, 0)) {
                 frame_has_gfx_bda_span_table_.store(1u, std::memory_order_relaxed);
                 worker_bda_span_draws_[wid].push_back(di);
@@ -4833,6 +4845,7 @@ void ParallelRecorder::RunWorkerResolveTextures(Worker& w) {
             platform::PrefetchGuestRange(fastmem + cpu, size, /*priority=*/0u);
         });
     }
+    worker_needs_bindings_[wid] = needs_bindings;
 }
 
 void ParallelRecorder::RecordSecondaryChunk(Worker& w, uint32_t ci, uint32_t& local_cb, uint32_t fslot, bool pool_ok,

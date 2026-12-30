@@ -1059,6 +1059,25 @@ void CheckDirectDrawMacroShadowMask() {
     CHECK(fe->Draws()[0].first_vertex == 0u);
 }
 
+void CheckSnapshotDrawReads() {
+    SnapshotDrawReads reads;
+    reads.Begin(131, true);
+    // Chunks finish out of order. Guest pointer fills must still execute in order.
+    for (uint32_t i : {130u, 127u, 64u, 32u, 31u, 0u, 31u}) reads.AddFill(i);
+    std::vector<size_t> seen;
+    for (size_t i = reads.NextFill(0, 131); i < 131; i = reads.NextFill(i + 1, 131)) seen.push_back(i);
+    CHECK((seen == std::vector<size_t>{0, 31, 32, 64, 127, 130}));
+    reads.Begin(33, true);
+    CHECK(reads.NextFill(0, 33) == 33);
+    reads.Begin(33, false);
+    for (uint32_t i = 0; i <= 33; ++i) CHECK(reads.NextFill(i, 33) == i);
+    reads.Begin(0, true);
+    CHECK(reads.NextFill(0, 0) == 0);
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        CHECK(SnapshotDrawReads::NeedsBindings(mask & 1, mask & 2, mask & 4) == (mask != 0));
+    }
+}
+
 void CheckMergePriorityBdaSpans() {
     using mariachii::gpu::resolve_internal::BdaSpanEntry;
     using mariachii::gpu::resolve_internal::MergePriorityBdaSpans;
@@ -1765,6 +1784,7 @@ int main(int argc, char** argv) {
     CheckVerifiedIndirect();
     CheckPackedBind();
     CheckDirectDrawMacroShadowMask();
+    CheckSnapshotDrawReads();
     CheckMergePriorityBdaSpans();
     CheckVbRangePageIndexPreSnapshot();
     CheckGeometryPlanFlattenMergedChildren();

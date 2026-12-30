@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#include <span>
 #include <time.h>
 
 namespace mariachii::gpu {
@@ -3253,6 +3254,8 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     for (uint32_t w = 0u; w < kMaxWorkers; ++w) worker_bda_span_draws_[w].clear();
     serial_bda_span_draws_.clear();
     bool used_parallel_tex = false;
+    bool early_bindings = true;
+    snapshot_draw_reads_.Begin(n, false);
     uint64_t wr_chk_ns = 0ull;
     const uint64_t gw_gen_pre_par = gpu_written_ranges_gen_;
     job_allow_ephemeral_ro_ssbo_ = false;
@@ -3531,8 +3534,11 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         next_tex_draw_.store(0, std::memory_order_relaxed);
         frame_has_quad_draws_.store(0u, std::memory_order_relaxed);
 
+        snapshot_draw_reads_.Begin(n, pipe_cache_.HasAnyPtrListFill());
         DispatchWorkers(WorkerJobKind::ResolveTextures, kMaxWorkers);
+        early_bindings = false;
         for (uint32_t w = 0u; w < kMaxWorkers; ++w) {
+            early_bindings |= worker_needs_bindings_[w];
             const auto& wps = worker_pass_sampled_[w];
             for (size_t pi = 0; pi < passes.size() && pi < wps.size(); ++pi) {
                 pass_sampled_[pi].MergeFrom(wps[pi]);
@@ -6369,8 +6375,11 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     const auto moved = ssbo_relocs_.size();
     // If any graphics draw grew or absorbed a GPU-written SSBO mid-frame, patch earlier compute and
     // graphics bindings so every dispatch and draw on this transition frame sees the unified host slice.
-    if (!ssbo_relocs_.empty()) {
-        const StorageRelocations remap_va_sz(ssbo_relocs_);
+    auto relocate_bindings = [&] {
+        // Indirect IB and DMA resolution can append moves. Retain the original
+        // prefix by count across reallocations, leaving later moves untouched.
+        const std::span<const SsboReloc> moves(ssbo_relocs_.data(), moved);
+        const StorageRelocations remap_va_sz(moves);
         if (computes != nullptr) {
             RelocateComputeBindings(*computes, pipe_cache_, remap_va_sz);
             for (auto& c : *computes) {
@@ -6450,7 +6459,9 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                     remap_va_sz(hva, dummy_sz);
                     if (hva >= ssbo_base) dr.host_vb_off[s] = hva - ssbo_base;
                 }
-                if (dr.ib_in_ssbo) {
+                // In the deferred case every indirect IB was resolved against
+                // the new ranges. Its offset is already in the new allocation.
+                if (dr.ib_in_ssbo && (early_bindings || !dr.indirect_gpu_va)) {
                     uint64_t hva = ssbo_base + dr.host_ib_off;
                     uint32_t dummy_sz = 0;
                     remap_va_sz(hva, dummy_sz);
@@ -6472,8 +6483,9 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
             [](uint32_t begin, uint32_t end, uint32_t, void* ctx) {
                 (*static_cast<decltype(relocate)*>(ctx))(begin, end);
             }, &relocate);
-        ssbo_relocs_.clear();
-    }
+        ssbo_relocs_.erase(ssbo_relocs_.begin(), ssbo_relocs_.begin() + moved);
+    };
+    if (moved && early_bindings) relocate_bindings();
 
     const uint64_t t_reloc_ssbo = TexProfNowNs();
     // Synchronize GPU set-2 bindless TIC/TSC heap if any graphics or compute pipeline uses it.
@@ -6908,7 +6920,8 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         uint32_t pf_last_pid = 0;
         const shader::CompiledPipeline* pf_last_cp = nullptr;
         uint64_t pf_last_pg = UINT64_MAX, pf_last_pcpu = 0;
-        for (size_t di = 0; di < n; ++di) {
+        for (size_t di = snapshot_draw_reads_.NextFill(0, n); di < n;
+             di = snapshot_draw_reads_.NextFill(di + 1, n)) {
             const auto& d = draws[di];
             if (d.pipeline_id == 0u || d.vertex_count == 0u || d.vertex_count > 262144u) continue;
             const auto* cp = (d.pipeline_id == pf_last_pid) ? pf_last_cp : pipe_cache_.FindById(d.pipeline_id);
@@ -7027,27 +7040,6 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         } // HasAnyPtrListFill
         if (prof_tex) t_fill = TexProfNowNs();
     }
-    if (!g_bt_scratch.deferred_fills.empty()) {
-        if (n == 0u) {
-            ptr_list_fills_.clear();
-            ptr_list_copy_regions_.clear();
-        }
-        const uint32_t base_reg = static_cast<uint32_t>(ptr_list_copy_regions_.size());
-        ptr_list_copy_regions_.insert(ptr_list_copy_regions_.end(),
-                                      g_bt_scratch.deferred_regions.begin(),
-                                      g_bt_scratch.deferred_regions.end());
-        for (const auto& bf : g_bt_scratch.deferred_fills) {
-            ptr_list_fills_.push_back(
-                PtrListFillBatch{bf.pass_index, bf.before_cs_index, bf.first_region + base_reg,
-                                 bf.region_count, bf.src_in_ssbo});
-        }
-        std::stable_sort(ptr_list_fills_.begin(), ptr_list_fills_.end(),
-                         [](const PtrListFillBatch& a, const PtrListFillBatch& b) {
-                             if (a.pass_index != b.pass_index) return a.pass_index < b.pass_index;
-                             return a.before_cs_index < b.before_cs_index;
-                         });
-    }
-
     // Quad/QuadStrip triangulation operates strictly on host-snapshotted vtx_ring_/ssbo_pool_
     // buffers; deferred post-wake after on_guest_snap_done + CommitStagedSsboDeltas.
 
@@ -7856,9 +7848,6 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                 }
             }
         }
-        recent_written_gw_ring_[cur_frame32 & 3u].clear();
-        recent_written_gw_ring_[cur_frame32 & 3u].swap(frame_written_gw_indices_);
-        AdvanceGwWrittenListEpoch();
         // Classify pitch-linear color RTs (pass.rt_linear_mask != 0) via QueryMapMeta + SsboReadWatcher
         // just like GPU-written SSBOs:
         // - GPU-only regions (cpu_perm == 0 / gpu_only_region) never force a whole-slot DMA stall.
@@ -8144,6 +8133,32 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         on_post_drain_ready(user);
         early_overlap_opened = true;
     }
+    // The parser can now use the next slot. Only the renderer accesses these
+    // host descriptors and the already snapshotted transfer batches.
+    const uint64_t t_post_begin = prof_tex ? TexProfNowNs() : 0;
+    if (moved && !early_bindings) relocate_bindings();
+    if (!g_bt_scratch.deferred_fills.empty()) {
+        if (n == 0u) {
+            ptr_list_fills_.clear();
+            ptr_list_copy_regions_.clear();
+        }
+        const uint32_t base_reg = static_cast<uint32_t>(ptr_list_copy_regions_.size());
+        ptr_list_copy_regions_.insert(ptr_list_copy_regions_.end(),
+                                      g_bt_scratch.deferred_regions.begin(),
+                                      g_bt_scratch.deferred_regions.end());
+        for (const auto& bf : g_bt_scratch.deferred_fills) {
+            ptr_list_fills_.push_back(
+                PtrListFillBatch{bf.pass_index, bf.before_cs_index, bf.first_region + base_reg,
+                                 bf.region_count, bf.src_in_ssbo});
+        }
+        std::stable_sort(ptr_list_fills_.begin(), ptr_list_fills_.end(),
+                         [](const PtrListFillBatch& a, const PtrListFillBatch& b) {
+                             if (a.pass_index != b.pass_index) return a.pass_index < b.pass_index;
+                             return a.before_cs_index < b.before_cs_index;
+                         });
+    }
+
+    const uint64_t t_post_end = prof_tex ? TexProfNowNs() : 0;
     bool prev_s_done = false;
     if (PollSlotFence(prev_s)) {
         if (on_post_snap_drain != nullptr) {
@@ -8381,6 +8396,13 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                           vb_ssbo_hits, ib_ssbo_hits, gpu_written_ranges_.size());
         }
     }
+    // The serial alias check above still needs first_gpu_write_pass. Rotate
+    // the host lists only after its workers have joined. Mapping versions,
+    // pending readbacks and read watches were published before guest wake.
+    recent_written_gw_ring_[cur_frame32 & 3u].clear();
+    recent_written_gw_ring_[cur_frame32 & 3u].swap(frame_written_gw_indices_);
+    AdvanceGwWrittenListEpoch();
+
     // Safety net: if PrepareVertices skipped uploading a VB expecting an active GPU-written
     // SSBO alias, upload it on the spot whenever aliasing did not claim that stream.
     if (gw_vb_skipped) {
@@ -8786,12 +8808,13 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         const uint64_t t_tex_end = TexProfNowNs();
         const uint64_t t_prep_hi = (t_prep_real_end != 0ull) ? t_prep_real_end : t_snap;
         const uint64_t prof_writes_ns = (t_snap > t_prep_hi) ? (t_snap - t_prep_hi) : 0ull;
-        platform::Log("PROF_LIVE_TAIL: reloc=%.3f(xfb=%.3f ssbo=%.3f bl=%.3f) aliases+indirect=%.3f ptr=%.3f(%zu) prep=%.3f snap+flush=%.3f(wake=%.3f drain=%.3f alias=%.3f[ran=%u] flush=%.3f) srt_brk=(rt=%u dep=%u cm=%u pr=%u sw=%u ov=%u)",
+        platform::Log("PROF_LIVE_TAIL: reloc=%.3f(xfb=%.3f ssbo=%.3f bl=%.3f) aliases+indirect=%.3f ptr=%.3f(%zu) prep=%.3f snap+flush=%.3f(wake=%.3f host=%.3f drain=%.3f alias=%.3f[ran=%u] flush=%.3f) srt_brk=(rt=%u dep=%u cm=%u pr=%u sw=%u ov=%u)",
                       (t_reloc - t_tex_ser) / 1e6, (t_reloc_xfb - t_tex_ser) / 1e6,
                       (t_reloc_ssbo - t_reloc_xfb) / 1e6, (t_reloc - t_reloc_ssbo) / 1e6,
                       (t_indirect - t_reloc) / 1e6, (t_fill - t_indirect) / 1e6,
                       ptr_list_copy_regions_.size(), (t_prep_hi - t_fill) / 1e6, (t_tex_end - t_snap) / 1e6,
-                      (t_after_wake - t_snap) / 1e6, (t_after_drain - t_after_wake) / 1e6,
+                      (t_after_wake - t_snap) / 1e6, (t_post_end - t_post_begin) / 1e6,
+                      ((t_after_drain - t_after_wake) - (t_post_end - t_post_begin)) / 1e6,
                       (t_after_post_alias - t_after_drain) / 1e6, ran_post_alias ? 1u : 0u,
                       (t_tex_end - t_after_post_alias) / 1e6,
                       ser_r[5], ser_r[8], ser_r[9], ser_r[10], ser_r[11], ser_r[12]);
