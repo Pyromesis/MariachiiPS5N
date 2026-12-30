@@ -184,9 +184,9 @@ inline bool SafeReadGuestCpuBytes(const uint8_t* fastmem_base,
     return true;
 }
 
-// CPU-only side of one sealed frame. The planner consumes compact geometry
-// records and final pipeline IDs. It never dereferences guest memory, the
-// pipeline cache, or any host ring while the resource lane is resolving.
+// Plan CPU spans from compact draw metadata. While parsing, only provisional
+// hash slots are assigned. The sealed frame owns all guest reads, residency
+// checks and ring allocations.
 struct GeometryPlan {
     static constexpr uint16_t kNoParent = UINT16_MAX;
     struct VbDedupSlot {
@@ -240,7 +240,22 @@ struct GeometryPlan {
     std::vector<uint32_t> unique, roots, serial;
     std::vector<VbSpan> spans, spans_tmp;
 
+    // Record the exact contribution of each speculative binding. The final
+    // index scan or a late snapshot can shrink a maximum shared by many draws.
+    struct Contribution {
+        uint32_t bytes;
+        uint16_t draw, slot;
+    };
+    static constexpr uint32_t kMaxContributions = kSlots * 2;
+    std::vector<Contribution> contributions;
+    std::vector<uint32_t> missing;
+    uint8_t confirmed[kSlots]{};
+    uint32_t prefix = 0;
+    bool overflow = false;
+
     GeometryPlan() {
+        contributions.reserve(kMaxContributions);
+        missing.reserve(kSlots);
         unique.reserve(kSlots);
         roots.reserve(kSlots);
         serial.reserve(kSlots);
@@ -249,7 +264,8 @@ struct GeometryPlan {
         records.reserve(32768u);
     }
 
-    void Build(const std::vector<DrawPacket>& draws) {
+    void ResetSlots() {
+        overflow = false;
         unique.clear();
         serial.clear();
         merged = 0;
@@ -257,6 +273,25 @@ struct GeometryPlan {
             for (auto& slot : table) slot.epoch = 0;
             epoch = 1;
         }
+    }
+
+    void BeginPrefix() {
+        prefix = 0;
+        contributions.clear();
+        ResetSlots();
+    }
+
+    template<class Ready>
+    void AppendPrefix(uint32_t end, Ready ready) {
+        if (overflow || end <= prefix || end > kSlots || end > records.size()) return;
+        std::fill(confirmed + prefix, confirmed + end, uint8_t{0});
+        Accumulate<true>(prefix, end, nullptr, nullptr, ready);
+        prefix = end;
+    }
+
+    template<bool Predict, class Ready>
+    void Accumulate(size_t first, size_t end, const DrawPacket* draws,
+                    const uint32_t* ids, Ready ready) {
         uint64_t last_vb_va[kMaxVbStreams];
         uint16_t last_vb_sl[kMaxVbStreams];
         for (uint32_t s = 0; s < kMaxVbStreams; ++s) {
@@ -295,19 +330,28 @@ struct GeometryPlan {
             }
             return UINT16_MAX;
         };
-        const size_t n_draws = draws.size();
-        for (size_t di = 0; di < n_draws; ++di) {
-            if (di + 8u < n_draws) {
-                __builtin_prefetch(&draws[di + 8u], 0, 1);
+        const auto remember = [&](size_t di, uint16_t slot, uint32_t bytes) {
+            if (slot == UINT16_MAX) {
+                overflow = true;
+            } else if constexpr (Predict) {
+                if (contributions.size() == kMaxContributions) overflow = true;
+                else contributions.push_back({bytes, static_cast<uint16_t>(di), slot});
             }
-            if (di + 4u < n_draws) {
-                const char* rp = reinterpret_cast<const char*>(&records[di + 4u]);
+        };
+        const auto at = [&](size_t i) { return ids ? static_cast<size_t>(ids[i]) : i; };
+        for (size_t i = first; i < end; ++i) {
+            const size_t di = at(i);
+            if (!Predict && i + 8u < end) {
+                __builtin_prefetch(&draws[at(i + 8u)], 0, 1);
+            }
+            if (i + 4u < end) {
+                const char* rp = reinterpret_cast<const char*>(&records[at(i + 4u)]);
                 __builtin_prefetch(rp, 0, 1);
                 __builtin_prefetch(rp + 64, 0, 1);
                 __builtin_prefetch(rp + 128, 0, 1);
             }
-            if (di + 2u < n_draws && draws[di + 2u].pipeline_id != 0) {
-                const auto& nc = records[di + 2u];
+            if (i + 2u < end && ready(at(i + 2u))) {
+                const auto& nc = records[at(i + 2u)];
                 uint32_t nvm = nc.vb_mask & static_cast<uint16_t>(~(nc.vb_split_mask | nc.vb_presnap_mask));
                 if (nvm != 0u) {
                     const uint32_t s0 = static_cast<uint32_t>(__builtin_ctz(nvm));
@@ -322,7 +366,7 @@ struct GeometryPlan {
                     __builtin_prefetch(&table[Hash(nc.ib_cpu_off)], 1, 1);
                 }
             }
-            if (draws[di].pipeline_id == 0) continue;
+            if (!ready(di)) continue;
             auto& cdv = records[di];
             bool needs_ser = (cdv.vb_split_mask != 0u || cdv.vb_presnap_mask != 0u || cdv.ib_presnap != 0u);
             uint32_t vm = cdv.vb_mask & static_cast<uint16_t>(~(cdv.vb_split_mask | cdv.vb_presnap_mask));
@@ -349,6 +393,7 @@ struct GeometryPlan {
                             last_vb_sl[s] = sl;
                         }
                     }
+                    remember(di, sl, vbytes);
                     cdv.vb_dedup_slot[s] = sl;
                     if (sl == UINT16_MAX) needs_ser = true;
                 } else {
@@ -368,6 +413,7 @@ struct GeometryPlan {
                         last_ib_sl = isl;
                     }
                 }
+                remember(di, isl, cdv.ib_bytes);
                 cdv.ib_dedup_slot = isl;
                 if (isl == UINT16_MAX) needs_ser = true;
             } else {
@@ -377,6 +423,57 @@ struct GeometryPlan {
             cdv.needs_serial = needs_ser ? 1u : 0u;
             if (needs_ser) serial.push_back(static_cast<uint32_t>(di));
         }
+    }
+
+    // Consume a prefix exactly once. Confirmation bits are written by the
+    // sealed vertex workers only for predictions that passed every check.
+    uint32_t Build(const std::vector<DrawPacket>& draws, uint32_t validated = 0) {
+        const auto ready = [&](size_t di) { return draws[di].pipeline_id != 0; };
+        const uint32_t planned = prefix;
+        prefix = 0;
+        uint32_t reused = 0;
+        if (planned && planned <= validated && validated <= draws.size() && !overflow) {
+            missing.clear();
+            for (uint32_t di = 0; di < planned; ++di) {
+                if (!confirmed[di]) missing.push_back(di);
+            }
+            reused = planned - static_cast<uint32_t>(missing.size());
+            if (reused && !missing.empty()) {
+                // A cold prediction contributed nothing. Only rebuild maxima
+                // if an actual contributor was revoked at the seal.
+                if (std::any_of(contributions.begin(), contributions.end(),
+                                [&](auto c) { return !confirmed[c.draw]; })) {
+                    for (uint32_t slot : unique) table[slot].sz = 0;
+                    for (const auto& c : contributions) {
+                        if (confirmed[c.draw]) table[c.slot].sz = std::max(table[c.slot].sz, c.bytes);
+                    }
+                }
+                serial.erase(std::remove_if(serial.begin(), serial.end(),
+                                             [&](auto di) { return !confirmed[di]; }), serial.end());
+                Accumulate<false>(0, missing.size(), draws.data(), missing.data(), ready);
+                std::sort(serial.begin(), serial.end());
+            }
+            if (reused) {
+                Accumulate<false>(planned, draws.size(), draws.data(), nullptr, ready);
+                // Slots left empty by a revoked draw were kept as tombstones
+                // until every probe completed. They must never reach residency.
+                if (!missing.empty()) {
+                    unique.erase(std::remove_if(unique.begin(), unique.end(),
+                                                [&](auto sl) { return !table[sl].sz; }), unique.end());
+                }
+            }
+        }
+        if (!reused || overflow) {
+            // Preserve insertion order on a bounded-probe collision.
+            ResetSlots();
+            Accumulate<false>(0, draws.size(), draws.data(), nullptr, ready);
+            reused = 0;
+        }
+        Merge();
+        return reused;
+    }
+
+    void Merge() {
         // Merge only strictly overlapping spans. Adjacent mappings can have
         // different backing or lifetime, even when their addresses touch.
         spans.clear();

@@ -1518,9 +1518,8 @@ void IpcHle::PublishDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input, void* user
 }
 
 bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
-    // This preflight runs solely on the render thread using kPrefixLane.
-    // While Idle, the parser owns the worker pool and TLB lanes 0..3
-    // for completed frame readbacks. Only plan addresses here.
+    // Keep translations on kPrefixLane. A spare worker may preassign
+    // geometry slots from an older completed batch using host metadata only.
     cpu_trace::Span task(cpu_trace::Work::Preflight);
     if (!preflight_ || !geometry_ || !preflight_->pass_count ||
         (dbg_state_ && dbg_state_->req_mframe.load(std::memory_order_acquire))) return false;
@@ -1540,6 +1539,7 @@ bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
     if (!allow_prefix) return false;
     const auto begin = platform::NowNs();
     if (!plan.planned) {
+        geometry_->BeginPrefix();
         plan.constants.Begin();
         plan.index_plan.Begin();
         plan.map_count = indexed_map_count_.load(std::memory_order_acquire);
@@ -1555,7 +1555,30 @@ bool IpcHle::PrepareDrawPrefix(gpu::Stage1FrontEnd::DrawPrefix input) {
     if (records.size() < input.count) records.resize(input.count);
     VertexPreflight::Context ctx{this, nullptr, input, nullptr, records.data(), &plan, nullptr,
                                  recorder_->HasVk13DynState(), recorder_->HasDynVertexInput(), recorder_->Eds3DynMask(), 0};
-    PrepareVertices<true>(plan.planned, input.count, 0, &ctx);
+    struct Batch {
+        VertexPreflight::Context* ctx;
+        gpu::GeometryPlan* geometry;
+        uint32_t first, end, prior;
+    } batch{&ctx, geometry_.get(), plan.planned, input.count,
+            std::min(plan.planned, geometry_->prefix + gpu::Stage1FrontEnd::kBatchDraws)};
+    auto prepare = [](uint32_t first, uint32_t end, uint32_t, void* user) {
+        auto& b = *static_cast<Batch*>(user);
+        for (auto i = first; i < end; ++i) {
+            if (i == 0) {
+                PrepareVertices<true>(b.first, b.end, 0, b.ctx);
+            } else {
+                const auto* predictions = b.ctx->plan->candidates;
+                b.geometry->AppendPrefix(b.prior, [predictions](size_t di) {
+                    return predictions[di].geometry && predictions[di].pid != 0u;
+                });
+            }
+        }
+    };
+    // Never wait for a parser readback. The seal will handle any backlog.
+    if (batch.prior <= geometry_->prefix || geometry_->overflow ||
+        !recorder_->TryRunParallelForExact(2, 2, prepare, &batch)) {
+        prepare(0, 1, 0, &batch);
+    }
     plan.planned = input.count;
     plan.elapsed_ns += platform::NowNs() - begin;
     return input.count < requested;
@@ -1625,7 +1648,7 @@ void IpcHle::ServiceRenderer() {
             const auto seq = recording_frame_.request.present_seq;
             pthread_mutex_unlock(&gpu_mtx_);
             timeline::Set(seq, timeline::GeometryBegin, platform::NowNs());
-            geometry_->Build(recording_frame_.draws);
+            geometry_->Build(recording_frame_.draws, preflight_->validated);
             const auto t_probe = platform::NowNs();
             preflight_->residency.Assist(
                 [&](uint64_t version, auto fn) { return recorder_->TryReadGuestVersion(version, fn); },

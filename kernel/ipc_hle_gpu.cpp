@@ -629,8 +629,8 @@ void IpcHle::GpuThreadLoop() {
                             for (uint32_t sp = kGpuSyncptBase; sp < kGpuSyncptEnd; ++sp) {
                                 prev_sp[sp] = __atomic_load_n(&syncpoints_[sp], __ATOMIC_RELAXED);
                             }
-                            // Prefix planning has a dedicated translation lane and
-                            // never dispatches workers. Only this thread can seal.
+                            // Prefix planning owns a separate translation lane.
+                            // Worker jobs serialize via the recorder's pool lock.
                             const bool parallel = can_drain_ssbo && HOT_PARAM(readback_parallel);
                             pthread_mutex_unlock(&gpu_mtx_);
                             for (uint32_t s = 0u; s < 2u; ++s) {
@@ -2286,6 +2286,9 @@ void IpcHle::RenderSealedFrame() {
             draws.data(), geometry.records.data(), &plan, &cold_pipe_cnt, rec_dyn13, rec_dyn_vi, rec_eds3_mask,
             usable ? plan.planned : 0u, translated, pres_num, epoch, static_cast<uint32_t>(draws.size()),
             allow_gw_vb_skip};
+        static_assert(gpu::Stage1FrontEnd::kDrawCapacity <= gpu::GeometryPlan::kSlots);
+        if (translated && geometry.prefix && geometry.prefix <= plan.planned &&
+            plan.planned <= gpu::GeometryPlan::kSlots) vb_ctx.confirmed = geometry.confirmed;
         // Publish any non-blocking background Stage-A shaders that completed during the previous frame
         // BEFORE PrepareVertices runs (~20 ns atomic no-op when none finished).
         (void)recorder_->DrainCompletedAsyncPipelines(
@@ -2624,6 +2627,8 @@ void IpcHle::RenderSealedFrame() {
         residency.Begin({static_vb_enabled ? &geometry : nullptr, s_static_vb, s_static_vb_last_frame,
                          fastmem_base_, vtx_ring.MappedBase(), cur_pres32, recorder_->HasDirtyPageTracking()},
                         recorder_->ReadbackRevision());
+        plan.validated = !do_capture && vb_ctx.confirmed && draws.size() == dresources.size()
+                             ? plan.planned : 0u;
         const bool split = !do_capture && draws.size() >= 256u &&
                            draws.size() == dresources.size() && ScheduleGeometry();
         // Publish shader requirements before the compute lane can extend the pipeline cache.
@@ -2726,7 +2731,7 @@ void IpcHle::RenderSealedFrame() {
         auto publish_geometry = [&] {
             if (geometry_published) return;
             if (split) JoinGeometry(pres_num);
-            else geometry.Build(draws);
+            else geometry.Build(draws, plan.validated);
             const bool residency_probed = static_vb_enabled && geometry.roots.size() >= 64u;
             if (residency_probed) {
                 const auto done = residency.Accept(recorder_->ReadbackRevision());

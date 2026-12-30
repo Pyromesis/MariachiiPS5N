@@ -82,6 +82,7 @@ struct VertexPreflight {
         uint64_t sequence = 0, mapping = 0;
         uint32_t draw_count = 0;
         bool allow_gw_vb_skip = false;
+        uint8_t* confirmed = nullptr;
         struct alignas(64) Counts {
             uint32_t pipelines, geometry;
             uint64_t scanned, reused;
@@ -105,7 +106,7 @@ struct VertexPreflight {
     gpu::GeometryResidency residency;
     Candidate candidates[gpu::Stage1FrontEnd::kDrawCapacity]{};
     gpu::ConstantPlan constants;
-    uint32_t planned = 0;
+    uint32_t planned = 0, validated = 0;
     uint32_t last_pass = UINT32_MAX;
     uint64_t swap_va = 0;
     uint64_t map_epoch = 0, map_count = 0, elapsed_ns = 0;
@@ -113,7 +114,7 @@ struct VertexPreflight {
     const gpu::DrawResources* resources = nullptr;
 
     void ResetPrefix() {
-        planned = 0;
+        planned = validated = 0;
         last_pass = UINT32_MAX;
         elapsed_ns = 0;
         source = nullptr;

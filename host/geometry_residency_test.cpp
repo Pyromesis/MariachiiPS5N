@@ -10,7 +10,102 @@
 using namespace mariachii::gpu;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "failed at %d\n", __LINE__); return 1; } } while (0)
 
+static int CheckPrefixGeometry() {
+    constexpr uint32_t n = 15000, planned = 13824;
+    auto early = std::make_unique<GeometryPlan>();
+    auto full = std::make_unique<GeometryPlan>();
+    std::vector<DrawPacket> draws(n);
+    early->records.resize(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        draws[i].pipeline_id = 1u;
+        auto& r = early->records[i];
+        r.vb_mask = 3u;
+        r.vb_cpu[0] = 0x200000u + (i % 3800u) * 1024u;
+        r.vb_cpu[1] = r.vb_cpu[0] + 32u;
+        r.vb_bytes[0] = 80u + i % 19u;
+        r.vb_bytes[1] = 120u + i % 17u;
+        r.ib_cpu_off = 0x800000u + (i % 2671u) * 512u;
+        r.ib_bytes = 128u;
+        if (i % 97u == 3u) r.vb_split_mask = 2;
+    }
+    auto predicted = [](size_t di) { return di % 113u != 17u; };
+    early->records[1].vb_bytes[0] = 800u;
+    early->records[2].ib_cpu_off = 0xa00000;
+    early->BeginPrefix();
+    for (uint32_t i = 256; i <= planned; i += 256) early->AppendPrefix(i, predicted);
+    CHECK(early->prefix == planned && !early->overflow);
+    CHECK(early->roots.empty());
+    for (uint32_t i = 0; i < planned; ++i) early->confirmed[i] = predicted(i);
+    // Revoke the largest VB at a shared address and the only use of an IB.
+    early->confirmed[1] = early->confirmed[2] = early->confirmed[3] = 0;
+    early->records[1].vb_presnap_mask = 1;
+    early->records[2].ib_presnap = 1;
+    draws[3].pipeline_id = 0;
+    early->records[17].vb_cpu[0] = 0xc00000u;
+    early->records[n - 1].vb_cpu[0] = early->records[0].vb_cpu[0];
+    early->records[n - 1].vb_bytes[0] = 640;
+    full->records = early->records;
+    full->Build(draws);
+    CHECK(early->Build(draws, planned) > 13000);
+    CHECK(early->serial == full->serial && early->merged == full->merged);
+    CHECK(early->unique.size() == full->unique.size() && early->roots.size() == full->roots.size());
+    for (size_t i = 0; i < full->roots.size(); ++i) {
+        const auto& a = early->table[early->roots[i]];
+        const auto& b = full->table[full->roots[i]];
+        CHECK(a.cpu_va == b.cpu_va && a.sz == b.sz && a.cpu_va != 0xa00000);
+        CHECK(!a.copied && !a.static_hit && !a.host_off);
+    }
+    auto resolved = [](const GeometryPlan& p, uint16_t slot) -> uint64_t {
+        if (slot == UINT16_MAX) return UINT64_MAX;
+        const auto& e = p.table[slot];
+        const uint64_t root = e.parent_slot == GeometryPlan::kNoParent ? e.cpu_va : p.table[e.parent_slot].cpu_va;
+        return root + e.parent_off;
+    };
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!draws[i].pipeline_id) continue;
+        const auto& x = early->records[i];
+        const auto& y = full->records[i];
+        CHECK(x.needs_serial == y.needs_serial);
+        CHECK(resolved(*early, x.ib_dedup_slot) == resolved(*full, y.ib_dedup_slot));
+        for (uint32_t s = 0; s < 2; ++s) {
+            if ((x.vb_split_mask & (1u << s)) == 0u)
+                CHECK(resolved(*early, x.vb_dedup_slot[s]) == resolved(*full, y.vb_dedup_slot[s]));
+        }
+    }
+    // A consumed plan cannot survive arena reuse. Translation invalidation
+    // cancels the whole prediction even when the draw count is unchanged.
+    CHECK(!early->Build(draws, planned));
+    early->BeginPrefix();
+    early->AppendPrefix(256, predicted);
+    early->confirmed[0] = 1;
+    early->records[0].vb_cpu[0] = 0xe00000;
+    CHECK(!early->Build(draws, 0));
+    CHECK(resolved(*early, early->records[0].vb_dedup_slot[0]) == 0xe00000);
+
+    // Seventeen distinct addresses in a single bucket exceed the bounded
+    // probe. An earlier missing draw must still win its original slot.
+    draws.resize(17);
+    uint64_t base = 0x200000u;
+    for (uint32_t i = 0; i < draws.size(); ++i) {
+        auto& r = early->records[i];
+        r = {};
+        r.vb_mask = 1;
+        r.vb_cpu[0] = base + (static_cast<uint64_t>(i) << 36);
+        r.vb_bytes[0] = 32;
+        draws[i].pipeline_id = 1u;
+        CHECK(GeometryPlan::Hash(r.vb_cpu[0]) == GeometryPlan::Hash(base));
+    }
+    early->BeginPrefix();
+    early->AppendPrefix(17, [](size_t di) { return di != 0; });
+    std::fill_n(early->confirmed + 1, 16, uint8_t{1});
+    CHECK(!early->Build(draws, 17));
+    CHECK(early->serial.size() == 1 && early->serial[0] == 16);
+    CHECK(early->records[0].vb_dedup_slot[0] != UINT16_MAX);
+    return 0;
+}
+
 int main() {
+    CHECK(CheckPrefixGeometry() == 0);
     constexpr uint32_t n = 256, stride = 512;
     constexpr uint64_t revision = 7;
     auto p = std::make_unique<GeometryPlan>();

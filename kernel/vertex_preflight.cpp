@@ -161,6 +161,7 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                 plan.matching[d.pass_index] && plan.candidates[di].CanReuseGeometry(snapshot, plan.index_plan)) {
                 ctx->output[di].pipeline_id = plan.candidates[di].pid;
                 ++ctx->counts[w].pipelines;
+                if (ctx->confirmed) ctx->confirmed[di] = 1;
                 ++ctx->counts[w].geometry;
                 continue;
             }
