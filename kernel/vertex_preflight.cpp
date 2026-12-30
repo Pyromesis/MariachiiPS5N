@@ -153,20 +153,16 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
             continue;
         }
         const auto& dr = ctx->input.resources[di];
+        // Stage 1 may add a VB or IB snapshot to an already published
+        // packet. Only the sealed path may inspect that pointer or its masks.
+        const auto* snapshot = Early ? nullptr : dr.vb_snap;
         if constexpr (!Early) {
-            if (dr.vb_snap == nullptr && ctx->translations_valid && di < ctx->prepared &&
-                d.pass_index < plan.pass_count && plan.matching[d.pass_index]) {
-                const auto& cand = plan.candidates[di];
-                if (cand.pid != 0 && cand.geometry) {
-                    const auto* rng = (cand.index != gpu::IndexPlan::kNone)
-                                          ? &plan.index_plan.slots[cand.index] : nullptr;
-                    if (!rng || rng->unchanged) {
-                        ctx->output[di].pipeline_id = cand.pid;
-                        ++ctx->counts[w].pipelines;
-                        ++ctx->counts[w].geometry;
-                        continue;
-                    }
-                }
+            if (ctx->translations_valid && di < ctx->prepared && d.pass_index < plan.pass_count &&
+                plan.matching[d.pass_index] && plan.candidates[di].CanReuseGeometry(snapshot, plan.index_plan)) {
+                ctx->output[di].pipeline_id = plan.candidates[di].pid;
+                ++ctx->counts[w].pipelines;
+                ++ctx->counts[w].geometry;
+                continue;
             }
         }
         const auto& st = dr.State();
@@ -256,10 +252,6 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         const bool prepared = !Early && ctx->translations_valid && di < ctx->prepared;
         const auto* range = prepared && candidate.index != gpu::IndexPlan::kNone
                                 ? &plan.index_plan.slots[candidate.index] : nullptr;
-        if (use_pipeline && prepared && candidate.geometry && (!range || range->unchanged)) {
-            ++ctx->counts[w].geometry;
-            continue;
-        }
         uint64_t mv = static_cast<uint64_t>(d.first_vertex) + d.vertex_count;
         uint32_t ib_mn = UINT32_MAX;
         bool ib_has_minmax = false;
@@ -414,7 +406,7 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         uint16_t bias_cached_mask = 0u;
         if ((!vs_uses_vid || pid == 0) && dr.indexed && dr.indirect_gpu_va == 0 &&
             dr.hle_bv_off == UINT32_MAX && ib_has_minmax && dr.vb_valid_mask != 0 &&
-            (dr.vb_snap == nullptr || (dr.vb_snap->vb_mask & static_cast<uint16_t>(~st.vb_instanced_mask)) == 0u)) {
+            (snapshot == nullptr || (snapshot->vb_mask & static_cast<uint16_t>(~st.vb_instanced_mask)) == 0u)) {
             const int64_t smin = static_cast<int64_t>(dr.base_vertex) + static_cast<int64_t>(ib_mn);
             if (smin >= 256 && smin <= 0x3FFFFFFFll && static_cast<uint64_t>(smin) < mv) {
                 bool bias_ok = true;
@@ -516,7 +508,7 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                     }
                 }
                 if (!Early && !is_split && ctx->allow_gw_vb_skip && vbytes > 0ull && vbytes <= 0xFFFFFFFFull &&
-                    (dr.vb_snap == nullptr || (dr.vb_snap->vb_mask & (1u << s)) == 0u) &&
+                    (snapshot == nullptr || (snapshot->vb_mask & (1u << s)) == 0u) &&
                     ctx->ipc->recorder_->IsActiveGpuWrittenVbRange(vgva, static_cast<uint32_t>(vbytes))) {
                     ctx->ipc->recorder_->NoteSkippedGwVbThisFrame(di, s);
                     continue;
@@ -530,11 +522,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
         }
         ctx->out[di].vb_mask = valid_m;
         ctx->out[di].vb_split_mask = split_m;
-        ctx->out[di].vb_presnap_mask = (dr.vb_snap != nullptr) ? dr.vb_snap->vb_mask : 0u;
-        ctx->out[di].ib_presnap = (dr.vb_snap != nullptr) ? dr.vb_snap->ib_snap : 0u;
-        if constexpr (Early) {
-            candidate.geometry = (dr.vb_snap == nullptr);
-        }
+        ctx->out[di].vb_presnap_mask = snapshot ? snapshot->vb_mask : 0u;
+        ctx->out[di].ib_presnap = snapshot ? snapshot->ib_snap : 0u;
+        if constexpr (Early) candidate.geometry = true;
     }
     };
     if constexpr (Early) {

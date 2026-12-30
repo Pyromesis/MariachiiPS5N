@@ -1420,6 +1420,26 @@ int main() {
         CHECK(tp0 != nullptr && std::memcmp(tp0, tsc_a, 32u) == 0);
         CHECK(tp2 != nullptr && std::memcmp(tp2, tsc_b, 32u) == 0);
     }
+    // A snapshot taken after prefix publication supersedes the predicted
+    // geometry even if the pass, pipeline and index extrema are unchanged.
+    {
+        using Preflight = mariachii::kernel::VertexPreflight;
+        auto indices = std::make_unique<IndexPlan>();
+        Preflight::Candidate candidate{42u, IndexPlan::kNone, false, true};
+        CHECK(candidate.CanReuseGeometry(nullptr, *indices));
+        DrawVbSnapshot later{};
+        later.vb_mask = 1u;
+        CHECK(!candidate.CanReuseGeometry(&later, *indices));
+        candidate.index = 7;
+        CHECK(!candidate.CanReuseGeometry(nullptr, *indices));
+        indices->slots[7].unchanged = true;
+        CHECK(candidate.CanReuseGeometry(nullptr, *indices));
+        later.vb_mask = 0u;
+        later.ib_snap = 1u;
+        CHECK(!candidate.CanReuseGeometry(&later, *indices));
+        candidate.geometry = false;
+        CHECK(!candidate.CanReuseGeometry(nullptr, *indices));
+    }
     // Verify kMaxPassesPerFrame >= 2048 and 1100 distinct passes record without truncation.
     {
         static_assert(ParallelRecorder::kMaxPassesPerFrame >= 2048u);

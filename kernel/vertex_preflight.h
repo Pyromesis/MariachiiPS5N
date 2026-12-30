@@ -60,6 +60,11 @@ struct VertexPreflight {
         uint16_t index;
         bool uses_vertex_id;
         bool geometry;
+
+        bool CanReuseGeometry(const gpu::DrawVbSnapshot* snapshot, const gpu::IndexPlan& indices) const {
+            return pid != 0u && geometry && !snapshot &&
+                   (index == gpu::IndexPlan::kNone || indices.slots[index].unchanged);
+        }
     };
     struct Context {
         const IpcHle* ipc;
