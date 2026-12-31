@@ -40,6 +40,8 @@
 namespace fs = std::filesystem;
 using namespace mariachii;
 
+extern bool RunDynamicAoffiAcoSelfTest(bool (*)(const char*, const std::vector<uint32_t>&, void*), void*);
+
 namespace {
 
 constexpr uint64_t kWorkerArenaSize = 32ull * 1024ull * 1024ull;
@@ -2003,7 +2005,7 @@ int RunSelfTest(AcoDevice& aco, bool aco_available) {
             AcoDevice& aco;
             bool aco_available;
             std::vector<uint32_t> min_vs;
-            SpirvReflectInfo min_rvs;
+            SpirvReflection min_rvs;
         } vctx{aco, aco_available, AcoDevice::MakeMinimalVsSpirv(), {}};
         vctx.min_rvs = ReflectAndAnalyzeSpirv(vctx.min_vs);
         auto verify_fs = [](const char* label, const std::vector<uint32_t>& spv, void* u) -> bool {
@@ -2030,8 +2032,7 @@ int RunSelfTest(AcoDevice& aco, bool aco_available) {
             }
             return true;
         };
-        extern bool RunDynamicAoffiAcoSelfTest(bool (*)(const char*, const std::vector<uint32_t>&, void*), void*);
-        ACO_CHECK(RunDynamicAoffiAcoSelfTest(verify_fs, &vctx));
+        ACO_CHECK(::RunDynamicAoffiAcoSelfTest(verify_fs, &vctx));
         std::printf("  [PASS] Maxwell SM53 & Ampere SM86 dynamic AOFFI offsets (12 variants) valid SPIR-V + RADV/ACO\n");
     }
 
