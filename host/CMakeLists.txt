@@ -836,7 +836,7 @@ add_texture_case(dense --dense)
 add_texture_case(stream --stress --rect)
 add_texture_case(combined --stress --dense --rect --shared-depth)
 
-add_executable(mariachii-stage1-inline stage1_inline_test.cpp ${MARIACHII_STAGE1_SOURCES})
+add_executable(mariachii-stage1-inline stage1_inline_test.cpp stage1_inline_macro_test.cpp ${MARIACHII_STAGE1_SOURCES})
 target_link_libraries(mariachii-stage1-inline PRIVATE mariachii_host_core)
 add_test(NAME mariachii_stage1_inline COMMAND mariachii-stage1-inline)
 add_executable(mariachii-stage1-state stage1_state_test.cpp ${MARIACHII_STAGE1_SOURCES})
