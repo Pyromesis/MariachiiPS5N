@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 #ifndef MARIACHII_HOST_BUILD
 #include <immintrin.h>
