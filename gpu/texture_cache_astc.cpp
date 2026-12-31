@@ -434,13 +434,15 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
         const size_t ssbo_dsz = ctx_->desc_buf_props.storageBufferDescriptorSize;
         const size_t simg_dsz = ctx_->desc_buf_props.storageImageDescriptorSize;
         bool any_bc3 = false;
-        bool any_raw = false;
+        bool any_raw_img = false;
+        bool any_wide = false;
 
         // Phase 1: Decode ALL queued ASTC mips/layers across textures in parallel (ZERO barriers between dispatches!)
         ctx_->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipe_);
         for (const auto& j : astc_jobs_) {
             if (j.as_bc3) any_bc3 = true;
-            else any_raw = true;
+            else if (j.wide) any_wide = true;
+            else any_raw_img = true;
 
             void* d_cpu = nullptr;
             uint64_t d_va = 0;
@@ -483,21 +485,54 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
         astc_desc_buf_.FlushCpuFence();
 
         // Single barrier after ALL ASTC decodes in the entire atlas!
+        // Scope the barrier to astc_scratch_img_ (and bc3_scratch_buf_ for wide HDR ASTC) so RADV
+        // sees an L2-coherent single-sample storage image and skips a full L2 writeback/invalidate.
         {
             VkPipelineStageFlags dst_stage = 0;
-            VkAccessFlags dst_access = 0;
+            VkAccessFlags img_dst_access = 0;
             if (any_bc3) {
                 dst_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-                dst_access |= VK_ACCESS_SHADER_READ_BIT;
+                img_dst_access |= VK_ACCESS_SHADER_READ_BIT;
             }
-            if (any_raw) {
+            if (any_raw_img) {
                 dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-                dst_access |= VK_ACCESS_TRANSFER_READ_BIT;
+                img_dst_access |= VK_ACCESS_TRANSFER_READ_BIT;
             }
-            VkMemoryBarrier mb0{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
-                                VK_ACCESS_SHADER_WRITE_BIT, dst_access};
-            ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage,
-                                     0, 1, &mb0, 0, nullptr, 0, nullptr);
+            if (any_wide) {
+                dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+            }
+            VkImageMemoryBarrier imb0{};
+            uint32_t imb_cnt = 0;
+            if (any_bc3 || any_raw_img) {
+                imb0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                imb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                imb0.dstAccessMask = img_dst_access;
+                imb0.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                imb0.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                imb0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                imb0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                imb0.image = astc_scratch_img_;
+                imb0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                imb_cnt = 1;
+            }
+            VkBufferMemoryBarrier bmb0{};
+            uint32_t bmb_cnt = 0;
+            if (any_wide) {
+                bmb0.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+                bmb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                bmb0.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+                bmb0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bmb0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                bmb0.buffer = bc3_scratch_buf_;
+                bmb0.offset = 0;
+                bmb0.size = VK_WHOLE_SIZE;
+                bmb_cnt = 1;
+            }
+            if (dst_stage != 0) {
+                ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage,
+                                         0, 0, nullptr, bmb_cnt, bmb_cnt ? &bmb0 : nullptr,
+                                         imb_cnt, imb_cnt ? &imb0 : nullptr);
+            }
         }
 
         // Phase 2: Encode ALL BC3 jobs in parallel using our ONE static BC3 descriptor (ZERO per-job descriptors!)
