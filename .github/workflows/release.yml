@@ -65,7 +65,32 @@ jobs:
             archlinux:latest \
             bash /work/tools/ci_release_container.sh
 
+      - name: Diagnose reference builtins inputs
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p dist/diag/official-llvm
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.zst" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-Linux-X64.tar.zst"
+          ls -lh "$RUNNER_TEMP/llvm.tar.zst"
+          tar --zstd -tf "$RUNNER_TEMP/llvm.tar.zst" > "$RUNNER_TEMP/llvm-list.txt"
+          grep -E 'libclang_rt\.builtins|bin/clang(-23)?$|libclang-cpp\.so' "$RUNNER_TEMP/llvm-list.txt" | head -50
+          tar --zstd -xf "$RUNNER_TEMP/llvm.tar.zst" -C dist/diag/official-llvm \
+            --wildcards '*libclang_rt.builtins*' || true
+          find dist/diag/official-llvm -type f -print -exec sha256sum {} \;
+          rm -f "$RUNNER_TEMP/llvm.tar.zst" "$RUNNER_TEMP/llvm-list.txt"
+
+      - name: Upload diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diagnostics-01.000.005
+          path: dist/diag
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Upload release artifacts
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: MariachiiPS5N-01.000.005

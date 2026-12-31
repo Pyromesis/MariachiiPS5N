@@ -78,12 +78,41 @@ LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
 builtins_sha=$(sha256sum "$builtins_archive" | awk '{print $1}')
 echo "Builtins SHA-256: $builtins_sha"
 echo "==> DIAGNOSTIC builtins"
+mkdir -p "$root/dist/diag/arch2315"
+cp "$builtins_archive" "$root/dist/diag/arch2315/"
+cp "$builtins_obj"/*.o "$root/dist/diag/arch2315/"
 LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$clang235" --version || true
-"$llvm_ar235" --version || true
+LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$llvm_ar235" --version || true
 clang --version || true
 readelf -p .comment "$builtins_obj/emutls.c.o" || true
 readelf -p .comment "$builtins_obj/x86.c.o" || true
 sha256sum "$builtins_obj"/*.o || true
+ls -l "$builtins_obj" "$builtins_archive" || true
+# Repack the four archive members from Arch compiler-rt 23.1.5 with llvm-ar 23.1.5.
+curl -fsSL --retry 3 -o "$work_tmp/compiler-rt-23.1.5-1-x86_64.pkg.tar.zst" \
+    "$ala/c/compiler-rt/compiler-rt-23.1.5-1-x86_64.pkg.tar.zst" || true
+if [[ -f "$work_tmp/compiler-rt-23.1.5-1-x86_64.pkg.tar.zst" ]]; then
+    mkdir -p "$work_tmp/crt235"
+    tar --zstd -xf "$work_tmp/compiler-rt-23.1.5-1-x86_64.pkg.tar.zst" -C "$work_tmp/crt235" \
+        usr/lib/clang/23/lib/x86_64-pc-linux-gnu/libclang_rt.builtins.a || true
+    crt_lib="$work_tmp/crt235/usr/lib/clang/23/lib/x86_64-pc-linux-gnu/libclang_rt.builtins.a"
+    if [[ -f "$crt_lib" ]]; then
+        sha256sum "$crt_lib" || true
+        cp "$crt_lib" "$work_tmp/full-builtins.a"
+        mkdir -p "$work_tmp/crt-members"
+        (cd "$work_tmp/crt-members" && ar x "$work_tmp/full-builtins.a" \
+            emutls.c.o udivmodti4.c.o udivti3.c.o x86.c.o) || true
+        ls -l "$work_tmp/crt-members" || true
+        rm -f "$work_tmp/crt-repack.a"
+        if [[ -f "$work_tmp/crt-members/emutls.c.o" && -f "$work_tmp/crt-members/x86.c.o" ]]; then
+            LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                "$llvm_ar235" rcsD "$work_tmp/crt-repack.a" \
+                "$work_tmp/crt-members/emutls.c.o" "$work_tmp/crt-members/udivmodti4.c.o" \
+                "$work_tmp/crt-members/udivti3.c.o" "$work_tmp/crt-members/x86.c.o" || true
+            sha256sum "$work_tmp/crt-repack.a" || true
+        fi
+    fi
+fi
 diag_archive="$work_tmp/diag.a"
 diag_obj="$work_tmp/diag-obj"
 mkdir -p "$diag_obj"
