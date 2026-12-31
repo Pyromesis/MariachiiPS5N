@@ -508,9 +508,9 @@ void IpcHle::PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* u
                     ctx->ipc->recorder_->NoteSkippedGwVbThisFrame(di, s);
                     continue;
                 }
-                ctx->out[di].vb_cpu[s] = cpu_va;
-                ctx->out[di].vb_bytes[s] = static_cast<uint32_t>(vbytes);
-                ctx->out[di].vb_sub_off[s] = sub_off16;
+                ctx->out[di].vb[s].cpu = cpu_va;
+                ctx->out[di].vb[s].bytes = static_cast<uint32_t>(vbytes);
+                ctx->out[di].vb[s].sub_off = sub_off16;
                 valid_m |= static_cast<uint16_t>(1u << s);
                 if (is_split) split_m |= static_cast<uint16_t>(1u << s);
             }

@@ -4,6 +4,7 @@
 
 #include "gpu/draw_packet.h"
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -200,27 +201,34 @@ struct GeometryPlan {
         uint8_t static_hit;
     };
     static_assert(sizeof(VbDedupSlot) == 32);
-    struct CachedDrawVb {
-        uint16_t vb_mask;
-        uint16_t vb_split_mask;
-        uint16_t vb_presnap_mask; // bit s = stream s has pre-snapshotted bytes (never dedup by cpu_va)
-        uint16_t ib_dedup_slot;
-        uint32_t ib_bytes;
-        uint8_t ib_in_span;
-        uint8_t ib_u8_widen;
-        uint8_t ib_presnap;       // 1 = IB has pre-snapshotted bytes (never dedup by ib_cpu_off)
-        uint8_t needs_serial;
-        uint8_t ib_has_minmax;
+    struct Stream {
+        uint64_t cpu;
+        uint32_t bytes;
+        uint16_t slot;
+        uint16_t sub_off;
+    };
+    // Each worker reads the header and the active streams together.
+    // Stream zero fits in the header line, streams one to four in the next.
+    struct alignas(64) CachedDrawVb {
         uint64_t ib_cpu_off;
-        uint64_t ib_cpu;
         uint64_t mv;
+        uint32_t ib_bytes;
         int32_t vb_vertex_bias;
         int32_t cand_vb_bias;
-        uint64_t vb_cpu[16];
-        uint32_t vb_bytes[16];
-        uint16_t vb_dedup_slot[16];
-        uint16_t vb_sub_off[16];
+        uint16_t vb_mask;
+        uint16_t vb_split_mask;
+        uint16_t vb_presnap_mask; // snapshot bytes cannot be deduplicated by CPU address
+        uint16_t ib_dedup_slot;
+        uint8_t ib_in_span;
+        uint8_t ib_u8_widen;
+        uint8_t ib_presnap;
+        uint8_t needs_serial;
+        uint8_t ib_has_minmax;
+        Stream vb[16];
+        uint64_t ib_cpu;
     };
+    static_assert(sizeof(Stream) == 16 && offsetof(CachedDrawVb, vb) == 48);
+    static_assert(sizeof(CachedDrawVb) == 320);
     struct VbSpan {
         uint64_t cpu_va;
         uint32_t sz;
@@ -355,11 +363,11 @@ struct GeometryPlan {
                 uint32_t nvm = nc.vb_mask & static_cast<uint16_t>(~(nc.vb_split_mask | nc.vb_presnap_mask));
                 if (nvm != 0u) {
                     const uint32_t s0 = static_cast<uint32_t>(__builtin_ctz(nvm));
-                    __builtin_prefetch(&table[Hash(nc.vb_cpu[s0])], 1, 1);
+                    __builtin_prefetch(&table[Hash(nc.vb[s0].cpu)], 1, 1);
                     nvm &= nvm - 1u;
                     if (nvm != 0u) {
                         const uint32_t s1 = static_cast<uint32_t>(__builtin_ctz(nvm));
-                        __builtin_prefetch(&table[Hash(nc.vb_cpu[s1])], 1, 1);
+                        __builtin_prefetch(&table[Hash(nc.vb[s1].cpu)], 1, 1);
                     }
                 }
                 if (nc.ib_bytes > 0u && nc.ib_presnap == 0u) {
@@ -374,14 +382,14 @@ struct GeometryPlan {
             while (psm != 0u) {
                 const uint32_t s = static_cast<uint32_t>(__builtin_ctz(psm));
                 psm &= psm - 1u;
-                cdv.vb_dedup_slot[s] = UINT16_MAX;
+                cdv.vb[s].slot = UINT16_MAX;
             }
             while (vm != 0) {
                 const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
                 vm &= vm - 1u;
-                const uint32_t vbytes = cdv.vb_bytes[s];
+                const uint32_t vbytes = cdv.vb[s].bytes;
                 if (vbytes > 0) {
-                    const uint64_t cva = cdv.vb_cpu[s];
+                    const uint64_t cva = cdv.vb[s].cpu;
                     uint16_t sl;
                     if (cva == last_vb_va[s]) {
                         sl = last_vb_sl[s];
@@ -394,10 +402,10 @@ struct GeometryPlan {
                         }
                     }
                     remember(di, sl, vbytes);
-                    cdv.vb_dedup_slot[s] = sl;
+                    cdv.vb[s].slot = sl;
                     if (sl == UINT16_MAX) needs_ser = true;
                 } else {
-                    cdv.vb_dedup_slot[s] = UINT16_MAX;
+                    cdv.vb[s].slot = UINT16_MAX;
                     needs_ser = true;
                 }
             }

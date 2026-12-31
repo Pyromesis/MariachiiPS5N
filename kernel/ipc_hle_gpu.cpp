@@ -2480,9 +2480,9 @@ void IpcHle::RenderSealedFrame() {
                                         is_split = true;
                                     }
                                 }
-                                cdv.vb_cpu[s] = cpu_va;
-                                cdv.vb_bytes[s] = static_cast<uint32_t>(vbytes);
-                                cdv.vb_sub_off[s] = 0u;
+                                cdv.vb[s].cpu = cpu_va;
+                                cdv.vb[s].bytes = static_cast<uint32_t>(vbytes);
+                                cdv.vb[s].sub_off = 0u;
                                 if (is_split) cdv.vb_split_mask |= static_cast<uint16_t>(1u << s);
                                 else cdv.vb_split_mask &= static_cast<uint16_t>(~(1u << s));
                             }
@@ -2681,9 +2681,9 @@ void IpcHle::RenderSealedFrame() {
                 while (vm != 0) {
                     const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
                     vm &= vm - 1u;
-                    const auto& ds = c->table[cdv.vb_dedup_slot[s]];
+                    const auto& ds = c->table[cdv.vb[s].slot];
                     if (ds.copied) {
-                        dr.host_vb_off[s] = ds.host_off + cdv.vb_sub_off[s];
+                        dr.host_vb_off[s] = ds.host_off + cdv.vb[s].sub_off;
                     } else {
                         dr.host_vb_off[s] = UINT64_MAX - 1ull;
                         need_lim = true;
@@ -2882,7 +2882,7 @@ void IpcHle::RenderSealedFrame() {
                         const uint32_t s = static_cast<uint32_t>(__builtin_ctz(sm));
                         sm &= sm - 1u;
                         if (dr_s.vb_snap != nullptr && (dr_s.vb_snap->vb_mask & (1u << s)) != 0u) continue;
-                        const uint64_t req_sz = cdv.vb_bytes[s];
+                        const uint64_t req_sz = cdv.vb[s].bytes;
                         if (req_sz == 0ull) continue;
                         const uint64_t bias_b =
                             ((dst_s.vb_instanced_mask & (1u << s)) == 0u && cdv.vb_vertex_bias > 0)
@@ -2944,14 +2944,14 @@ void IpcHle::RenderSealedFrame() {
                     while (vm != 0) {
                         const uint32_t s = static_cast<uint32_t>(__builtin_ctz(vm));
                         vm &= vm - 1u;
-                        uint64_t req_sz = cdv.vb_bytes[s];
+                        uint64_t req_sz = cdv.vb[s].bytes;
                         if (req_sz == 0) {
                             bool found = false;
-                            const uint32_t sl = geometry.Hash(cdv.vb_cpu[s]);
+                            const uint32_t sl = geometry.Hash(cdv.vb[s].cpu);
                             for (uint32_t p = 0; p < 16u; ++p) {
                                 const uint32_t idx = (sl + p) & geometry.kMask;
                                 if (geometry.table[idx].epoch != geometry.epoch) break;
-                                if (geometry.table[idx].cpu_va == cdv.vb_cpu[s] && geometry.table[idx].sz > 0) {
+                                if (geometry.table[idx].cpu_va == cdv.vb[s].cpu && geometry.table[idx].sz > 0) {
                                     req_sz = geometry.table[idx].sz;
                                     found = true;
                                     break;
@@ -3036,9 +3036,9 @@ void IpcHle::RenderSealedFrame() {
                             }
                             if (!handled_presnap) {
                                 const bool ok = is_split ? upload_dedup_gva(dr->vb_gpu_va[s] + bias_b, req_sz, &hoff)
-                                                         : upload_dedup(cdv.vb_cpu[s], req_sz, &hoff);
+                                                         : upload_dedup(cdv.vb[s].cpu, req_sz, &hoff);
                                 if (ok) {
-                                    dr->host_vb_off[s] = hoff + cdv.vb_sub_off[s];
+                                    dr->host_vb_off[s] = hoff + cdv.vb[s].sub_off;
                                 } else {
                                     dr->host_vb_off[s] = UINT64_MAX - 1ull;
                                 }
@@ -3321,8 +3321,8 @@ void IpcHle::RenderSealedFrame() {
                 const auto& cdv = geometry.records[i];
                 if (res.indexed && !res.ib_in_ssbo) track_vertex(res.host_ib_off, cdv.ib_bytes);
                 for (unsigned j = 0; j < gpu::kMaxVbStreams; ++j) {
-                    if ((cdv.vb_mask & ~res.vb_in_ssbo_mask & (1u << j)) && res.host_vb_off[j] >= cdv.vb_sub_off[j])
-                        track_vertex(res.host_vb_off[j] - cdv.vb_sub_off[j], cdv.vb_bytes[j]);
+                    if ((cdv.vb_mask & ~res.vb_in_ssbo_mask & (1u << j)) && res.host_vb_off[j] >= cdv.vb[j].sub_off)
+                        track_vertex(res.host_vb_off[j] - cdv.vb[j].sub_off, cdv.vb[j].bytes);
                 }
             }
             if (vtx_ring.UsedBytes() > vtx_slot_start)

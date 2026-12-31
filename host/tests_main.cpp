@@ -188,8 +188,8 @@ void TestGeometryPlan() {
         draws[i].pipeline_id = 1;
         auto& r = g->records[i];
         r.vb_mask = 1;
-        r.vb_cpu[0] = va;
-        r.vb_bytes[0] = n;
+        r.vb[0].cpu = va;
+        r.vb[0].bytes = n;
     };
     add(0, 0x100040, 64);
     add(1, 0x100000, 96);
@@ -205,10 +205,10 @@ void TestGeometryPlan() {
     g->Build(draws);
     CHECK(g->unique.size() == 4 && g->roots.size() == 2 && g->merged == 2, "geometry coverage");
     CHECK(g->serial == std::vector<uint32_t>({4, 5}), "split/unknown ranges need mapped fallback");
-    const auto root = g->records[1].vb_dedup_slot[0];
-    const auto dup = g->records[2].vb_dedup_slot[0];
+    const auto root = g->records[1].vb[0].slot;
+    const auto dup = g->records[2].vb[0].slot;
     CHECK(root < g->kSlots && g->table[root].sz == 192, "maximum size per address");
-    CHECK(dup < g->kSlots && g->records[0].vb_dedup_slot[0] == dup &&
+    CHECK(dup < g->kSlots && g->records[0].vb[0].slot == dup &&
           g->table[dup].parent_slot == root && g->table[dup].parent_off == 64, "VB parent");
     CHECK(g->records[1].ib_dedup_slot < g->kSlots &&
           g->table[g->records[1].ib_dedup_slot].parent_off == 128, "IB parent");

@@ -1930,20 +1930,20 @@ void CheckGeometryPlanFlattenMergedChildren() {
         plan.records[i].ib_dedup_slot = UINT16_MAX;
     }
     // Draw 0: root [0x1000, 0x1800)
-    plan.records[0].vb_cpu[0] = 0x1000ull;
-    plan.records[0].vb_bytes[0] = 0x800u;
+    plan.records[0].vb[0].cpu = 0x1000ull;
+    plan.records[0].vb[0].bytes = 0x800u;
     // Draw 1: overlapping child [0x1400, 0x1C00) -> merges into draw 0 root with parent_off=0x400
-    plan.records[1].vb_cpu[0] = 0x1400ull;
-    plan.records[1].vb_bytes[0] = 0x800u;
+    plan.records[1].vb[0].cpu = 0x1400ull;
+    plan.records[1].vb[0].bytes = 0x800u;
     // Draw 2: disjoint uncopied root [0x4000, 0x4200)
-    plan.records[2].vb_cpu[0] = 0x4000ull;
-    plan.records[2].vb_bytes[0] = 0x200u;
+    plan.records[2].vb[0].cpu = 0x4000ull;
+    plan.records[2].vb[0].bytes = 0x200u;
 
     plan.Build(draws);
     CHECK(plan.merged == 1u);
-    const uint16_t s0 = plan.records[0].vb_dedup_slot[0];
-    const uint16_t s1 = plan.records[1].vb_dedup_slot[0];
-    const uint16_t s2 = plan.records[2].vb_dedup_slot[0];
+    const uint16_t s0 = plan.records[0].vb[0].slot;
+    const uint16_t s1 = plan.records[1].vb[0].slot;
+    const uint16_t s2 = plan.records[2].vb[0].slot;
     CHECK(s0 != UINT16_MAX && s1 != UINT16_MAX && s2 != UINT16_MAX);
     CHECK(plan.table[s1].parent_slot == s0 && plan.table[s1].parent_off == 0x400u);
 
@@ -1981,8 +1981,8 @@ void CheckGeometryPlanFlattenMergedChildren() {
             rd[i].pipeline_id = 1u;
             rp.records[i].vb_mask = 1u;
             rp.records[i].ib_dedup_slot = UINT16_MAX;
-            rp.records[i].vb_cpu[0] = base;
-            rp.records[i].vb_bytes[0] = sz;
+            rp.records[i].vb[0].cpu = base;
+            rp.records[i].vb[0].bytes = sz;
             exp_spans.push_back({base, base + sz});
         }
         rp.Build(rd);
