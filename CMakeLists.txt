@@ -175,6 +175,9 @@ add_executable(mariachii-ps5
     gpu/nvn2_hle.cpp
     gpu/parallel_recorder_init.cpp
     gpu/parallel_recorder_rt.cpp
+    gpu/parallel_recorder_depth_volume.cpp
+    gpu/parallel_recorder_image_history.cpp
+    gpu/parallel_recorder_image_copies.cpp
     gpu/image_registry.cpp
     gpu/parallel_recorder_ssbo.cpp
     gpu/parallel_recorder_storage_ranges.cpp
