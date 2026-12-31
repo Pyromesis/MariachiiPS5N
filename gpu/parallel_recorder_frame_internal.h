@@ -55,6 +55,19 @@ struct DeferredDmaCopyRb {
     bool dst_was_promoted = false;
 };
 
+// Non-owning cursors into this frame's ordered command stream. Only the
+// primary recorder advances them, including after the final graphics pass.
+struct ParallelRecorder::FrameCopyState {
+    const std::vector<GpuCopyPacket>* gpu_copies;
+    const std::vector<uint8_t>* inline_copy_data;
+    bool do_full_scan;
+    size_t& next_gpu_copy_idx;
+    uint32_t& gpu_copies_exec_frame;
+    std::vector<DeferredDmaCopyRb>& deferred_dma_copy_rbs;
+    size_t& next_cb_splice_idx;
+    size_t next_ptr_fill_idx = 0u;
+};
+
 struct FullScanRec {
     bool is_compute = false;
     uint32_t index = 0;       // pass index or compute index

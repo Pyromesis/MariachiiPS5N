@@ -334,6 +334,7 @@ set_tests_properties(mariachii_zstd_seek PROPERTIES TIMEOUT 30)
 # 4. Target (B): Native Linux Single-Frame Vulkan Replay Tool (RTX 3070 / llvmpipe / RenderDoc!)
 set(MARIACHII_FRAME_SOURCES
     "${MARIACHII_ROOT}/gpu/parallel_recorder_frame.cpp"
+    "${MARIACHII_ROOT}/gpu/parallel_recorder_frame_copies.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_frame_submit.cpp"
 )
 

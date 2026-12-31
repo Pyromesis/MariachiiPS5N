@@ -1826,6 +1826,20 @@ private:
     void PrepareDrawReadbacks(ResolveFrameState& frame);
     void CompleteDrawSnapshot(ResolveFrameState& frame, uint64_t t_snap, uint64_t t_after_wake,
                               GuestSnapDoneFn on_post_snap_drain, GuestSnapDoneFn on_post_drain_ready);
+    struct FrameCopyState;
+    bool EmitFrameCopies(FrameCopyState& copies, uint32_t pass_limit, uint32_t compute_limit);
+    void EmitFrameSplices(FrameCopyState& copies, uint32_t pass_limit, uint32_t compute_limit);
+    bool EmitFrameFills(FrameCopyState& copies, uint32_t pass_limit, uint32_t cs_limit);
+    bool EnqueueImageReadback(VkImage img, VkImageLayout& cur_layout,
+                              VkImageSubresourceRange full_range, VkFormat vk_fmt,
+                              uint32_t layer, bool is_3d,
+                              int32_t sx0, int32_t sy0, uint32_t sw, uint32_t sh,
+                              uint64_t dst_gva, int32_t dst_pitch, int32_t dx0, int32_t dy0,
+                              bool already_transfer_src,
+                              uint8_t bl_bh = 0u, bool bl_maxwell_gob = false,
+                              bool gpu_rb_mark_only = false,
+                              VkImageAspectFlags copy_aspect = VK_IMAGE_ASPECT_COLOR_BIT,
+                              bool d24_from_f32 = false);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);
