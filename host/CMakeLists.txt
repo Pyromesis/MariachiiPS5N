@@ -217,6 +217,8 @@ set_tests_properties(mariachii_texture_codec_gpu PROPERTIES TIMEOUT 30
 add_executable(mariachii-host-tests
     "${CMAKE_CURRENT_SOURCE_DIR}/tests_main.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_tests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_tests_fp_simd.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_tests_tier2.cpp"
     # Count emitted borrow scopes and executed helpers only in this test binary.
     ${MARIACHII_A64_JIT_SOURCES}
     # Keep the parked engines testable without linking them into any player.
