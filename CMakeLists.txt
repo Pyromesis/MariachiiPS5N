@@ -186,6 +186,7 @@ add_executable(mariachii-ps5
     gpu/parallel_recorder_resolve_cs.cpp
     gpu/parallel_recorder_draws.cpp
     gpu/parallel_recorder_frame.cpp
+    gpu/parallel_recorder_frame_compute.cpp
     gpu/parallel_recorder_frame_copies.cpp
     gpu/parallel_recorder_frame_submit.cpp
     gpu/debug_server.cpp

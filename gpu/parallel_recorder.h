@@ -1840,6 +1840,19 @@ private:
                               bool gpu_rb_mark_only = false,
                               VkImageAspectFlags copy_aspect = VK_IMAGE_ASPECT_COLOR_BIT,
                               bool d24_from_f32 = false);
+    struct RtSlot;
+    struct FrameRecordState;
+    inline void InitializeFrameRt(RtSlot& rt, bool opaque);
+    void EmitFrameMidReadback(FrameRecordState& frame);
+    void EmitFrameComputes(FrameRecordState& frame, uint32_t pass_limit);
+    void RecordMeshPass(FrameRecordState& frame, uint32_t p, const PassBatch& pass, bool& any_mesh_pass_emitted);
+    void WriteFrameSsbo(FrameRecordState& frame, uint8_t* dst, uint64_t va, uint64_t range);
+    void ScanFrameImage(FrameRecordState& frame, bool is_compute, uint32_t idx, uint32_t sub_idx,
+                         uint64_t surface_va, uint64_t sh0, uint64_t sh1,
+                         VkImage img, VkImageLayout cur_layout, VkFormat fmt,
+                         uint32_t w, uint32_t h, uint32_t d,
+                         uint32_t mip, uint32_t layer, uint32_t total_mips, uint32_t total_layers,
+                         bool is_3d, int32_t pool_slot = -1);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);
