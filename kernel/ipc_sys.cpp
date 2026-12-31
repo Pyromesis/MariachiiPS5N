@@ -4,6 +4,7 @@
 #include "kernel/ipc_sys.h"
 #include "kernel/clock_domains.h"
 #include "kernel/ipc_hle.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "loader/system_archive.h"
 #include "loader/title_language.h"

@@ -5,6 +5,8 @@
 
 #include "gpu/parallel_recorder.h"
 #include "kernel/microkernel.h"
+#include "kernel/ipc_video.h"
+#include "video/host1x_video.h"
 #include "state/audio_state.h"
 #include "state/gpu_state.h"
 #include "state/ipc_state.h"
@@ -897,7 +899,7 @@ public:
 
         using namespace video;
         const uint32_t fd = ipc.next_nvmap_handle_++;
-        const auto channel = ipc.host1x_video_.OpenChannel(Host1xChannelKind::Vic, 31);
+        const auto channel = ipc.host1x_video_->OpenChannel(Host1xChannelKind::Vic, 31);
         Require(channel != 0, __LINE__);
         ipc.nv_fd_kind_[fd] = IpcHle::NvDevKind::Vic;
         ipc.nv_fd_host1x_ch_[fd] = channel;
@@ -908,12 +910,12 @@ public:
             MakeHost1xHeader(Host1xSubmissionMode::Incrementing, 0x4e, 1), 15,
             MakeHost1xHeader(Host1xSubmissionMode::Incrementing, 0x50, 1), 9,
         };
-        Require(ipc.host1x_video_.Submit(channel, wait, std::size(wait)), __LINE__);
+        Require(ipc.host1x_video_->Submit(channel, wait, std::size(wait)), __LINE__);
         error.clear();
         const bool channel_saved = save(error);
         const bool channel_rejected = !channel_saved && error.find("video") != std::string::npos;
         std::fprintf(stderr, "Pending compositor checkpoint saved=%d error=%s\n", channel_saved, error.c_str());
-        ipc.host1x_video_.CloseChannel(channel);
+        ipc.host1x_video_->CloseChannel(channel);
         ipc.nv_fd_host1x_ch_.erase(fd);
         ipc.nv_fd_host1x_sp_.erase(fd);
         ipc.nv_fd_kind_.erase(fd);
@@ -981,13 +983,13 @@ public:
 
     static void AdvancePictureFence(IpcHle& ipc, uint32_t value) {
         using namespace video;
-        const auto channel = ipc.host1x_video_.OpenChannel(Host1xChannelKind::Vic, 31);
+        const auto channel = ipc.host1x_video_->OpenChannel(Host1xChannelKind::Vic, 31);
         Require(channel != 0, __LINE__);
         const uint32_t inc = MakeHost1xHeader(Host1xSubmissionMode::Immediate,
                                              uint32_t(Host1xThiMethod::IncSyncpt), 31);
-        Require(ipc.host1x_video_.Submit(channel, &inc, 1), __LINE__);
-        ipc.host1x_video_.FlushChannel(channel);
-        ipc.host1x_video_.CloseChannel(channel);
+        Require(ipc.host1x_video_->Submit(channel, &inc, 1), __LINE__);
+        ipc.host1x_video_->FlushChannel(channel);
+        ipc.host1x_video_->CloseChannel(channel);
         Require(__atomic_load_n(&ipc.syncpoints_[31], __ATOMIC_ACQUIRE) == value, __LINE__);
     }
 
@@ -1173,9 +1175,9 @@ public:
         const bool requested = !(ipc.audio_out_.requested_playback_.load() & 255u);
         ::usleep(20000);
         const auto clock = AudioClock(ipc);
-        const auto pts = ipc.video_time_.Now();
+        const auto pts = ipc.video_time_->Now();
         ::usleep(20000);
-        const bool joint = waiting && requested && AudioClock(ipc) == clock && ipc.video_time_.Now() == pts;
+        const bool joint = waiting && requested && AudioClock(ipc) == clock && ipc.video_time_->Now() == pts;
         pthread_mutex_unlock(&ipc.vdec_sessions_mtx_);
         auto pause = [&] {
             for (unsigned i = 0; !ipc.TrySetPlayback(0); ++i) {
@@ -1266,7 +1268,7 @@ public:
         Require(engine.TestFreeImgCount() == 1, __LINE__);
 
         const uint32_t fd = ipc.next_nvmap_handle_++;
-        const auto channel = ipc.host1x_video_.OpenChannel(video::Host1xChannelKind::Vic, 31);
+        const auto channel = ipc.host1x_video_->OpenChannel(video::Host1xChannelKind::Vic, 31);
         Require(channel != 0, __LINE__);
         ipc.nv_fd_kind_[fd] = IpcHle::NvDevKind::Vic;
         ipc.nv_fd_host1x_ch_[fd] = channel;
@@ -1301,10 +1303,10 @@ public:
         const auto before = __atomic_load_n(&ipc.syncpoints_[31], __ATOMIC_ACQUIRE);
         const uint32_t inc = MakeHost1xHeader(Host1xSubmissionMode::Immediate,
                                              uint32_t(Host1xThiMethod::IncSyncpt), 31);
-        Require(ipc.host1x_video_.Submit(channel, &inc, 1), __LINE__);
-        ipc.host1x_video_.FlushChannel(channel);
+        Require(ipc.host1x_video_->Submit(channel, &inc, 1), __LINE__);
+        ipc.host1x_video_->FlushChannel(channel);
         Require(__atomic_load_n(&ipc.syncpoints_[31], __ATOMIC_ACQUIRE) == before + 1, __LINE__);
-        ipc.host1x_video_.CloseChannel(channel);
+        ipc.host1x_video_->CloseChannel(channel);
         ipc.nv_fd_host1x_ch_.erase(fd);
         ipc.nv_fd_host1x_sp_.erase(fd);
         ipc.nv_fd_kind_.erase(fd);

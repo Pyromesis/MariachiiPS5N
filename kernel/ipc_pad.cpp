@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle.h"
+#include "gpu/debug_server.h"
+#include "memory/guest_memory.h"
 #include "gpu/parallel_recorder.h"
 #include "kernel/microkernel.h"
 #include "ui/config.h"

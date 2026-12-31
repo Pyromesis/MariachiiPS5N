@@ -5,6 +5,9 @@
 #include "gpu/tegra_swizzle.h"
 #include "gpu/parallel_recorder.h"
 #include "kernel/ipc_hle.h"
+#include "kernel/mboot.h"
+#include "memory/guest_memory.h"
+#include "video/host1x_video.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/ipc_gpu_va.h"
 #include "kernel/deadline_sched.h"
@@ -91,7 +94,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                 const auto kind = (dkind == NvDevKind::NvDec)
                     ? video::Host1xChannelKind::NvDec
                     : video::Host1xChannelKind::Vic;
-                nv_fd_host1x_ch_[fd] = host1x_video_.OpenChannel(kind, sp);
+                nv_fd_host1x_ch_[fd] = host1x_video_->OpenChannel(kind, sp);
             }
             platform::Log("nvdrv: Open(\"%s\") -> fd=%u (kind=%u)", dev, fd, static_cast<unsigned>(dkind));
             const uint32_t out[2] = {fd, 0u};
@@ -1109,7 +1112,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                         auto& span_cache = gpfifo_span_cache_;
                         auto& span_mru = gpfifo_span_mru_;
 #ifndef MARIACHII_PUBLIC_BUILD
-                        const bool mboot_rec_gp = mboot_recorder_.IsRecording();
+                        const bool mboot_rec_gp = mboot_recorder_->IsRecording();
                         MbootGpfifoEntry mboot_gp_ents[kMbootMaxGpfifoSampleEntries]{};
                         size_t mboot_gp_cnt = 0u;
                         uint32_t mboot_gp_checked = 0u;
@@ -1281,7 +1284,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                         }
 #ifndef MARIACHII_PUBLIC_BUILD
                         if (mboot_rec_gp && mboot_gp_checked > 0u) {
-                            mboot_recorder_.RecordGpfifoValidate(fd, mboot_gp_ents, mboot_gp_cnt,
+                            mboot_recorder_->RecordGpfifoValidate(fd, mboot_gp_ents, mboot_gp_cnt,
                                                                  mboot_gp_checked, mboot_gp_unmapped);
                         }
 #endif
@@ -1378,7 +1381,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                             AddGpuMap({sp.first, 0ull, sp.second, 0u, 0ull}, false);
                         }
                         if (!unmap_spans.empty()) gpu_tlb_epoch_.fetch_add(1, std::memory_order_release);
-                        host1x_video_.FreeNvMapHandle(h);
+                        host1x_video_->FreeNvMapHandle(h);
                         std::memcpy(fastmem_base_ + out_addr + 8, &hit->second.cpu_addr, 8);
                         std::memcpy(fastmem_base_ + out_addr + 16, &hit->second.size, 4);
                         nv_nvmap_handles_.erase(hit);
@@ -1581,7 +1584,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                                 cpu_va = hit->second.cpu_addr;
                                 if (hit->second.size > sz) sz = hit->second.size;
                             }
-                            const uint32_t pin_addr = host1x_video_.MapBuffer(mh, cpu_va, sz);
+                            const uint32_t pin_addr = host1x_video_->MapBuffer(mh, cpu_va, sz);
                             std::memcpy(fastmem_base_ + eoff + 4u, &pin_addr, 4);
                         }
                     }
@@ -1595,7 +1598,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                             const uint64_t eoff = out_addr + 12u + static_cast<uint64_t>(ei) * 8u;
                             uint32_t mh = 0;
                             std::memcpy(&mh, fastmem_base_ + eoff, 4);
-                            host1x_video_.UnmapBuffer(mh);
+                            host1x_video_->UnmapBuffer(mh);
                         }
                         std::memset(fastmem_base_ + out_addr, 0, static_cast<size_t>(out_sz));
                     }
@@ -1626,7 +1629,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
                                 const uint64_t need_bytes = static_cast<uint64_t>(cb_off) +
                                                             static_cast<uint64_t>(cb_words) * 4ull;
                                 if (need_bytes > hit->second.size) continue;
-                                host1x_video_.Submit(
+                                host1x_video_->Submit(
                                     chit->second,
                                     reinterpret_cast<const uint32_t*>(fastmem_base_ + hit->second.cpu_addr + cb_off),
                                     static_cast<size_t>(cb_words));
@@ -1664,7 +1667,7 @@ uint64_t IpcHle::HandleNvDrvRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_i
         if (cmd_id == 2) { // Close(fd)
             auto h1x_it = nv_fd_host1x_ch_.find(args[0]);
             if (h1x_it != nv_fd_host1x_ch_.end()) {
-                host1x_video_.CloseChannel(h1x_it->second);
+                host1x_video_->CloseChannel(h1x_it->second);
                 nv_fd_host1x_ch_.erase(h1x_it);
             }
             nv_fd_host1x_sp_.erase(args[0]);

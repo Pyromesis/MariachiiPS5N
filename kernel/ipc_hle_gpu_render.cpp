@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle_gpu_internal.h"
+#include "kernel/ipc_video.h"
+#include "gpu/debug_server.h"
+#include "gpu/geometry_plan.h"
+#include "kernel/vertex_preflight.h"
+#include "platform/ps5/video_out.h"
 #include "kernel/ipc_gpu_submit.h"
 #include "cpu/a64_jit.h"
 #include "kernel/cpu_trace.h"

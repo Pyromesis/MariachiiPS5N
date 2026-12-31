@@ -4,6 +4,8 @@
 #include "kernel/ipc_hid.h"
 
 #include "kernel/ipc_hle.h"
+#include "gpu/debug_server.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/microkernel.h"
 #include "memory/guest_memory.h"

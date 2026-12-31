@@ -5,6 +5,8 @@
 #include "gpu/tegra_swizzle.h"
 #include "gpu/parallel_recorder.h"
 #include "kernel/ipc_hle.h"
+#include "kernel/ipc_video.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/ipc_gpu_va.h"
 #include "kernel/deadline_sched.h"

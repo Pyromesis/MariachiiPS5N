@@ -3,6 +3,8 @@
 
 #include "kernel/ipc_audio.h"
 #include "kernel/ipc_hle.h"
+#include "audio/audren_mixer.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "platform/ps5/log.h"
 
@@ -316,7 +318,7 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
                     }
                     audren_started_ = false;
                     pthread_mutex_lock(&audren_mtx_);
-                    audren_mixer_.SetStarted(false);
+                    audren_mixer_->SetStarted(false);
                     audio_out_.ClearAux();
                     pthread_mutex_unlock(&audren_mtx_);
                 }
@@ -510,7 +512,7 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
             audio::AudrenMixer::UpdateStats astats{};
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&audren_mtx_);
-            const bool mixed = audren_mixer_.ProcessUpdate(fastmem_base_, a_addr, a_sz, b_addr, b_sz, stereo_240, &astats);
+            const bool mixed = audren_mixer_->ProcessUpdate(fastmem_base_, a_addr, a_sz, b_addr, b_sz, stereo_240, &astats);
             if (mixed) {
                 // Blend any concurrently pumped audsmx:u output frames into the audren grain.
                 if (pthread_mutex_trylock(&audsmx_mtx_) == 0) {
@@ -559,7 +561,7 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
                                   buf_now,
                                   static_cast<unsigned long long>(audio_out_.TotalFramesOutput()),
                                   static_cast<unsigned long long>(audio_out_.UnderrunGrains()),
-                                  static_cast<unsigned long long>(hwopus_pool_.TotalPacketsDecoded()));
+                                  static_cast<unsigned long long>(hwopus_pool_->TotalPacketsDecoded()));
                 }
             }
             pthread_mutex_lock(&ipc_mtx_);
@@ -572,7 +574,7 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
             audren_tick_credits_.store(2u, std::memory_order_release);
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&audren_mtx_);
-            audren_mixer_.SetStarted(true);
+            audren_mixer_->SetStarted(true);
             pthread_mutex_unlock(&audren_mtx_);
             pthread_mutex_lock(&ipc_mtx_);
             const uint32_t aev = audren_event_handle_.load(std::memory_order_acquire);
@@ -584,7 +586,7 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
             audren_started_ = false;
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&audren_mtx_);
-            audren_mixer_.SetStarted(false);
+            audren_mixer_->SetStarted(false);
             pthread_mutex_unlock(&audren_mtx_);
             pthread_mutex_lock(&ipc_mtx_);
             WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
@@ -1615,12 +1617,12 @@ bool IpcHle::HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_
                         pthread_mutex_unlock(&ipc_mtx_);
                         pthread_mutex_lock(&hwopus_mtx_);
                         if (kind == 2) {
-                            hwopus_pool_.OpenMultiStream(inst.pool_key, inst.rate, inst.channels,
+                            hwopus_pool_->OpenMultiStream(inst.pool_key, inst.rate, inst.channels,
                                                          static_cast<uint32_t>(streams > 0 ? streams : 1),
                                                          static_cast<uint32_t>(coupled >= 0 ? coupled : 0),
                                                          mapping);
                         } else {
-                            hwopus_pool_.OpenSingle(inst.pool_key, inst.rate, inst.channels);
+                            hwopus_pool_->OpenSingle(inst.pool_key, inst.rate, inst.channels);
                         }
                         pthread_mutex_unlock(&hwopus_mtx_);
                         pthread_mutex_lock(&ipc_mtx_);
@@ -1635,7 +1637,7 @@ bool IpcHle::HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_
                         mgr.instances[id].live = false;
                         pthread_mutex_unlock(&ipc_mtx_);
                         pthread_mutex_lock(&hwopus_mtx_);
-                        hwopus_pool_.Close(pkey);
+                        hwopus_pool_->Close(pkey);
                         pthread_mutex_unlock(&hwopus_mtx_);
                         pthread_mutex_lock(&ipc_mtx_);
                     }
@@ -1686,7 +1688,7 @@ bool IpcHle::HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_
                                 uint32_t consumed = 0, samples = 0;
                                 if (slot_va >= 0x100000ull && out_va + out_s <= 0x3F80000000ull &&
                                     t.input_bytes <= in_s &&
-                                    hwopus_pool_.DecodePacket(inst.pool_key, fastmem_base_ + slot_va, t.input_bytes,
+                                    hwopus_pool_->DecodePacket(inst.pool_key, fastmem_base_ + slot_va, t.input_bytes,
                                                               fastmem_base_ + out_va, out_s, t.reset != 0,
                                                               &consumed, &samples)) {
                                     out_bytes = samples * inst.channels * 2u;
@@ -1760,7 +1762,7 @@ bool IpcHle::HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_
                         const uint32_t ch = (args[1] >= 1u && args[1] <= 2u) ? args[1] : 2u;
                         pthread_mutex_unlock(&ipc_mtx_);
                         pthread_mutex_lock(&hwopus_mtx_);
-                        hwopus_pool_.OpenSingle(dec_key, sr, ch);
+                        hwopus_pool_->OpenSingle(dec_key, sr, ch);
                         pthread_mutex_unlock(&hwopus_mtx_);
                         pthread_mutex_lock(&ipc_mtx_);
                     } else if (cmd_id == 2 || cmd_id == 6) {
@@ -1783,10 +1785,10 @@ bool IpcHle::HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_
                             uint32_t hdr4[4]{};
                             std::memcpy(hdr4, pp, 16);
                             const size_t map_off = (cmd_id == 6) ? 24u : 16u;
-                            hwopus_pool_.OpenMultiStream(dec_key, hdr4[0], hdr4[1], hdr4[2], hdr4[3],
+                            hwopus_pool_->OpenMultiStream(dec_key, hdr4[0], hdr4[1], hdr4[2], hdr4[3],
                                                          (psz > map_off) ? (pp + map_off) : nullptr);
                         } else {
-                            hwopus_pool_.OpenSingle(dec_key, 48000u, 2u);
+                            hwopus_pool_->OpenSingle(dec_key, 48000u, 2u);
                         }
                         pthread_mutex_unlock(&hwopus_mtx_);
                         pthread_mutex_lock(&ipc_mtx_);
@@ -1890,7 +1892,7 @@ bool IpcHle::HandleHwOpusRequest(uint32_t session_handle, uint32_t slot, uint32_
                 a_addr < 0x3F80000000ull && b_addr < 0x3F80000000ull) {
                 pthread_mutex_unlock(&ipc_mtx_);
                 pthread_mutex_lock(&hwopus_mtx_);
-                (void)hwopus_pool_.DecodePacket(dec_key, fastmem_base_ + a_addr, static_cast<size_t>(a_sz),
+                (void)hwopus_pool_->DecodePacket(dec_key, fastmem_base_ + a_addr, static_cast<size_t>(a_sz),
                                                 fastmem_base_ + b_addr, static_cast<size_t>(b_sz),
                                                 reset, &consumed, &samples);
                 pthread_mutex_unlock(&hwopus_mtx_);

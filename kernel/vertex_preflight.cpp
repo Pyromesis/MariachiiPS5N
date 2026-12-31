@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: MIT
 #include "kernel/ipc_hle.h"
+#include "kernel/vertex_preflight.h"
+#include "gpu/geometry_plan.h"
+#include "memory/guest_memory.h"
 #include "gpu/parallel_recorder.h"
 #include "platform/ps5/log.h"
 

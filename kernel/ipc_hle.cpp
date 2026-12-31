@@ -2,6 +2,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle.h"
+#include "kernel/ipc_video.h"
+#include "audio/audren_mixer.h"
+#include "gpu/debug_server.h"
+#include "gpu/geometry_plan.h"
+#include "kernel/mboot.h"
+#include "kernel/vertex_preflight.h"
+#include "loader/pfs0_romfs.h"
+#include "loader/virtual_romfs.h"
+#include "memory/guest_memory.h"
+#include "platform/ps5/video_out.h"
+#include "video/host1x_video.h"
 #include "kernel/clock_domains.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/ipc_hid.h"
@@ -456,7 +467,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     gpu_present_done_ = 0;
     timeline::Reset();
     parse_timing_ = {};
-    previous_faults_ = guest_mem ? guest_mem->GetFaultStats() : memory::FaultStats{};
+    *previous_faults_ = guest_mem ? guest_mem->GetFaultStats() : memory::FaultStats{};
     previous_jit_ns_ = previous_wait_ns_ = 0;
     std::fill_n(previous_core_jit_, 6, 0);
     std::fill_n(previous_core_wait_, 6, 0);
@@ -626,8 +637,8 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     decoder_imgs_.clear();
     next_decoder_alias_va_ = 0xB000000000ull;
     active_decoder_aliases_ = 0;
-    audren_mixer_.Reset();
-    hwopus_pool_.Shutdown();
+    audren_mixer_->Reset();
+    hwopus_pool_->Shutdown();
     hwacod_managers_.clear();
     hwacod_next_tag_ = 1u;
     pthread_mutex_lock(&audout_mtx_);
@@ -740,7 +751,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
             pthread_mutex_unlock(&self->remap_inval_mtx_);
         };
         h1x_cbs.user = this;
-        host1x_video_.Init(fastmem_base_, h1x_cbs);
+        host1x_video_->Init(fastmem_base_, h1x_cbs);
     }
     mm_sessions_.clear();
     mm_next_request_id_ = 1u;
@@ -895,7 +906,7 @@ void IpcHle::Shutdown() {
         recorder_->SetPresentDoneHook(nullptr, nullptr);
     }
 #ifndef MARIACHII_PUBLIC_BUILD
-    mboot_recorder_.Stop();
+    mboot_recorder_->Stop();
     if (dbg_state_ != nullptr) {
         pthread_mutex_lock(&dbg_state_->mtx);
         if (dbg_state_->mboot_user == this) {
@@ -916,7 +927,7 @@ void IpcHle::Shutdown() {
             if (kv.second) kv.second->engine.Shutdown();
         }
     }
-    host1x_video_.Shutdown();
+    host1x_video_->Shutdown();
     nv_fd_host1x_ch_.clear();
     nv_fd_host1x_sp_.clear();
     audio_out_.Shutdown();
@@ -926,7 +937,7 @@ void IpcHle::Shutdown() {
     audsmx_handle_to_id_.clear();
     audsmx_mix_r_ = audsmx_mix_w_ = audsmx_mix_cnt_ = 0;
     pthread_mutex_unlock(&audsmx_mtx_);
-    hwopus_pool_.Shutdown();
+    hwopus_pool_->Shutdown();
     hwacod_managers_.clear();
     pthread_mutex_lock(&audout_mtx_);
     audout_sessions_.clear();
@@ -1202,15 +1213,15 @@ uint64_t IpcHle::ConnectToNamedPort(uint32_t* out_handle, uint64_t name_guest_va
         *out_handle = h;
         platform::Log("ipc: ConnectToNamedPort(\"sm:\") -> handle 0x%x", h);
 #ifndef MARIACHII_PUBLIC_BUILD
-        if (mboot_recorder_.IsRecording()) {
-            mboot_recorder_.RecordConnectPort(name, kResultSuccess, h);
+        if (mboot_recorder_->IsRecording()) {
+            mboot_recorder_->RecordConnectPort(name, kResultSuccess, h);
         }
 #endif
         return kResultSuccess;
     }
 #ifndef MARIACHII_PUBLIC_BUILD
-    if (mboot_recorder_.IsRecording()) {
-        mboot_recorder_.RecordConnectPort(name, kResultNotFound, 0u);
+    if (mboot_recorder_->IsRecording()) {
+        mboot_recorder_->RecordConnectPort(name, kResultNotFound, 0u);
     }
 #endif
     return kResultNotFound;
@@ -1264,7 +1275,7 @@ uint64_t IpcHle::CloseHandle(uint32_t handle) {
         const uint32_t old_ev = audren_event_handle_.exchange(0u, std::memory_order_acq_rel);
         if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
         pthread_mutex_lock(&audren_mtx_);
-        audren_mixer_.SetStarted(false);
+        audren_mixer_->SetStarted(false);
         audio_out_.ClearAux();
         pthread_mutex_unlock(&audren_mtx_);
     }
@@ -1298,8 +1309,8 @@ uint64_t IpcHle::CloseHandle(uint32_t handle) {
     handle_is_domain_[handle - 0x10000u] = false;
     handle_name_[handle - 0x10000u][0] = '\0';
 #ifndef MARIACHII_PUBLIC_BUILD
-    if (mboot_recorder_.IsRecording()) {
-        mboot_recorder_.RecordCloseHandle(handle, kResultSuccess);
+    if (mboot_recorder_->IsRecording()) {
+        mboot_recorder_->RecordCloseHandle(handle, kResultSuccess);
     }
 #endif
     return kResultSuccess;
@@ -1457,7 +1468,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va,
         }
 
         void Begin(IpcHle* s, uint32_t sh, const uint32_t* t, ServiceKind k, bool dom, uint32_t mt) {
-            if (!s->mboot_recorder_.IsRecording()) return;
+            if (!s->mboot_recorder_->IsRecording()) return;
             if (mt == 15u) return;
             // Filter strictly to deterministic boot-choreography services (zero ROM/save/audio bulk data).
             switch (k) {
@@ -1630,7 +1641,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va,
 
         ~MbootSyncGuard() {
             if (!active || self == nullptr || tls == nullptr) return;
-            if (!self->mboot_recorder_.IsRecording()) return;
+            if (!self->mboot_recorder_->IsRecording()) return;
 
             // Extract returned copy/move handles from outgoing TLS descriptor header.
             uint32_t w = 2u;
@@ -1729,7 +1740,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va,
                     }
                 }
             }
-            self->mboot_recorder_.RecordSendSyncRequest(std::move(ev), svc, tls);
+            self->mboot_recorder_->RecordSendSyncRequest(std::move(ev), svc, tls);
         }
     } mboot_sync_guard;
     mboot_sync_guard.Begin(this, session_handle, tls, svc, is_domain, msg_type);

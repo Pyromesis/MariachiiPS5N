@@ -3,6 +3,7 @@
 
 #include "kernel/ipc_am.h"
 #include "kernel/ipc_hle.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "platform/hot_config.h"
 #include "platform/ps5/log.h"

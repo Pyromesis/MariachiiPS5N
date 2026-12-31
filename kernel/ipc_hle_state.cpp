@@ -2,6 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle.h"
+#include "kernel/ipc_video.h"
+#include "audio/audren_mixer.h"
+#include "gpu/debug_server.h"
+#include "gpu/geometry_plan.h"
+#include "kernel/mboot.h"
+#include "kernel/vertex_preflight.h"
+#include "loader/pfs0_romfs.h"
+#include "memory/guest_memory.h"
+#include "video/host1x_video.h"
 
 #include "gpu/parallel_recorder.h"
 #include "gpu/stage1_front.h"
@@ -235,19 +244,19 @@ int OpenSafeRelativeFile(const std::string& root, const std::string& rel_path, i
 } // namespace
 
 void IpcHle::SetPlayback(unsigned speed) {
-    if (speed) video_time_.Resume();
-    else video_time_.Pause();
+    if (speed) video_time_->Resume();
+    else video_time_->Pause();
     audio_out_.SetPlayback(speed);
 }
 
 bool IpcHle::TrySetPlayback(unsigned speed) {
     if (speed) {
-        video_time_.Resume();
+        video_time_->Resume();
         return audio_out_.TrySetPlayback(speed);
     }
     // Stop both clocks on the first request, even if the decoder is
     // finishing an image or the audio device is inside its callback.
-    video_time_.Pause();
+    video_time_->Pause();
     const bool audio_idle = audio_out_.TrySetPlayback(0);
     if (pthread_mutex_trylock(&vdec_sessions_mtx_)) return false;
     bool idle = true;
@@ -350,7 +359,7 @@ bool IpcHle::QuiesceGpuForStateSave(std::string* err) {
 
     // Guest and renderer are parked, but a decoder or compositor can still
     // write guest RAM. Never wait for guest-owned fences or flush away work.
-    if (!CaptureQuiescentVideo(nullptr) || !host1x_video_.CaptureIdle())
+    if (!CaptureQuiescentVideo(nullptr) || !host1x_video_->CaptureIdle())
         return SetErr(err, "Finish video playback before saving");
 
     if (recorder_ != nullptr) {
@@ -1201,7 +1210,7 @@ bool IpcHle::CaptureAudioHidSnapshot(state::AudioHidSnapshot& out, std::string* 
     out.audren.auddev_event_handle = auddev_event_handle_;
     out.audren.auddev_notif_event_handle = auddev_notif_event_handle_;
     out.audren.auddmg_state_ev = auddmg_state_ev_;
-    audren_mixer_.CaptureSnapshot(out.mixer);
+    audren_mixer_->CaptureSnapshot(out.mixer);
     pthread_mutex_unlock(&audren_mtx_);
 
     pthread_mutex_lock(&audout_mtx_);
@@ -1282,7 +1291,7 @@ bool IpcHle::CaptureAudioHidSnapshot(state::AudioHidSnapshot& out, std::string* 
     audio_out_.CaptureGuestPcm(out.main_pcm, out.aux_pcm);
 
     pthread_mutex_lock(&hwopus_mtx_);
-    const bool opus_ok = hwopus_pool_.CaptureSnapshot(out.hwopus);
+    const bool opus_ok = hwopus_pool_->CaptureSnapshot(out.hwopus);
     pthread_mutex_unlock(&hwopus_mtx_);
     if (!opus_ok) return SetErr(err, "Cannot preserve complete HwOpus decoder history");
 
@@ -1320,7 +1329,7 @@ bool IpcHle::RestoreAudioHidSnapshot(const state::AudioHidSnapshot& snap, std::s
     if (!state::ValidateAudioHidSnapshot(snap, err)) return false;
 
     pthread_mutex_lock(&hwopus_mtx_);
-    const bool opus_ok = hwopus_pool_.RestoreSnapshot(snap.hwopus);
+    const bool opus_ok = hwopus_pool_->RestoreSnapshot(snap.hwopus);
     pthread_mutex_unlock(&hwopus_mtx_);
     if (!opus_ok) return SetErr(err, "Failed to restore HwOpus decoder history");
 
@@ -1337,7 +1346,7 @@ bool IpcHle::RestoreAudioHidSnapshot(const state::AudioHidSnapshot& snap, std::s
     auddev_event_handle_ = snap.audren.auddev_event_handle;
     auddev_notif_event_handle_ = snap.audren.auddev_notif_event_handle;
     auddmg_state_ev_ = snap.audren.auddmg_state_ev;
-    audren_mixer_.RestoreSnapshot(snap.mixer);
+    audren_mixer_->RestoreSnapshot(snap.mixer);
     pthread_mutex_unlock(&audren_mtx_);
 
     // Note: if RestoreIpcSnapshot already populated multi-session audout_sessions_, preserve it;
@@ -1467,7 +1476,7 @@ bool IpcHle::CaptureGpuMetadata(state::GpuCheckpointSnapshot& out, gpu::Parallel
     out.has_recorder = recorder != nullptr;
     static_assert(state::kNvDecFd == static_cast<uint8_t>(NvDevKind::NvDec) &&
                   state::kVicFd == static_cast<uint8_t>(NvDevKind::Vic));
-    if (!host1x_video_.CaptureIdle(&out.channel.host1x_syncpoints))
+    if (!host1x_video_->CaptureIdle(&out.channel.host1x_syncpoints))
         return SetErr(err, "Finish video playback before saving");
 
     if (stage1 != nullptr) {
@@ -1630,7 +1639,7 @@ bool IpcHle::RestoreGpuMetadata(const state::GpuCheckpointSnapshot& snap, gpu::P
 
     pthread_mutex_lock(&ipc_mtx_);
     const auto& ch = snap.channel;
-    if (!nv_fd_host1x_ch_.empty() || !host1x_video_.RestoreIdle(ch.host1x_syncpoints)) {
+    if (!nv_fd_host1x_ch_.empty() || !host1x_video_->RestoreIdle(ch.host1x_syncpoints)) {
         pthread_mutex_unlock(&ipc_mtx_);
         return SetErr(err, "Video channels still open");
     }
@@ -1639,9 +1648,9 @@ bool IpcHle::RestoreGpuMetadata(const state::GpuCheckpointSnapshot& snap, gpu::P
                                       [fd](const auto& kv) { return kv.first == fd; });
         const auto kind = dev->second == state::kNvDecFd
             ? video::Host1xChannelKind::NvDec : video::Host1xChannelKind::Vic;
-        const auto id = host1x_video_.OpenChannel(kind, sp);
+        const auto id = host1x_video_->OpenChannel(kind, sp);
         if (!id) {
-            for (const auto& kv : nv_fd_host1x_ch_) host1x_video_.CloseChannel(kv.second);
+            for (const auto& kv : nv_fd_host1x_ch_) host1x_video_->CloseChannel(kv.second);
             nv_fd_host1x_ch_.clear();
             nv_fd_host1x_sp_.clear();
             pthread_mutex_unlock(&ipc_mtx_);
@@ -1937,5 +1946,79 @@ bool IpcHle::TransferGpuStream(state::Archive& ar, gpu::ParallelRecorder* record
                   ctx.ssbo_count, static_cast<double>(ctx.ssbo_bytes) / (1024.0 * 1024.0));
     return true;
 }
+
+
+IpcHleServiceState::IpcHleServiceState() = default;
+IpcHleServiceState::~IpcHleServiceState() = default;
+IpcHleGpuState::IpcHleGpuState() = default;
+IpcHleGpuState::~IpcHleGpuState() = default;
+
+IpcHle::IpcHle() {
+    host1x_video_ = std::make_unique<video::Host1xEngine>();
+    audren_mixer_ = std::make_unique<audio::AudrenMixer>();
+    hwopus_pool_ = std::make_unique<audio::HwOpusPool>();
+    video_time_ = std::make_unique<video::VideoTimeline>();
+#ifndef MARIACHII_PUBLIC_BUILD
+    mboot_recorder_ = std::make_unique<MbootRecorder>();
+#endif
+    previous_faults_ = std::make_unique<memory::FaultStats>();
+}
+
+IpcHle::~IpcHle() = default;
+
+void IpcHle::SetDebugState(gpu::DebugControlState* dbg) {
+#ifndef MARIACHII_PUBLIC_BUILD
+    if (dbg_state_ != nullptr && dbg_state_ != dbg) {
+        pthread_mutex_lock(&dbg_state_->mtx);
+        if (dbg_state_->mboot_user == this) {
+            dbg_state_->mboot_user = nullptr;
+            dbg_state_->mboot_export_fn = nullptr;
+            dbg_state_->mboot_status_fn = nullptr;
+            dbg_state_->mboot_stop_fn = nullptr;
+        }
+        pthread_mutex_unlock(&dbg_state_->mtx);
+    }
+#endif
+    dbg_state_ = dbg;
+    if (dbg != nullptr) {
+        dbg->hot_wake_user = this;
+        dbg->hot_wake_fn = &IpcHle::HotWakeThunk;
+#ifndef MARIACHII_PUBLIC_BUILD
+        pthread_mutex_lock(&dbg->mtx);
+        dbg->mboot_user = this;
+        dbg->mboot_export_fn = [](void* u, std::vector<uint8_t>& out, std::string* err) {
+            return static_cast<IpcHle*>(u)->ExportMbootCompressed(out, err);
+        };
+        dbg->mboot_status_fn = [](void* u, uint32_t armed) {
+            return static_cast<IpcHle*>(u)->MbootStatusJson(armed);
+        };
+        dbg->mboot_stop_fn = [](void* u) {
+            static_cast<IpcHle*>(u)->StopMbootRecording();
+        };
+        pthread_mutex_unlock(&dbg->mtx);
+#endif
+    }
+    if (stage1_ != nullptr) stage1_->SetDebugState(dbg);
+}
+
+
+uint32_t IpcHle::ActiveSyncMode() const {
+    return dbg_state_ != nullptr ? dbg_state_->flag_sync_mode.load(std::memory_order_relaxed) : 1u;
+}
+
+#ifndef MARIACHII_PUBLIC_BUILD
+void IpcHle::StartMbootRecording(uint32_t max_presents, const char* build_rev) {
+    mboot_am_poll_count_ = 0u;
+    mboot_recorder_->Start(program_id_, max_presents, build_rev);
+}
+void IpcHle::StopMbootRecording() { mboot_recorder_->Stop(); }
+bool IpcHle::IsMbootRecording() const { return mboot_recorder_->IsRecording(); }
+bool IpcHle::ExportMbootCompressed(std::vector<uint8_t>& out, std::string* err) {
+    return mboot_recorder_->ExportCompressed(out, err);
+}
+std::string IpcHle::MbootStatusJson(uint32_t armed_presents) const {
+    return mboot_recorder_->StatusJson(armed_presents);
+}
+#endif
 
 } // namespace mariachii::kernel

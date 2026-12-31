@@ -3,6 +3,9 @@
 
 #include "kernel/ipc_fs.h"
 #include "kernel/ipc_hle.h"
+#include "loader/pfs0_romfs.h"
+#include "loader/virtual_romfs.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/ipc_save_fs.h"
 #include "loader/nup_archive.h"

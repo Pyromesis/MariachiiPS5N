@@ -3,6 +3,10 @@
 
 #include "kernel/ipc_vi.h"
 #include "kernel/ipc_hle.h"
+#include "kernel/ipc_video.h"
+#include "gpu/debug_server.h"
+#include "kernel/mboot.h"
+#include "platform/ps5/video_out.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/microkernel.h"
 #include "kernel/cpu_trace.h"
@@ -35,9 +39,9 @@ void IpcHle::SubmitPresentLocked(uint64_t pres_rt_va, uint32_t swap_interval, ui
     platform::mcrash::UpdatePresentCount(seq);
     OnGuestPresent();
 #ifndef MARIACHII_PUBLIC_BUILD
-    if (mboot_recorder_.IsRecording()) {
+    if (mboot_recorder_->IsRecording()) {
         const uint64_t rt_cva = (pres_rt_va != 0ull) ? TranslateGpuVaLockFree(pres_rt_va) : 0ull;
-        mboot_recorder_.RecordPresentMilestone(seq, pres_rt_va, rt_cva, swap_interval, req_hz, shown_size, flags);
+        mboot_recorder_->RecordPresentMilestone(seq, pres_rt_va, rt_cva, swap_interval, req_hz, shown_size, flags);
     }
 #endif
     const uint64_t hva = hid_shmem_va_.load(std::memory_order_acquire);
@@ -742,9 +746,9 @@ uint64_t IpcHle::HandleNx2Vi2Request(uint32_t session_handle, uint32_t slot, Ser
                     }
                     const uint64_t pres_rt_va = ResolveNativeImageGpuVa(args[3]);
 #ifndef MARIACHII_PUBLIC_BUILD
-                    if (mboot_recorder_.IsRecording()) {
+                    if (mboot_recorder_->IsRecording()) {
                         const uint64_t rt_cva = (pres_rt_va != 0ull) ? TranslateGpuVaLockFree(pres_rt_va) : 0ull;
-                        mboot_recorder_.RecordPresentMilestone(seq, pres_rt_va, rt_cva, swap_interval, req_hz,
+                        mboot_recorder_->RecordPresentMilestone(seq, pres_rt_va, rt_cva, swap_interval, req_hz,
                                                                args[5], args[6]);
                     }
 #endif

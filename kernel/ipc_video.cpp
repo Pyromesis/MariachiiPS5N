@@ -4,6 +4,7 @@
 #include "kernel/ipc_video.h"
 #include "gpu/tegra_swizzle.h"
 #include "kernel/ipc_hle.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "platform/ps5/log.h"
 
@@ -17,7 +18,7 @@ using namespace ipc_internal;
 
 void IpcHle::InitVdecEngine(VdecSession* sess) {
     if (!sess) return;
-    sess->engine.SetTimeline(&video_time_);
+    sess->engine.SetTimeline(video_time_.get());
     sess->engine.Init(
         [](uint32_t img_id, video::VdecImageTarget* out, void* u) -> bool {
             const auto* s = static_cast<const VdecSession*>(u);

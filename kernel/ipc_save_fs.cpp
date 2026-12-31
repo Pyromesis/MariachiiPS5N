@@ -5,6 +5,7 @@
 
 #include "cpu/a64_jit.h"
 #include "kernel/ipc_hle.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/microkernel.h"
 #include "memory/guest_memory.h"

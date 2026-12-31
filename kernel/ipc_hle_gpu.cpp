@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle_gpu_internal.h"
+#include "kernel/ipc_video.h"
+#include "gpu/debug_server.h"
+#include "gpu/geometry_plan.h"
+#include "kernel/vertex_preflight.h"
+#include "platform/ps5/video_out.h"
+#include "video/host1x_video.h"
 #include "kernel/ipc_gpu_submit.h"
 #include "cpu/a64_jit.h"
 #include "kernel/cpu_trace.h"
@@ -1820,7 +1826,7 @@ void IpcHle::UpdateSealedFrameTransition(uint32_t cur_pres_gen, uint64_t pres_nu
             s_ui_load_streak = 0;
             s_non_loading_streak = 0;
             unmapped_gpu_bytes_since_3d_.store(0ull, std::memory_order_relaxed);
-            uint32_t vdec_sp_init = static_cast<uint32_t>(host1x_video_.VicFramesWritten());
+            uint32_t vdec_sp_init = static_cast<uint32_t>(host1x_video_->VicFramesWritten());
             for (const auto& kv : vdec_sessions_) { if (kv.second) vdec_sp_init += kv.second->engine.CompletedSyncpt(); }
             s_last_vdec_sp = vdec_sp_init;
             s_vdec_cooldown = 0;
@@ -1830,7 +1836,7 @@ void IpcHle::UpdateSealedFrameTransition(uint32_t cur_pres_gen, uint64_t pres_nu
                 if (guest_mem_ != nullptr) guest_mem_->EndSceneTransitionReclaim();
             }
         }
-        uint32_t cur_vdec_sp = static_cast<uint32_t>(host1x_video_.VicFramesWritten());
+        uint32_t cur_vdec_sp = static_cast<uint32_t>(host1x_video_->VicFramesWritten());
         for (const auto& kv : vdec_sessions_) { if (kv.second) cur_vdec_sp += kv.second->engine.CompletedSyncpt(); }
         if (cur_vdec_sp != s_last_vdec_sp) {
             s_last_vdec_sp = cur_vdec_sp;

@@ -5,6 +5,8 @@
 
 #include "gpu/memory_version.h"
 #include "kernel/ipc_hle.h"
+#include "kernel/mboot.h"
+#include <map>
 #include "kernel/ipc_hle_internal.h"
 #include "platform/ps5/log.h"
 
@@ -557,8 +559,8 @@ IpcHle::GpuVaMap IpcHle::MakeGpuTlbEntry(const GpuVaMap* m, uint64_t gpu_va) con
 void IpcHle::OnCpuMemoryUnmap(uint64_t cpu_va, uint64_t size) {
     if (cpu_va == 0 || size == 0) return;
 #ifndef MARIACHII_PUBLIC_BUILD
-    if (mboot_recorder_.IsRecording()) {
-        mboot_recorder_.RecordCpuMemoryUnmap(cpu_va, size);
+    if (mboot_recorder_->IsRecording()) {
+        mboot_recorder_->RecordCpuMemoryUnmap(cpu_va, size);
     }
 #endif
     const uint64_t cpu_end = cpu_va + size;

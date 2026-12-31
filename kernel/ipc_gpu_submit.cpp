@@ -7,6 +7,10 @@
 #include "kernel/deadline_sched.h"
 #include "kernel/frame_timeline.h"
 #include "kernel/ipc_hle.h"
+#include "gpu/debug_server.h"
+#include "gpu/geometry_plan.h"
+#include "kernel/vertex_preflight.h"
+#include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/microkernel.h"
 #include "kernel/sync_trace.h"
@@ -1422,7 +1426,7 @@ void IpcHle::SampleMemoryTiming(uint64_t seq) {
     timeline::Set(seq, timeline::PackedUnits, s.packed_units);
     timeline::Set(seq, timeline::PackedSwapUnits, s.packed_swap_units);
     timeline::Set(seq, timeline::UnpackTotal, s.unpack_faults);
-    const auto& prev = previous_faults_;
+    const auto& prev = *previous_faults_;
     auto delta = [seq](timeline::Field field, uint64_t now, uint64_t before) {
         if (now >= before) timeline::Set(seq, field, now - before);
     };
@@ -1441,7 +1445,7 @@ void IpcHle::SampleMemoryTiming(uint64_t seq) {
     delta(timeline::MapNs, s.map_ns, prev.map_ns);
     delta(timeline::AllocNs, s.alloc_ns, prev.alloc_ns);
     delta(timeline::DecompNs, s.decomp_ns, prev.decomp_ns);
-    previous_faults_ = s;
+    *previous_faults_ = s;
 }
 
 // Only the renderer can publish a geometry job. The producer cannot
