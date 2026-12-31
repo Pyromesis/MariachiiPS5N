@@ -780,8 +780,14 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
     return true;
 }
 
-void ParallelRecorder::Shutdown() {
+void ParallelRecorder::ShutdownPresentation() {
     StopPresentThread();
+    SetPresentPaceHook(nullptr, nullptr);
+    SetPresentDoneHook(nullptr, nullptr);
+}
+
+void ParallelRecorder::Shutdown() {
+    ShutdownPresentation();
     StopBgAcoWorkers();
     pthread_mutex_lock(&async_mtx_);
     async_stop_ = true;

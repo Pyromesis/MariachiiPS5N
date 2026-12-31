@@ -59,6 +59,7 @@ public:
     bool Init(VkContext* ctx, uint64_t program_id = 0);
 #ifdef MARIACHII_HOST_BUILD
     friend struct MipFeedbackTest;
+    friend struct PresentShutdownTest;
     friend struct CubemapCopyTest;
     friend struct IndexedVbTest;
     friend struct DeferredGwGrowthTest;
@@ -400,6 +401,8 @@ public:
     void SetPresentDoneHook(PresentDoneFn fn, void* user);
     void SetNextPresentPaceTick(uint64_t tick, uint64_t pres_seq = 0);
     void FlushPendingPresents();
+    // Drain queued presents and detach their callbacks after the last producer exits.
+    void ShutdownPresentation();
     void SetForcePassDump(bool en) { force_pass_dump_ = en; }
     void SetForceReadback(bool en) { force_readback_ = en; }
     void SetForceSsboBlockHash(bool en) { force_ssbo_block_hash_ = en; }

@@ -880,7 +880,6 @@ void IpcHle::Shutdown() {
         dbg_state_->hot_wake_user = nullptr;
     }
     SignalStop();
-    keyboard_.Reset();
     if (gpu_thread_started_) {
         pthread_join(gpu_thread_, nullptr);
         gpu_thread_started_ = false;
@@ -894,16 +893,15 @@ void IpcHle::Shutdown() {
         pthread_join(fence_watch_thread_, nullptr);
         fence_watch_started_ = false;
     }
-    // Async WSI owns the callback and user pointers until it retires.
-    // SignalStop has released its pacing wait and no producer can enqueue.
-    if (recorder_) recorder_->FlushPendingPresents();
+    // A final present can still use the IPC hooks and flip observer after the renderer exits.
+    if (recorder_ != nullptr) {
+        recorder_->ShutdownPresentation();
+        recorder_ = nullptr;
+    }
     platform::StopFlipObserver();
+    keyboard_.Reset();
     if (guest_mem_ != nullptr) {
         guest_mem_->EndSceneTransitionReclaim();
-    }
-    if (recorder_ != nullptr) {
-        recorder_->SetPresentPaceHook(nullptr, nullptr);
-        recorder_->SetPresentDoneHook(nullptr, nullptr);
     }
 #ifndef MARIACHII_PUBLIC_BUILD
     mboot_recorder_->Stop();
