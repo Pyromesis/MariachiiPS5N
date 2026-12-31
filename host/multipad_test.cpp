@@ -1732,7 +1732,7 @@ int RunBatchCIpcSelfTest() {
             BC_CHECK(r == 0u);
             return 0;
         };
-        auto gpu_unmap213 = [&](uint64_t gva, uint64_t sz) -> int {
+        auto gpu_unmap213 = [&](uint64_t gva, uint64_t sz, uint64_t* out_unmapped = nullptr) -> int {
             const uint64_t last = gva + sz - 1ull;
             uint32_t args[7]{};
             args[0] = 1u;
@@ -1740,9 +1740,12 @@ int RunBatchCIpcSelfTest() {
             args[2] = static_cast<uint32_t>(gva >> 32);
             args[3] = static_cast<uint32_t>(last);
             args[4] = static_cast<uint32_t>(last >> 32);
-            uint32_t r = 1u;
-            tipc_call(gpu_h, 213u, args, 7u, &r, nullptr, 0u);
+            uint32_t r = 1u, outw[2]{};
+            tipc_call(gpu_h, 213u, args, 7u, &r, outw, 2u);
             BC_CHECK(r == 0u);
+            if (out_unmapped != nullptr) {
+                *out_unmapped = static_cast<uint64_t>(outw[0]) | (static_cast<uint64_t>(outw[1]) << 32);
+            }
             return 0;
         };
         auto gpu_destroy102 = [&](uint32_t h) -> int {
@@ -1816,6 +1819,32 @@ int RunBatchCIpcSelfTest() {
             BC_CHECK(gpu_destroy102(h_imp) == 0);
             BC_CHECK(gpu_destroy102(h_new) == 0);
             BC_CHECK(gpu_destroy102(h_old) == 0);
+        }
+
+        // Regression test: nx2:gpu:sub cmd=213 (NormalUnmapGpuMemory4K) must return the exact
+        // u64 count of explicitly unmapped bytes so guest AddressSpace::mapped_bytes drains to 0
+        // on device teardown without underflowing on double-unmaps or implicit-only gaps.
+        {
+            uint32_t h_a = 0u, h_b = 0u;
+            const uint64_t cpu_a = 0x16001000ull;
+            const uint64_t cpu_b = 0x16005000ull;
+            BC_CHECK(gpu_reg101(cpu_a, 0x2000ull, &h_a) == 0);
+            BC_CHECK(gpu_map211(cpu_a, 0x2000ull, h_a, 0ull) == 0);
+            BC_CHECK(gpu_reg101(cpu_b, 0xe000ull, &h_b) == 0);
+            BC_CHECK(gpu_map211(cpu_b, 0xe000ull, h_b, 0ull) == 0);
+            uint64_t unmapped_a = 0ull, unmapped_b = 0ull, unmapped_dup = 999ull, unmapped_part = 0ull;
+            BC_CHECK(gpu_unmap213(cpu_a, 0x2000ull, &unmapped_a) == 0);
+            BC_CHECK(unmapped_a == 0x2000ull);
+            BC_CHECK(gpu_unmap213(cpu_a, 0x2000ull, &unmapped_dup) == 0);
+            BC_CHECK(unmapped_dup == 0ull);
+            // Partial unmap spanning mapped [cpu_b, cpu_b + 0x4000) + unmapped [cpu_b + 0xe000, cpu_b + 0x10000):
+            BC_CHECK(gpu_unmap213(cpu_b + 0xa000ull, 0x6000ull, &unmapped_part) == 0);
+            BC_CHECK(unmapped_part == 0x4000ull);
+            BC_CHECK(gpu_unmap213(cpu_b, 0xa000ull, &unmapped_b) == 0);
+            BC_CHECK(unmapped_b == 0xa000ull);
+            BC_CHECK(unmapped_a + unmapped_part + unmapped_b == 0x10000ull);
+            BC_CHECK(gpu_destroy102(h_a) == 0);
+            BC_CHECK(gpu_destroy102(h_b) == 0);
         }
 
         // An explicit unmap can conceal only part of an older explicit

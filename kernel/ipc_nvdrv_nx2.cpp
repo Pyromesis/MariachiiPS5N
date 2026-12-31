@@ -1134,17 +1134,44 @@ uint64_t IpcHle::HandleNx2GpuRequest(uint32_t session_handle, uint32_t slot, Ser
                 WriteTipcResponse(tls, msg_type, 0, 0, &kind, 1);
                 return kResultSuccess;
             }
-            if (tipc_cmd == 213) { // SubUnmapJob: words 3-4 first GPU VA, 5-6 last GPU VA, slot = word 8 (args[6])
+            if (tipc_cmd == 213) { // SubUnmapJob (NormalUnmapGpuMemory4K): words 3-4 first GPU VA, 5-6 last GPU VA, slot = word 8 (args[6])
                 const uint64_t gpu_first = static_cast<uint64_t>(args[1]) | (static_cast<uint64_t>(args[2]) << 32);
                 const uint64_t gpu_last = static_cast<uint64_t>(args[3]) | (static_cast<uint64_t>(args[4]) << 32);
                 pthread_mutex_unlock(&ipc_mtx_);
                 DrainGpuThread();
                 pthread_mutex_lock(&ipc_mtx_);
+                uint64_t unmapped_bytes = 0ull;
                 if (gpu_last > gpu_first) {
-                    AddGpuMap({gpu_first, 0ull, gpu_last - gpu_first + 1ull, 0u, 0ull}, true);
+                    const uint64_t end = gpu_last + 1ull;
+                    const size_t mc = gpu_map_count_.load(std::memory_order_acquire);
+                    uint64_t cur = gpu_first;
+                    while (cur < end) {
+                        const GpuVaMap* am = FindGpuMapLockFree(cur);
+                        if (am == nullptr) {
+                            uint64_t next_g = end;
+                            for (size_t j = 0; j < mc; ++j) {
+                                const uint64_t gj = gpu_maps_[j].gpu_va;
+                                if (gj > cur && gj < next_g) next_g = gj;
+                            }
+                            cur = next_g;
+                            continue;
+                        }
+                        const GpuVaMap span = MakeGpuTlbEntry(am, cur);
+                        const uint64_t span_end = (span.gpu_va + span.size > cur) ? (span.gpu_va + span.size) : (cur + 0x1000ull);
+                        const uint64_t seg_end = (span_end < end) ? span_end : end;
+                        if (span.cpu_va != 0ull && span.is_implicit == 0u) {
+                            unmapped_bytes += (seg_end - cur);
+                        }
+                        cur = seg_end;
+                    }
+                    AddGpuMap({gpu_first, 0ull, end - gpu_first, 0u, 0ull}, true);
                 }
                 if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, gpu_event_for(args[6]));
-                WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
+                const uint32_t out[2] = {
+                    static_cast<uint32_t>(unmapped_bytes & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(unmapped_bytes >> 32),
+                };
+                WriteTipcResponse(tls, msg_type, 0, 0, out, 2);
                 return kResultSuccess;
             }
             if (tipc_cmd == 214) { // SubCreateGpuOnlyRegion: slot = cmd_buf[11] = args[9]
