@@ -255,14 +255,19 @@ target_link_libraries(mariachii-aco-check PRIVATE mariachii_host_core SPIRV-Tool
 add_test(NAME mariachii_aco_check_unit COMMAND mariachii-aco-check --self-test)
 set_tests_properties(mariachii_aco_check_unit PROPERTIES TIMEOUT 20
     ENVIRONMENT "ACO_DEBUG=validateir,validatera")
-add_executable(mariachii-guest-residency guest_residency_test.cpp "${MARIACHII_ROOT}/memory/guest_memory.cpp")
+set(MARIACHII_GUEST_MEMORY_SOURCES
+    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    "${MARIACHII_ROOT}/memory/guest_memory_fault.cpp"
+)
+
+add_executable(mariachii-guest-residency guest_residency_test.cpp ${MARIACHII_GUEST_MEMORY_SOURCES})
 target_link_libraries(mariachii-guest-residency PRIVATE mariachii_host_core)
 target_compile_options(mariachii-guest-residency PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 add_test(NAME mariachii_guest_residency COMMAND mariachii-guest-residency)
 set_tests_properties(mariachii_guest_residency PROPERTIES TIMEOUT 30)
 add_test(NAME mariachii_guest_reserve_limits COMMAND mariachii-guest-residency --reserve-limits)
 set_tests_properties(mariachii_guest_reserve_limits PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE)
-add_executable(mariachii-residency-tests residency_tests.cpp "${MARIACHII_ROOT}/memory/guest_memory.cpp")
+add_executable(mariachii-residency-tests residency_tests.cpp ${MARIACHII_GUEST_MEMORY_SOURCES})
 target_link_libraries(mariachii-residency-tests PRIVATE mariachii_host_core)
 target_compile_options(mariachii-residency-tests PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 add_test(NAME mariachii_prefetch_residency COMMAND mariachii-residency-tests prefetch)
@@ -323,7 +328,7 @@ set_tests_properties(mariachii_scheduler_tests PROPERTIES TIMEOUT 15)
 add_executable(mariachii-zstd-seek-test
     "${CMAKE_CURRENT_SOURCE_DIR}/zstd_seek_test.cpp"
     "${MARIACHII_ROOT}/loader/nso_loader.cpp"
-    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    ${MARIACHII_GUEST_MEMORY_SOURCES}
 )
 target_compile_definitions(mariachii-zstd-seek-test PRIVATE MARIACHII_HOST_BUILD=1)
 target_compile_options(mariachii-zstd-seek-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter)
@@ -474,7 +479,7 @@ add_library(mariachii_nro_runtime STATIC
     "${MARIACHII_ROOT}/src/live_state_backend.cpp"
     "${MARIACHII_ROOT}/ui/quick_store.cpp"
     "${MARIACHII_ROOT}/ui/save_store.cpp"
-    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    ${MARIACHII_GUEST_MEMORY_SOURCES}
     "${MARIACHII_ROOT}/kernel/microkernel.cpp"
     "${MARIACHII_ROOT}/kernel/guest_pause.cpp"
     ${MARIACHII_IPC_HLE_SOURCES}
@@ -906,7 +911,7 @@ add_executable(mariachii-menu-test
     "${MARIACHII_ROOT}/ui/artwork_catalog.cpp"
     "${MARIACHII_ROOT}/ui/artwork_http.cpp"
     "${MARIACHII_ROOT}/ui/events.cpp"
-    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    ${MARIACHII_GUEST_MEMORY_SOURCES}
     "${MARIACHII_ROOT}/gpu/vk_context.cpp"
     "${MARIACHII_ROOT}/gpu/ubo_ring.cpp")
 target_include_directories(mariachii-menu-test PRIVATE "${STB_INC}" ${LIBPNG_INCLUDE_DIRS})
@@ -1106,7 +1111,7 @@ add_executable(mariachii-loader-compat-test
     "${CMAKE_CURRENT_SOURCE_DIR}/loader_compat_test.cpp"
     "${MARIACHII_ROOT}/loader/nso_loader.cpp"
     "${MARIACHII_ROOT}/loader/multi_nso_loader.cpp"
-    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    ${MARIACHII_GUEST_MEMORY_SOURCES}
 )
 target_compile_definitions(mariachii-loader-compat-test PRIVATE MARIACHII_HOST_BUILD=1)
 target_compile_options(mariachii-loader-compat-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -fno-rtti)
@@ -1116,7 +1121,7 @@ set_tests_properties(mariachii_loader_compat PROPERTIES TIMEOUT 15)
 
 add_executable(mariachii-hle-compat-test
     "${CMAKE_CURRENT_SOURCE_DIR}/hle_compat_test.cpp"
-    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    ${MARIACHII_GUEST_MEMORY_SOURCES}
     "${MARIACHII_ROOT}/kernel/microkernel.cpp"
     "${MARIACHII_ROOT}/kernel/guest_pause.cpp"
     ${MARIACHII_IPC_HLE_SOURCES}
@@ -1158,7 +1163,7 @@ set(MARIACHII_SESSION_SOURCES
     "${MARIACHII_ROOT}/ui/players.cpp"
     "${MARIACHII_ROOT}/ui/save_store.cpp"
     "${MARIACHII_ROOT}/ui/quick_store.cpp"
-    "${MARIACHII_ROOT}/memory/guest_memory.cpp"
+    ${MARIACHII_GUEST_MEMORY_SOURCES}
     "${MARIACHII_ROOT}/kernel/microkernel.cpp"
     "${MARIACHII_ROOT}/kernel/guest_pause.cpp"
     ${MARIACHII_IPC_HLE_SOURCES}
