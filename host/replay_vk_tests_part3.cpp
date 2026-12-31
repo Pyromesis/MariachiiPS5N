@@ -2367,6 +2367,39 @@ void RunVkSelfTestPart3(VkSelfTestCtx& ctx) {
         }
     }
 
+    // Sub-test 14: Cbuf-free Switch 1 Maxwell graphics draws (dr->cbufs == nullptr && dr->is_maxwell_sass).
+    // Regression guard: synchronous ResolveSwitch2Pipeline must propagate is_maxwell_sass even when no
+    // constant buffers are bound, instead of routing SM53 binaries through the SM86 translator.
+    {
+        constexpr uint64_t kMwNoCbVs = 0x4900000ull;
+        constexpr uint64_t kMwNoCbFs = 0x4901000ull;
+        constexpr uint64_t kMwExitAlways = 0xE30000000007000Full;
+        std::memset(fastmem + kMwNoCbVs, 0, 256u);
+        std::memset(fastmem + kMwNoCbFs, 0, 256u);
+        fastmem[kMwNoCbVs + 53u] = 0xF0u; // VS position export mask
+        std::memcpy(fastmem + kMwNoCbVs + 80u + 8u, &kMwExitAlways, 8u);
+        fastmem[kMwNoCbFs + 72u] = 0x0Fu; // FS color output 0 mask
+        std::memcpy(fastmem + kMwNoCbFs + 80u + 8u, &kMwExitAlways, 8u);
+
+        gpu::DrawResources dr_nocb{};
+        std::memset(static_cast<void*>(&dr_nocb), 0, sizeof(dr_nocb));
+        dr_nocb.cbufs = nullptr;
+        dr_nocb.is_maxwell_sass = true;
+        dr_nocb.tex_cb_slot = 2u;
+
+        const VkFormat att_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        const uint32_t mw_pid = rec.ResolveSwitch2Pipeline(
+            fastmem, kMwNoCbVs, kMwNoCbFs, translate_va, nullptr,
+            nullptr, nullptr, 4u, 0u, false, &dr_nocb,
+            1u, att_fmt, &att_fmt, VK_FORMAT_UNDEFINED, false, nullptr, 1u, false);
+        if (mw_pid == 0u) {
+            std::fprintf(stderr, "vk-self-test FAIL: cbuf-free Maxwell graphics draw failed to compile (pid=0)\n");
+            ++errs;
+        } else {
+            std::printf("vk-self-test: cbuf-free Maxwell graphics ResolveSwitch2Pipeline PASS (pid=%u)\n", mw_pid);
+        }
+    }
+
 }
 
 } // namespace mariachii::replay_detail
