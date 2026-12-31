@@ -61,6 +61,8 @@ set(MARIACHII_NATIVE_SOURCES
     "${MARIACHII_ROOT}/shader/native/link.cpp"
     "${MARIACHII_ROOT}/shader/native/matrix.cpp"
     "${MARIACHII_ROOT}/shader/native/maxwell.cpp"
+    "${MARIACHII_ROOT}/shader/native/maxwell_mem.cpp"
+    "${MARIACHII_ROOT}/shader/native/maxwell_alu.cpp"
     "${MARIACHII_ROOT}/shader/native/memory.cpp"
     "${MARIACHII_ROOT}/shader/native/mesh.cpp"
     "${MARIACHII_ROOT}/shader/native/module.cpp"

@@ -95,6 +95,8 @@ set(MARIACHII_NATIVE_SOURCES
     shader/native/link.cpp
     shader/native/matrix.cpp
     shader/native/maxwell.cpp
+    shader/native/maxwell_mem.cpp
+    shader/native/maxwell_alu.cpp
     shader/native/memory.cpp
     shader/native/mesh.cpp
     shader/native/module.cpp
