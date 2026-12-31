@@ -1728,6 +1728,16 @@ private:
     static void PrepareVertices(uint32_t begin, uint32_t end, uint32_t wid, void* user);
     static void* RenderThreadEntry(void* arg);
     void SealFrame(GpuWorkItem&& request);
+    struct SealedFrameMetricsExtra;
+    struct SealedFrameMetricsCtx;
+    void DetectSealedSceneResolution(uint64_t pres_num, uint64_t present_rt_va,
+                                     uint32_t shown_w, uint32_t shown_h,
+                                     uint32_t& scene_res_w, uint32_t& scene_res_h) const;
+    void FinalizeSealedFrameMetrics(const SealedFrameMetricsCtx& ctx,
+                                    const SealedFrameMetricsExtra& extra);
+    void UpdateSealedFrameTransition(uint32_t cur_pres_gen, uint64_t pres_num,
+                                     size_t n_passes, size_t n_draws, size_t n_computes,
+                                     bool& reset_static_vb_on_next_draw);
     void RenderSealedFrame();
     void CompletePresent();
     bool ScheduleGeometry();

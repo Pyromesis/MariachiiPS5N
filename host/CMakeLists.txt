@@ -502,6 +502,7 @@ add_library(mariachii_nro_runtime STATIC
     "${MARIACHII_ROOT}/kernel/software_keyboard.cpp"
     "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
+    "${MARIACHII_ROOT}/kernel/ipc_hle_gpu_render.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
     $<TARGET_OBJECTS:mariachii_host_renderer>
 )
@@ -1144,6 +1145,7 @@ add_executable(mariachii-hle-compat-test
     "${MARIACHII_ROOT}/kernel/software_keyboard.cpp"
     "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
+    "${MARIACHII_ROOT}/kernel/ipc_hle_gpu_render.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
     $<TARGET_OBJECTS:mariachii_host_renderer>
 )
@@ -1186,6 +1188,7 @@ set(MARIACHII_SESSION_SOURCES
     "${MARIACHII_ROOT}/kernel/software_keyboard.cpp"
     "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
+    "${MARIACHII_ROOT}/kernel/ipc_hle_gpu_render.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
 )
 add_executable(mariachii-live-state-test

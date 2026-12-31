@@ -158,6 +158,7 @@ add_executable(mariachii-ps5
     kernel/ipc_pad.cpp
     kernel/software_keyboard.cpp
     kernel/ipc_hle_gpu.cpp
+    kernel/ipc_hle_gpu_render.cpp
     kernel/vertex_preflight.cpp
     kernel/microkernel.cpp
     kernel/microkernel_sync.cpp
