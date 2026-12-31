@@ -460,7 +460,7 @@ void MenuPainter::MemoryCard() {
     if (end > 347) Credits(104, 1011, end - 104);
 }
 
-void MenuPainter::DownloadPanel(bool clearing) {
+void MenuPainter::DownloadPanel(bool clearing, bool shader) {
     const float w = 1140, h = clearing ? 440 : 766, left = 960 - w / 2, top = 540 - h / 2;
     if (!clearing) {
         r.DrawGradientRect(0, 0, 1920, 1080, 0, base, Blend(paper, primary, .11f), 2);
@@ -474,10 +474,11 @@ void MenuPainter::DownloadPanel(bool clearing) {
         Text(960, top + y, line, 28, ink, false, Center, w - 118);
     };
     if (clearing) {
-        Icon(Grid, x + 24, top + 78, 46, accent);
-        Text(x + 72, top + 78, words.clear_art, 39, ink, true, Left, w - 213);
-        paragraph(170, words.clear_details);
-        paragraph(226, c.offline ? words.privacy : c.download_artwork ? words.clear_resume : words.online_required);
+        Icon(shader ? Sparkle : Grid, x + 24, top + 78, 46, accent);
+        Text(x + 72, top + 78, shader ? words.clear_shader : words.clear_art, 39, ink, true, Left, w - 213);
+        paragraph(170, shader ? words.clear_shader_details : words.clear_details);
+        paragraph(226, shader ? words.clear_shader_resume
+                              : c.offline ? words.privacy : c.download_artwork ? words.clear_resume : words.online_required);
     } else {
         Icon(Hat, x + 36, top + 84, 85, white);
         Text(x + 94, top + 84, kAppName, 43, ink, true, Left, 258);
@@ -503,7 +504,8 @@ void MenuPainter::DownloadPanel(bool clearing) {
         r.DrawIcon(key, start + 56, y, 38, fg);
         Text(start + 265, y, name, 25, fg, true, Center, 352);
     };
-    action(x, !clearing, clearing ? UiIcon::Triangle : UiIcon::Cross, clearing ? words.clear_art : words.proceed);
+    action(x, !clearing, clearing ? UiIcon::Triangle : UiIcon::Cross,
+           clearing ? (shader ? words.clear_shader : words.clear_art) : words.proceed);
     action(x + 518, clearing, UiIcon::Circle, clearing ? words.cancel : words.offline);
 }
 

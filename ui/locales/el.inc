@@ -353,6 +353,11 @@ LABEL(clear_details, "Να διαγραφούν οι τίτλοι και οι ε
 LABEL(clear_resume, "Τα παιχνίδια και οι αποθηκεύσεις παραμένουν. Η λήψη συνεχίζεται όταν ανοίξεις την αρχική οθόνη.")
 LABEL(art_cleared, "Η προσωρινή μνήμη εικόνων καθαρίστηκε")
 LABEL(art_clear_failed, "Δεν ήταν δυνατή η διαγραφή ορισμένων αρχείων")
+LABEL(clear_shader, "Εκκαθάριση shaders")
+LABEL(clear_shader_details, "Να διαγραφούν τα αποθηκευμένα shader και pipelines για όλους;")
+LABEL(clear_shader_resume, "Τα παιχνίδια και οι αποθηκεύσεις μένουν. Τα shaders μεταγλωττίζονται ξανά όταν χρειαστεί.")
+LABEL(shader_cleared, "Η προσωρινή μνήμη shaders καθαρίστηκε")
+LABEL(shader_clear_failed, "Δεν ήταν δυνατή η διαγραφή ορισμένων αρχείων shader")
 
 LABEL(gen_mode, "Δημιουργία καρέ")
 LABEL(gen_target, "Επιθυμητός ρυθμός καρέ")

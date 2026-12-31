@@ -12,7 +12,8 @@ namespace mariachii::ui {
 // cross the thread boundary. The menu joins before it can launch a game.
 class MenuJobs {
 public:
-    enum class Action { None, Inspect, Backup, Restore, Recycle, Export, Image, Card, Automatic, ClearArtwork };
+    enum class Action { None, Inspect, Backup, Restore, Recycle, Export, Image, Card, Automatic, ClearArtwork,
+                        ClearShaderCache };
     struct Work {
         Action action = Action::None;
         std::string profile, directory, input, archive;

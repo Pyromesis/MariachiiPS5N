@@ -273,7 +273,7 @@ int Menu::RowCount() const {
         case Page::Overlay: return 6;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
-        case Page::Display: return 11;
+        case Page::Display: return 12;
         case Page::Controls: return 6;
         case Page::Sort: return 4;
         case Page::Decision: return 2;
@@ -473,6 +473,8 @@ MenuAction Menu::Confirm() {
         Notify(Lsfg4Label(true));
     } else if (page_ == Page::Display && row_ == 10) {
         GoTo(Page::ClearArtwork);
+    } else if (page_ == Page::Display && row_ == 11) {
+        GoTo(Page::ClearShaderCache);
     } else if (page_ == Page::About || page_ == Page::Licenses) Back();
     else ChangeOption(1);
     return MenuAction::None;
@@ -732,9 +734,13 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
         return MenuAction::None;
     }
     if (Busy()) {
-        if (jobs_.Current() == MenuJobs::Action::ClearArtwork) {
+        const auto clearing = jobs_.Current();
+        if (clearing == MenuJobs::Action::ClearArtwork || clearing == MenuJobs::Action::ClearShaderCache) {
             MenuJobs::Reply reply;
             if (!jobs_.Poll(reply)) return MenuAction::None;
+            if (clearing == MenuJobs::Action::ClearShaderCache)
+                return reply.result == SaveStore::Result::Ok ? MenuAction::ShaderCacheCleared
+                                                             : MenuAction::ShaderCacheClearFailed;
             return reply.result == SaveStore::Result::Ok ? MenuAction::ArtCleared : MenuAction::ArtClearFailed;
         }
         CompleteJob();
@@ -751,6 +757,11 @@ MenuAction Menu::HandleInput(const MenuInput& in, float now) {
     if (page_ == Page::ClearArtwork) {
         if (in.Tap(1)) GoTo(Page::Display, 10);
         else if (in.Tap(3)) return MenuAction::ClearArtwork;
+        return MenuAction::None;
+    }
+    if (page_ == Page::ClearShaderCache) {
+        if (in.Tap(1)) GoTo(Page::Display, 11);
+        else if (in.Tap(3)) return MenuAction::ClearShaderCache;
         return MenuAction::None;
     }
     if (page_ == Page::Art) {
@@ -1106,6 +1117,11 @@ void Menu::BeginArtworkClear(ArtworkService& artwork) {
     artwork_progress_ = {};
     StartJob(MenuJobs::Action::ClearArtwork);
     artwork_paused_ = Busy();
+}
+
+void Menu::BeginShaderCacheClear() {
+    if (page_ != Page::ClearShaderCache || Busy()) return;
+    StartJob(MenuJobs::Action::ClearShaderCache);
 }
 
 void Menu::UpdateDownloads(UiRenderer& ren, ArtworkService& artwork) {

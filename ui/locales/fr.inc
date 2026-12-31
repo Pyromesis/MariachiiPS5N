@@ -353,6 +353,11 @@ LABEL(clear_details, "Effacer les titres et images téléchargés pour tous les 
 LABEL(clear_resume, "Vos jeux et sauvegardes restent. Les téléchargements reprendront au prochain accueil.")
 LABEL(art_cleared, "Cache des images vidé")
 LABEL(art_clear_failed, "Certains fichiers n’ont pas pu être effacés")
+LABEL(clear_shader, "Vider le cache de shaders")
+LABEL(clear_shader_details, "Effacer les shaders et pipelines stockés pour tous les joueurs?")
+LABEL(clear_shader_resume, "Les jeux et sauvegardes restent. Les shaders seront recompilés au besoin.")
+LABEL(shader_cleared, "Cache de shaders vidé")
+LABEL(shader_clear_failed, "Certains shaders n’ont pas pu être effacés")
 
 LABEL(gen_mode, "Génération d’images")
 LABEL(gen_target, "Fréquence d’images cible")

@@ -29,7 +29,8 @@ struct MenuInput {
     int Y() const { return !!(directions & PadMap::masks[13]) - !!(directions & PadMap::masks[12]); }
 };
 
-enum class MenuAction { None, Play, Refresh, PlayerChanged, RetryArt, ClearArtwork, ArtCleared, ArtClearFailed };
+enum class MenuAction { None, Play, Refresh, PlayerChanged, RetryArt, ClearArtwork, ArtCleared, ArtClearFailed,
+                        ClearShaderCache, ShaderCacheCleared, ShaderCacheClearFailed };
 enum class ShelfKind { All, Recent, Most, Never, Genre, Custom };
 enum class TextPurpose { Shelf, RenameShelf, Player, Backup };
 enum class Page {
@@ -45,6 +46,7 @@ enum class Page {
     Display,
     FrameGenSetup,
     ClearArtwork,
+    ClearShaderCache,
     Controls,
     Profile,
     Language,
@@ -133,6 +135,7 @@ public:
     void UpdateEvents(UiRenderer& renderer);
     void UpdateDownloads(UiRenderer& renderer, ArtworkService& artwork);
     void BeginArtworkClear(ArtworkService& artwork);
+    void BeginShaderCacheClear();
     unsigned AvatarTabs() const { return kPermanentGroups + unsigned(cfg_.christmas_gift && christmas_ready_); }
     unsigned AvatarCandidate() const { return candidate_; }
     void RefreshLsfg4Status();

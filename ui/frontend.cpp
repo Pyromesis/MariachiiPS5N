@@ -715,6 +715,12 @@ LaunchSelection MariachiiFrontend::Run(gpu::VkContext* vk, UiRenderer* ren, Mari
             artwork.Stop();
         } else if (action == MenuAction::ClearArtwork) {
             menu.BeginArtworkClear(artwork);
+        } else if (action == MenuAction::ClearShaderCache) {
+            menu.BeginShaderCacheClear();
+        } else if (action == MenuAction::ShaderCacheCleared) {
+            menu.Notify(Words(cfg.interface_language).shader_cleared);
+        } else if (action == MenuAction::ShaderCacheClearFailed) {
+            menu.Notify(Words(cfg.interface_language).shader_clear_failed);
         } else if (action == MenuAction::Refresh || action == MenuAction::PlayerChanged ||
                    action == MenuAction::ArtCleared || action == MenuAction::ArtClearFailed) {
             artwork.Stop();

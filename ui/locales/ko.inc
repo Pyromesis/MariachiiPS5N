@@ -353,6 +353,11 @@ LABEL(clear_details, "모든 플레이어의 다운로드한 이름과 이미지
 LABEL(clear_resume, "게임과 저장 데이터는 유지됩니다. 홈을 다시 열면 다운로드가 재개됩니다.")
 LABEL(art_cleared, "이미지 캐시를 지웠습니다")
 LABEL(art_clear_failed, "일부 파일을 지우지 못했습니다")
+LABEL(clear_shader, "셰이더 캐시 지우기")
+LABEL(clear_shader_details, "저장된 셰이더 및 파이프라인 파일을 모든 플레이어에서 지울까요?")
+LABEL(clear_shader_resume, "게임과 저장 데이터는 유지됩니다. 셰이더는 필요할 때 다시 컴파일됩니다.")
+LABEL(shader_cleared, "셰이더 캐시를 지웠습니다")
+LABEL(shader_clear_failed, "일부 셰이더 파일을 지우지 못했습니다")
 
 LABEL(gen_mode, "프레임 생성")
 LABEL(gen_target, "목표 프레임 속도")

@@ -49,9 +49,10 @@ void TestDownloads(Surface& surface, ui::UiRenderer& ren) {
         frame(std::string("downloads_") + kInterfaceLanguages[i].tag);
         const auto& w = Words(i);
         for (auto text : {w.home_gets, w.provider_data, w.image_privacy, w.share_cache, w.privacy,
-                          w.clear_details, w.clear_resume})
+                          w.clear_details, w.clear_resume, w.clear_shader_details, w.clear_shader_resume})
             Require(ren.HasGlyphs(text) && ren.MeasureText(text, 16) < 1022, "complete disclosure text");
-        Require(ren.MeasureText(w.clear_art, 16, true) <= 352 && ren.MeasureText(w.clear_details, 16) <= 870,
+        Require(ren.MeasureText(w.clear_art, 16, true) <= 352 && ren.MeasureText(w.clear_details, 16) <= 870 &&
+                ren.MeasureText(w.clear_shader, 16, true) <= 352 && ren.MeasureText(w.clear_shader_details, 16) <= 870,
                 "cache action and hint fit");
         press(5);
     }
@@ -75,7 +76,7 @@ void TestDownloads(Surface& surface, ui::UiRenderer& ren) {
     Require(art.calls == 1 && worker.Busy() && !packs.calls, "automatic artwork starts using stored preferences");
 
     // Clearing has its own confirmation and only touches managed files.
-    for (int key : {9, 13, 13, 13, 0, 12, 0}) press(key);
+    for (int key : {9, 13, 13, 13, 0, 12, 12, 0}) press(key);
     Require(menu.Current() == Page::ClearArtwork && press(0) == MenuAction::None, "a repeated confirm cannot clear");
     frame("cache_confirm");
     press(1);
@@ -111,6 +112,30 @@ void TestDownloads(Surface& surface, ui::UiRenderer& ren) {
     menu.Reload();
     menu.UpdateDownloads(ren, worker);
     Require(!worker.Busy() && cfg.download_artwork && art.calls == 1, "clear never immediately refills");
+    for (auto dir : {"spirv_cache", "mesa_cache", "mesa_cache_v2"}) {
+        fs::create_directories(base / dir);
+        std::ofstream(base / dir / "cached.bin") << "old shader data";
+    }
+    std::ofstream(base / "keep.txt") << "keep";
+    for (int key : {9, 13, 13, 13, 0, 12, 0}) press(key);
+    Require(menu.Current() == Page::ClearShaderCache && press(0) == MenuAction::None,
+            "shader cache confirmation ignores repeated confirm");
+    frame("shader_cache_confirm");
+    press(1);
+    Require(menu.Current() == Page::Display, "back leaves the shader cache untouched");
+    press(0);
+    Require(press(3) == MenuAction::ClearShaderCache, "confirm shader cache removal");
+    menu.BeginShaderCacheClear();
+    Require(menu.Busy(), "shader cache clear worker started");
+    MenuAction shader_result = MenuAction::None;
+    for (unsigned n = 0; n < 2000 && shader_result == MenuAction::None; ++n) {
+        shader_result = press(-1);
+        std::this_thread::sleep_for(1ms);
+    }
+    Require(shader_result == MenuAction::ShaderCacheCleared && !menu.Busy(), "shader cache clear completed");
+    for (auto dir : {"spirv_cache", "mesa_cache", "mesa_cache_v2"})
+        Require(!fs::exists(base / dir / "cached.bin"), dir);
+    Require(fs::exists(base / "keep.txt") && fs::exists(base / "save/catalog.idx"), "shader clear preserves saves");
     menu.ReleaseImages(ren);
     fs::create_symlink(base / "save/catalog.idx", cache / "catalog.idx");
     fs::create_directory_symlink(base / "save", base / "linked");

@@ -353,6 +353,11 @@ LABEL(clear_details, "ลบชื่อเกมและรูปภาพท�
 LABEL(clear_resume, "เกมและข้อมูลบันทึกจะยังอยู่ การดาวน์โหลดจะเริ่มอีกครั้งเมื่อเปิดหน้าหลัก")
 LABEL(art_cleared, "ล้างแคชรูปภาพแล้ว")
 LABEL(art_clear_failed, "ลบบางไฟล์ไม่ได้")
+LABEL(clear_shader, "ล้างแคชเชดเดอร์")
+LABEL(clear_shader_details, "ลบไฟล์เชดเดอร์และไปป์ไลน์ที่บันทึกไว้ของผู้เล่นทุกคนหรือไม่")
+LABEL(clear_shader_resume, "เกมและข้อมูลบันทึกจะยังอยู่ เชดเดอร์จะคอมไพล์ใหม่เมื่อจำเป็น")
+LABEL(shader_cleared, "ล้างแคชเชดเดอร์แล้ว")
+LABEL(shader_clear_failed, "ลบไฟล์เชดเดอร์บางไฟล์ไม่ได้")
 
 LABEL(gen_mode, "การสร้างเฟรม")
 LABEL(gen_target, "อัตราเฟรมเป้าหมาย")

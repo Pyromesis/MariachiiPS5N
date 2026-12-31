@@ -353,6 +353,11 @@ LABEL(clear_details, "Gedownloade namen en afbeeldingen voor alle spelers wissen
 LABEL(clear_resume, "Je spellen en voortgang blijven bewaard. Downloads hervatten zodra Start weer opent.")
 LABEL(art_cleared, "Afbeeldingscache gewist")
 LABEL(art_clear_failed, "Sommige cachebestanden konden niet worden gewist")
+LABEL(clear_shader, "Shadercache wissen")
+LABEL(clear_shader_details, "Opgeslagen shader- en pipelinebestanden voor alle spelers wissen?")
+LABEL(clear_shader_resume, "Spellen en voortgang blijven bewaard. Shaders worden opnieuw gecompileerd.")
+LABEL(shader_cleared, "Shadercache gewist")
+LABEL(shader_clear_failed, "Sommige shaderbestanden konden niet worden gewist")
 
 LABEL(gen_mode, "Framegeneratie")
 LABEL(gen_target, "Gewenste beeldsnelheid")

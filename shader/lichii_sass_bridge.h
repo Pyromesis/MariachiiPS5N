@@ -325,6 +325,8 @@ void PreloadSpirvDiskCache();
 using ComputePrewarm = std::function<bool(const Switch2SpirvOutput&)>;
 void PrewarmSpirvDiskCache(uint64_t program_id, const ComputePrewarm& compile = {});
 void FlushSpirvDiskCache();
+// Removes the persistent SPIR-V cache and resets its in-memory index.
+void ClearSpirvDiskCache();
 // Releases per-stage in-RAM SPIR-V caches across scene transitions (disk cache retains entries).
 void ClearStageRamCache();
 

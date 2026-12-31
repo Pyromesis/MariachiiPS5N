@@ -353,6 +353,11 @@ LABEL(clear_details, "¿Borrar los títulos e imágenes descargados de todos los
 LABEL(clear_resume, "Se conservan juegos y partidas. Las descargas se reanudan al volver a Inicio.")
 LABEL(art_cleared, "Caché de imágenes vaciada")
 LABEL(art_clear_failed, "No se pudieron borrar algunos archivos")
+LABEL(clear_shader, "Vaciar caché de shaders")
+LABEL(clear_shader_details, "¿Borrar los shaders y pipelines guardados de todos los jugadores?")
+LABEL(clear_shader_resume, "Se conservan juegos y partidas. Los shaders se compilan de nuevo al jugar.")
+LABEL(shader_cleared, "Caché de shaders vaciada")
+LABEL(shader_clear_failed, "No se pudieron borrar algunos archivos")
 
 LABEL(gen_mode, "Generación de fotogramas")
 LABEL(gen_target, "Objetivo de FPS")

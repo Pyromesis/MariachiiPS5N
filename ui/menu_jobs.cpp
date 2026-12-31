@@ -3,6 +3,7 @@
 
 #include "ui/menu_jobs.h"
 #include "ui/artwork.h"
+#include "ui/library.h"
 #include "ui/memories.h"
 #include "loader/nup_archive.h"
 
@@ -51,6 +52,11 @@ void MenuJobs::Run() {
     using Result = SaveStore::Result;
     if (work_.action == Action::ClearArtwork) {
         reply_.result = ArtworkService::ClearCache(work_.directory) ? Result::Ok : Result::IoError;
+        return;
+    }
+    if (work_.action == Action::ClearShaderCache) {
+        GameLibrary::ClearShaderCache(work_.directory);
+        reply_.result = Result::Ok;
         return;
     }
     if (work_.action == Action::Image) {

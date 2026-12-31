@@ -353,6 +353,11 @@ LABEL(clear_details, "Apagar títulos e imagens transferidos para todos os jogad
 LABEL(clear_resume, "Os jogos e gravações ficam. As transferências retomam ao voltar ao Início.")
 LABEL(art_cleared, "Cache de imagens limpa")
 LABEL(art_clear_failed, "Não foi possível apagar alguns ficheiros")
+LABEL(clear_shader, "Limpar cache de shaders")
+LABEL(clear_shader_details, "Apagar shaders e pipelines guardados para todos os jogadores?")
+LABEL(clear_shader_resume, "Os jogos e gravações ficam. Os shaders são recompilados quando necessário.")
+LABEL(shader_cleared, "Cache de shaders limpa")
+LABEL(shader_clear_failed, "Não foi possível apagar alguns ficheiros")
 
 LABEL(gen_mode, "Geração de fotogramas")
 LABEL(gen_target, "Taxa de fotogramas alvo")

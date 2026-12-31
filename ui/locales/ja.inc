@@ -353,6 +353,11 @@ LABEL(clear_details, "全員分のダウンロード済みのゲーム名と画�
 LABEL(clear_resume, "ゲームとセーブデータは残ります。次にホームを開くとダウンロードが再開します。")
 LABEL(art_cleared, "画像キャッシュを消去しました")
 LABEL(art_clear_failed, "一部のファイルを削除できませんでした")
+LABEL(clear_shader, "シェーダーキャッシュを消去")
+LABEL(clear_shader_details, "保存済みのシェーダーとパイプラインのファイルを全員分削除しますか？")
+LABEL(clear_shader_resume, "ゲームとセーブデータは残ります。シェーダーは必要に応じて再コンパイルされます。")
+LABEL(shader_cleared, "シェーダーキャッシュを消去しました")
+LABEL(shader_clear_failed, "一部のシェーダーファイルを削除できませんでした")
 
 LABEL(gen_mode, "フレーム生成")
 LABEL(gen_target, "目標フレームレート")

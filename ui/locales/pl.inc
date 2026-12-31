@@ -353,6 +353,11 @@ LABEL(clear_details, "Usunąć pobrane tytuły i grafiki dla wszystkich graczy?"
 LABEL(clear_resume, "Gry i zapisy pozostaną. Pobieranie wróci po ponownym otwarciu ekranu głównego.")
 LABEL(art_cleared, "Wyczyszczono pamięć grafik")
 LABEL(art_clear_failed, "Nie udało się usunąć części plików")
+LABEL(clear_shader, "Wyczyść pamięć shaderów")
+LABEL(clear_shader_details, "Usunąć zapisane pliki shaderów i potoków dla wszystkich graczy?")
+LABEL(clear_shader_resume, "Gry i zapisy pozostaną. Shadery skompilują się ponownie, gdy będą potrzebne.")
+LABEL(shader_cleared, "Wyczyszczono pamięć shaderów")
+LABEL(shader_clear_failed, "Nie udało się usunąć części plików shaderów")
 
 LABEL(gen_mode, "Generowanie klatek")
 LABEL(gen_target, "Docelowa liczba klatek")

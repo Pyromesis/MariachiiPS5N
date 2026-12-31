@@ -353,6 +353,11 @@ LABEL(clear_details, "Xóa tên và hình ảnh đã tải của mọi người 
 LABEL(clear_resume, "Trò chơi và bản lưu vẫn còn. Tải xuống tiếp tục khi mở lại Trang chủ.")
 LABEL(art_cleared, "Đã xóa bộ nhớ đệm ảnh")
 LABEL(art_clear_failed, "Không thể xóa một số tệp trong bộ nhớ đệm")
+LABEL(clear_shader, "Xóa bộ nhớ đệm shader")
+LABEL(clear_shader_details, "Xóa shader và pipeline đã lưu của mọi người chơi?")
+LABEL(clear_shader_resume, "Trò chơi và bản lưu vẫn còn. Shader được biên dịch lại khi cần.")
+LABEL(shader_cleared, "Đã xóa bộ nhớ đệm shader")
+LABEL(shader_clear_failed, "Không thể xóa một số tệp shader")
 
 LABEL(gen_mode, "Tạo khung hình")
 LABEL(gen_target, "Tốc độ khung hình mục tiêu")

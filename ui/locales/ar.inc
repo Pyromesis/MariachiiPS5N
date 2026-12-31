@@ -353,6 +353,11 @@ LABEL(clear_details, "هل تريد إزالة الأسماء والصور ال�
 LABEL(clear_resume, "ستبقى الألعاب وبيانات الحفظ. تستأنف التنزيلات عند فتح الرئيسية مجددا.")
 LABEL(art_cleared, "تم مسح ذاكرة الصور")
 LABEL(art_clear_failed, "تعذرت إزالة بعض الملفات المؤقتة")
+LABEL(clear_shader, "مسح ذاكرة التظليل")
+LABEL(clear_shader_details, "هل تريد إزالة ملفات التظليل والخطوط المخزنة لكل اللاعبين؟")
+LABEL(clear_shader_resume, "ستبقى الألعاب وبيانات الحفظ. ستتم إعادة تجميع التظليلات عند الحاجة.")
+LABEL(shader_cleared, "تم مسح ذاكرة التظليل")
+LABEL(shader_clear_failed, "تعذرت إزالة بعض ملفات التظليل")
 
 LABEL(gen_mode, "توليد الإطارات")
 LABEL(gen_target, "معدل الإطارات المستهدف")

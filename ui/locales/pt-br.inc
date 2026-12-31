@@ -353,6 +353,11 @@ LABEL(clear_details, "Apagar títulos e imagens baixados para todos os jogadores
 LABEL(clear_resume, "Jogos e dados salvos ficam. Os downloads voltam ao abrir o Início de novo.")
 LABEL(art_cleared, "Cache de imagens limpo")
 LABEL(art_clear_failed, "Não foi possível apagar alguns arquivos")
+LABEL(clear_shader, "Limpar cache de shaders")
+LABEL(clear_shader_details, "Apagar shaders e pipelines salvos para todos os jogadores?")
+LABEL(clear_shader_resume, "Jogos e dados salvos ficam. Shaders são compilados de novo quando preciso.")
+LABEL(shader_cleared, "Cache de shaders limpo")
+LABEL(shader_clear_failed, "Não foi possível apagar alguns arquivos")
 
 LABEL(gen_mode, "Geração de quadros")
 LABEL(gen_target, "Taxa de quadros desejada")

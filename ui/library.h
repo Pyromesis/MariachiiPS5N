@@ -92,8 +92,8 @@ public:
                                const std::string& root = "/data/mariachii");
     static std::vector<uint8_t> ReadArtwork(const std::string& archive, const loader::DisplayImage& image,
                                             const std::string& local_file);
-    static CacheStats QueryCacheStats();
-    static uint32_t ClearShaderCache();
+    static CacheStats QueryCacheStats(const std::string& root = "/data/mariachii");
+    static uint32_t ClearShaderCache(const std::string& root = "/data/mariachii");
     static uint32_t ClearRomFsCaches();
     bool Migrate(MariachiiConfig& cfg) const;
     static std::string FormatBytes(uint64_t bytes);

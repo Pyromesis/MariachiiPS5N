@@ -40,6 +40,7 @@
 #include "kernel/deadline_sched.h"
 #include "platform/hot_config.h"
 #include "shader/spirv_prewarm.h"
+#include <dirent.h>
 #include <pthread.h>
 #include <zstd.h>
 extern "C" int scePthreadSetprio(pthread_t, int);
@@ -3178,6 +3179,54 @@ public:
         EnsureLoadedLocked();
     }
 
+    // Drops every indexed record and staged write, then removes the on-disk cache files.
+    // The next lookup or store lazily recreates empty files.
+    void Clear() {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (warm_) {
+            warm_->Stop();
+            if (warm_running_) {
+                pthread_join(warm_thread_, nullptr);
+                warm_running_ = false;
+            }
+            warm_.reset();
+        }
+        if (rw_fd_ >= 0) {
+            (void)::close(rw_fd_);
+            rw_fd_ = -1;
+        }
+        if (idx_fd_ >= 0) {
+            (void)::close(idx_fd_);
+            idx_fd_ = -1;
+        }
+        gfx_idx_.clear();
+        comp_idx_.clear();
+        mesh_idx_.clear();
+        comp_ram_.clear();
+        pending_index_.clear();
+        pending_.Clear();
+        loaded_ = false;
+        write_end_ = 0;
+        idx_end_ = 0;
+        overflow_ = 0;
+        comp_ram_count_ = 0;
+        comp_ram_bytes_ = 0;
+        hits_ = 0;
+        misses_ = 0;
+        (void)::unlink(kCachePath);
+        (void)::unlink(kIndexPath);
+        if (DIR* d = ::opendir("/data/mariachii/spirv_cache")) {
+            while (struct dirent* e = ::readdir(d)) {
+                const std::string name = e->d_name;
+                if (name.rfind("reads_", 0) == 0 && name.ends_with(".idx")) {
+                    (void)::unlink(("/data/mariachii/spirv_cache/" + name).c_str());
+                }
+            }
+            ::closedir(d);
+        }
+        platform::Log("spirv_cache: cleared disk cache and in-memory index");
+    }
+
     void StartWarmup(uint64_t program_id, const ComputePrewarm& compile) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!program_id || warm_ || !HOT_PARAM(spirv_prewarm)) return;
@@ -3982,6 +4031,13 @@ void FlushSpirvDiskCache() {
 void PreloadSpirvDiskCache() {
 #ifndef MARIACHII_HOST_BUILD
     SpirvDiskCache::Instance().Preload();
+#endif
+}
+
+void ClearSpirvDiskCache() {
+#ifndef MARIACHII_HOST_BUILD
+    SpirvDiskCache::Instance().Clear();
+    StageRamCache::Instance().Clear();
 #endif
 }
 

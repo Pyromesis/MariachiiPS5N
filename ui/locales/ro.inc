@@ -353,6 +353,11 @@ LABEL(clear_details, "Ștergi numele și imaginile descărcate pentru toți juc�
 LABEL(clear_resume, "Jocurile și salvările rămân. Descărcările se reiau la redeschiderea ecranului principal.")
 LABEL(art_cleared, "Memoria cache a imaginilor a fost golită")
 LABEL(art_clear_failed, "Unele fișiere din cache nu au putut fi șterse")
+LABEL(clear_shader, "Golește cache-ul shaderelor")
+LABEL(clear_shader_details, "Ștergi shaderele și pipeline-urile salvate pentru toți jucătorii?")
+LABEL(clear_shader_resume, "Jocurile și salvările rămân. Shaderele se recompilează la nevoie.")
+LABEL(shader_cleared, "Cache-ul shaderelor a fost golit")
+LABEL(shader_clear_failed, "Unele fișiere shader nu au putut fi șterse")
 
 LABEL(gen_mode, "Generare de cadre")
 LABEL(gen_target, "Frecvența dorită a cadrelor")

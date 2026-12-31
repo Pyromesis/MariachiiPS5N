@@ -353,6 +353,11 @@ LABEL(clear_details, "Rimuovere titoli e immagini scaricati per tutti i giocator
 LABEL(clear_resume, "Giochi e salvataggi restano. I download riprendono al prossimo avvio della Home.")
 LABEL(art_cleared, "Cache immagini svuotata")
 LABEL(art_clear_failed, "Impossibile rimuovere alcuni file")
+LABEL(clear_shader, "Svuota cache shader")
+LABEL(clear_shader_details, "Rimuovere shader e pipeline salvati per tutti i giocatori?")
+LABEL(clear_shader_resume, "Giochi e salvataggi restano. Gli shader si ricompilano al bisogno.")
+LABEL(shader_cleared, "Cache shader svuotata")
+LABEL(shader_clear_failed, "Impossibile rimuovere alcuni file shader")
 
 LABEL(gen_mode, "Generazione fotogrammi")
 LABEL(gen_target, "Frequenza fotogrammi desiderata")

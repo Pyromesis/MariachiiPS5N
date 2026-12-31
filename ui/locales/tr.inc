@@ -353,6 +353,11 @@ LABEL(clear_details, "İndirilen adlar ve görseller tüm oyuncular için silins
 LABEL(clear_resume, "Oyunlar ve kayıtlar kalır. Ana ekran tekrar açıldığında indirme sürer.")
 LABEL(art_cleared, "Görsel önbelleği temizlendi")
 LABEL(art_clear_failed, "Bazı dosyalar silinemedi")
+LABEL(clear_shader, "Shader önbelleğini temizle")
+LABEL(clear_shader_details, "Kayıtlı shader ve işlem hattı dosyaları herkes için silinsin mi?")
+LABEL(clear_shader_resume, "Oyunlar ve kayıtlar kalır. Shader'lar gerektiğinde yeniden derlenir.")
+LABEL(shader_cleared, "Shader önbelleği temizlendi")
+LABEL(shader_clear_failed, "Bazı shader dosyaları silinemedi")
 
 LABEL(gen_mode, "Kare oluşturma")
 LABEL(gen_target, "Hedef kare hızı")

@@ -279,7 +279,7 @@ void Menu::StartJob(Action action, const std::string& text) {
     }
     work.profile = cfg_.ProfileRoot();
     work.mounts = mounts_;
-    work.directory = cfg_.data_root + "/artwork";
+    work.directory = action == Action::ClearShaderCache ? cfg_.data_root : cfg_.data_root + "/artwork";
     work.download = cfg_.CanDownloadArt() && !artwork_paused_;
     work.snapshot = restore_;
     if (!jobs_.Start(std::move(work))) Notify(Words(cfg_.interface_language).storage_error);

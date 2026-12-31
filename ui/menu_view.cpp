@@ -315,7 +315,7 @@ private:
     void RewardPanel();
     void MemoryCard();
     void BusyPanel();
-    void DownloadPanel(bool clearing);
+    void DownloadPanel(bool clearing, bool shader = false);
     void MorePanels();
     void Scroller(float x, float y, float h, int first, int amount, int count);
     void Toast();
@@ -1018,6 +1018,7 @@ void MenuPainter::SettingsPanel() {
         row(8, words.download, Sparkle, "", c.download_artwork && !c.offline);
         row(9, words.offline, Muted, "", c.offline);
         row(10, words.clear_art, Grid);
+        row(11, words.clear_shader, Sparkle);
         Scroller(x + w - 24, y + 123, visible * 79 - 11, first, visible, m.RowCount());
     } else if (m.page_ == Page::Controls) {
         row(0, words.explore, Pad, ModelName(m.view_.model));
@@ -1570,7 +1571,8 @@ void MenuPainter::Draw() {
             r.BlurBackdrop();
             r.DrawRect(0, 0, 1920, 1080, 0, H(0x0b1b34, dark ? .57f : .25f));
             const auto mark = r.Mark();
-            if (m.page_ == Page::ClearArtwork) DownloadPanel(true);
+            if (m.page_ == Page::ClearArtwork) DownloadPanel(true, false);
+            else if (m.page_ == Page::ClearShaderCache) DownloadPanel(true, true);
             else if (m.LanguagePicker()) LanguagePanel();
             else if (m.page_ == Page::Profile) ProfilePanel();
             else if (m.page_ == Page::Search || m.page_ == Page::Rename || m.page_ == Page::NewName) KeyboardPanel();
@@ -1601,7 +1603,8 @@ void Menu::Draw(UiRenderer& renderer, float now) {
             renderer.PrepareTitles(library_, cfg_.interface_language, LanguagePicker(), cfg_.game_language);
             font_dirty_ = false;
         }
-        if (jobs_.Current() != MenuJobs::Action::ClearArtwork) VisibleImages(renderer);
+        if (jobs_.Current() != MenuJobs::Action::ClearArtwork &&
+            jobs_.Current() != MenuJobs::Action::ClearShaderCache) VisibleImages(renderer);
     }
     MenuPainter(*this, renderer).Draw();
 }

@@ -10,6 +10,7 @@
 #include "loader/nro_loader.h"
 #include "loader/nup_archive.h"
 #include "platform/ps5/log.h"
+#include "shader/lichii_sass_bridge.h"
 
 #include <algorithm>
 #include <cctype>
@@ -687,15 +688,17 @@ void GameLibrary::ResolveCoverForSelection(const std::string& exefs_or_nup, cons
     ResolveCoverInternal(folder, id_key, program_id, matched_nup, nullptr, out_path, out_bytes);
 }
 
-CacheStats GameLibrary::QueryCacheStats() {
+CacheStats GameLibrary::QueryCacheStats(const std::string& root) {
     CacheStats s{};
-    AccumDirStats("/data/mariachii/mesa_cache", s.shader_cache_files, s.shader_cache_bytes);
-    if (DIR* d = ::opendir("/data/mariachii")) {
+    for (const char* dir : {"/spirv_cache", "/mesa_cache", "/mesa_cache_v2"}) {
+        AccumDirStats((root + dir).c_str(), s.shader_cache_files, s.shader_cache_bytes);
+    }
+    if (DIR* d = ::opendir(root.c_str())) {
         while (struct dirent* e = ::readdir(d)) {
             std::string n = e->d_name;
             if (n.rfind("romfs_cache", 0) == 0 && n.ends_with(".idx")) {
                 uint64_t sz = 0;
-                if (FileExists("/data/mariachii/" + n, &sz)) {
+                if (FileExists(root + "/" + n, &sz)) {
                     ++s.romfs_index_files;
                     s.romfs_index_bytes += sz;
                 }
@@ -703,7 +706,7 @@ CacheStats GameLibrary::QueryCacheStats() {
         }
         ::closedir(d);
     }
-    if (DIR* sd = ::opendir("/data/mariachii/save")) {
+    if (DIR* sd = ::opendir((root + "/save").c_str())) {
         while (struct dirent* e = ::readdir(sd)) {
             if (e->d_name[0] != '.') ++s.save_dirs;
         }
@@ -712,8 +715,12 @@ CacheStats GameLibrary::QueryCacheStats() {
     return s;
 }
 
-uint32_t GameLibrary::ClearShaderCache() {
-    const uint32_t n = RemoveFilesInDir("/data/mariachii/mesa_cache", nullptr, nullptr);
+uint32_t GameLibrary::ClearShaderCache(const std::string& root) {
+    if (root == "/data/mariachii") shader::ClearSpirvDiskCache();
+    uint32_t n = 0;
+    for (const char* dir : {"/spirv_cache", "/mesa_cache", "/mesa_cache_v2"}) {
+        n += RemoveFilesInDir((root + dir).c_str(), nullptr, nullptr);
+    }
     platform::Log("ui_lib: cleared shader cache (%u files)", n);
     return n;
 }

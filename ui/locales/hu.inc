@@ -353,6 +353,11 @@ LABEL(clear_details, "Törlöd a letöltött neveket és képeket minden játék
 LABEL(clear_resume, "A játékok és mentések megmaradnak. A letöltés a kezdőlap újbóli megnyitásakor folytatódik.")
 LABEL(art_cleared, "Képgyorsítótár törölve")
 LABEL(art_clear_failed, "Néhány fájlt nem sikerült törölni")
+LABEL(clear_shader, "Shader cache törlése")
+LABEL(clear_shader_details, "Törlöd a mentett shader- és pipeline-fájlokat minden játékosnál?")
+LABEL(clear_shader_resume, "A játékok és mentések megmaradnak. A shaderek szükség esetén újrafordulnak.")
+LABEL(shader_cleared, "Shader cache törölve")
+LABEL(shader_clear_failed, "Néhány shaderfájlt nem sikerült törölni")
 
 LABEL(gen_mode, "Képkockagenerálás")
 LABEL(gen_target, "Célképkockaszám")

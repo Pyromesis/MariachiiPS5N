@@ -353,6 +353,11 @@ LABEL(clear_details, "要為所有玩家刪除已下載的遊戲名稱和圖片�
 LABEL(clear_resume, "遊戲和存檔會保留。下次開啟主頁時將恢復下載。")
 LABEL(art_cleared, "已清除圖片快取")
 LABEL(art_clear_failed, "部分檔案無法刪除")
+LABEL(clear_shader, "清除著色器快取")
+LABEL(clear_shader_details, "要為所有玩家刪除已儲存的著色器和管線檔案嗎？")
+LABEL(clear_shader_resume, "遊戲和存檔會保留。著色器將在需要時重新編譯。")
+LABEL(shader_cleared, "已清除著色器快取")
+LABEL(shader_clear_failed, "部分著色器檔案無法刪除")
 
 LABEL(gen_mode, "影格生成")
 LABEL(gen_target, "目標影格率")
