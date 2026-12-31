@@ -77,6 +77,38 @@ LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     "$llvm_ar235" rcsD "$builtins_archive" "${objects[@]}"
 builtins_sha=$(sha256sum "$builtins_archive" | awk '{print $1}')
 echo "Builtins SHA-256: $builtins_sha"
+echo "==> DIAGNOSTIC builtins"
+LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$clang235" --version || true
+"$llvm_ar235" --version || true
+clang --version || true
+readelf -p .comment "$builtins_obj/emutls.c.o" || true
+readelf -p .comment "$builtins_obj/x86.c.o" || true
+sha256sum "$builtins_obj"/*.o || true
+diag_archive="$work_tmp/diag.a"
+diag_obj="$work_tmp/diag-obj"
+mkdir -p "$diag_obj"
+for mode in system_2317 no_ident no_async no_ssp; do
+    d_objs=()
+    for unit in emutls.c udivmodti4.c udivti3.c cpu_model/x86.c; do
+        out="$diag_obj/${mode}_${unit##*/}.o"
+        extra=()
+        case "$mode" in
+            system_2317) compiler=clang ;;
+            no_ident) compiler="$clang235"; extra=(-fno-ident) ;;
+            no_async) compiler="$clang235"; extra=(-fno-asynchronous-unwind-tables -fno-unwind-tables) ;;
+            no_ssp) compiler="$clang235"; extra=(-fno-stack-protector) ;;
+        esac
+        LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$compiler" -O2 -fPIC -ffreestanding -fno-builtin -fvisibility=hidden \
+            "${extra[@]}" -I"$builtins" -c "$builtins/$unit" -o "$out" || true
+        d_objs+=("$out")
+    done
+    rm -f "$diag_archive"
+    LD_LIBRARY_PATH="$llvm235/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$llvm_ar235" rcsD "$diag_archive" "${d_objs[@]}" || true
+    echo "DIAG $mode: $(sha256sum "$diag_archive" | awk '{print $1}')"
+done
+exit 1
 [[ "$builtins_sha" == "6c59653355e9daef762cf379559c04d4487c9c7498d1135423a80c3f3f201a53" ]] || {
     echo "Builtins archive differs from the reference release input" >&2
     exit 1
