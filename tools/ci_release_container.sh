@@ -92,6 +92,12 @@ for dir in "$glslang_dir" "$spirv_headers_dir" "$spirv_tools_dir" "$shaderc_dir"
     [[ -d "$dir" ]] || { echo "Missing extracted source $dir" >&2; exit 1; }
 done
 
+# shaderc passes $<NOT:ON> to glslang's option(GLSLANG_ENABLE_INSTALL), which
+# evaluates as true and emits an install export referencing unexported
+# SPIRV-Tools targets. Disable glslang installation explicitly with skip-install.
+sed -i 's|set(GLSLANG_ENABLE_INSTALL $<NOT:${SKIP_GLSLANG_INSTALL}>)|set(GLSLANG_ENABLE_INSTALL OFF)|' \
+    "$shaderc_dir/third_party/CMakeLists.txt"
+
 cmake -G Ninja -S "$shaderc_dir" -B "$tools_dir/build-shaderc" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr/local \
@@ -102,8 +108,7 @@ cmake -G Ninja -S "$shaderc_dir" -B "$tools_dir/build-shaderc" \
     -DSHADERC_ENABLE_WERROR_COMPILE=OFF \
     -DSHADERC_SPIRV_TOOLS_DIR="$spirv_tools_dir" \
     -DSHADERC_SPIRV_HEADERS_DIR="$spirv_headers_dir" \
-    -DSHADERC_GLSLANG_DIR="$glslang_dir" \
-    -DGLSLANG_ENABLE_INSTALL=OFF
+    -DSHADERC_GLSLANG_DIR="$glslang_dir"
 cmake --build "$tools_dir/build-shaderc" --target glslc_exe spirv-val -j "$JOBS"
 install -m 0755 "$tools_dir/build-shaderc/glslc/glslc" /usr/local/bin/glslc
 spirv_val=$(find "$tools_dir/build-shaderc" -type f -name spirv-val -perm -u+x -print -quit)
