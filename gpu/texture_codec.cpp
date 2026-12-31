@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 
@@ -409,60 +410,174 @@ bool DecodeAstc16(std::span<const uint8_t> source, AstcFootprint footprint, uint
 }
 
 namespace {
-uint32_t Pack565(const Rgba& c) {
-    const int r = (c[0]*31 + 127)/255;
-    const int g = (c[1]*63 + 127)/255;
-    const int b = (c[2]*31 + 127)/255;
-    return static_cast<uint32_t>((r << 11) | (g << 5) | b);
+struct Vec3f {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+};
+
+constexpr Vec3f operator+(Vec3f a, Vec3f b) { return {a.r + b.r, a.g + b.g, a.b + b.b}; }
+constexpr Vec3f operator-(Vec3f a, Vec3f b) { return {a.r - b.r, a.g - b.g, a.b - b.b}; }
+constexpr Vec3f operator*(Vec3f a, Vec3f b) { return {a.r * b.r, a.g * b.g, a.b * b.b}; }
+constexpr Vec3f operator*(Vec3f a, float s) { return {a.r * s, a.g * s, a.b * s}; }
+constexpr Vec3f operator*(float s, Vec3f a) { return {s * a.r, s * a.g, s * a.b}; }
+constexpr Vec3f operator/(Vec3f a, float s) { return {a.r / s, a.g / s, a.b / s}; }
+constexpr float Dot(Vec3f a, Vec3f b) { return a.r * b.r + a.g * b.g + a.b * b.b; }
+
+Vec3f Steps565(Vec3f e) {
+    auto clamp255 = [](float v) { return std::clamp(v, 0.0f, 255.0f); };
+    return {
+        std::floor(clamp255(e.r) * 31.0f / 255.0f + 0.5f),
+        std::floor(clamp255(e.g) * 63.0f / 255.0f + 0.5f),
+        std::floor(clamp255(e.b) * 31.0f / 255.0f + 0.5f),
+    };
 }
-Rgba Unpack565(uint32_t word) {
-    const int x = static_cast<int>(word);
-    const int r = x >> 11, g = (x >> 5) & 63, b = x & 31;
-    return {(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2), 255};
+
+Vec3f Widen565(Vec3f s) {
+    return {
+        s.r * 8.0f + std::floor(s.r * 0.25f),
+        s.g * 4.0f + std::floor(s.g * (1.0f / 16.0f)),
+        s.b * 8.0f + std::floor(s.b * 0.25f),
+    };
+}
+
+struct BcFit {
+    Vec3f s0;
+    Vec3f s1;
+    uint32_t places = 0u;
+    float error = 0.0f;
+};
+
+BcFit PlaceBlock(const Vec3f (&px)[16], Vec3f s0, Vec3f s1) {
+    BcFit f{s0, s1, 0u, 0.0f};
+    const Vec3f a = Widen565(s0);
+    const Vec3f d = Widen565(s1) - a;
+    const float l = Dot(d, d);
+    const Vec3f along = d * (l > 0.0f ? 3.0f / l : 0.0f);
+    const Vec3f third = d / 3.0f;
+    for (int i = 0; i < 16; ++i) {
+        const Vec3f r = px[i] - a;
+        const float k = std::clamp(std::floor(Dot(r, along) + 0.5f), 0.0f, 3.0f);
+        const Vec3f e = r - third * k;
+        f.error += Dot(e, e);
+        f.places |= static_cast<uint32_t>(k) << (2 * i);
+    }
+    return f;
 }
 
 void EncodeTile(const Rgba (&tile)[16], uint8_t* block) {
-    Rgba lo{255,255,255,255}, hi{}, sum{};
-    for (auto& color : tile) {
-        for (unsigned k = 0; k != 4; ++k) {
-            lo[k] = std::min(lo[k], color[k]);
-            hi[k] = std::max(hi[k], color[k]);
-            sum[k] += color[k];
+    Vec3f px[16];
+    Vec3f mean{};
+    int lo_a = 255, hi_a = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        px[i] = {static_cast<float>(tile[i][0]), static_cast<float>(tile[i][1]), static_cast<float>(tile[i][2])};
+        mean = mean + px[i];
+        lo_a = std::min(lo_a, tile[i][3]);
+        hi_a = std::max(hi_a, tile[i][3]);
+    }
+    mean = mean / 16.0f;
+
+    // Principal axis of the block's RGB covariance via 4 power-iteration steps
+    // (mirrors gpu/shaders/bc_encoder.comp EncodeColor4).
+    Vec3f diagonal{};
+    Vec3f other{};
+    for (int i = 0; i < 16; ++i) {
+        const Vec3f d = px[i] - mean;
+        diagonal = diagonal + d * d;
+        other = other + Vec3f{d.r * d.g, d.g * d.b, d.b * d.r};
+    }
+    const Vec3f r0{diagonal.r, other.r, other.b};
+    const Vec3f r1{other.r, diagonal.g, other.g};
+    const Vec3f r2{other.b, other.g, diagonal.b};
+    Vec3f axis = (diagonal.g >= diagonal.r && diagonal.g >= diagonal.b) ? r1 :
+                 (diagonal.r >= diagonal.b) ? r0 : r2;
+    for (int i = 0; i < 4; ++i) {
+        const Vec3f n{Dot(r0, axis), Dot(r1, axis), Dot(r2, axis)};
+        const float m = std::max(std::fabs(n.r), std::max(std::fabs(n.g), std::fabs(n.b)));
+        if (m > 1e-6f) axis = n / m;
+    }
+
+    BcFit best;
+    {
+        constexpr Vec3f top{31.0f, 63.0f, 31.0f};
+        const Vec3f at{mean.r * 31.0f / 255.0f, mean.g * 63.0f / 255.0f, mean.b * 31.0f / 255.0f};
+        const Vec3f below{std::floor(at.r), std::floor(at.g), std::floor(at.b)};
+        const Vec3f third{
+            std::floor((at.r - below.r) * 3.0f + 0.5f),
+            std::floor((at.g - below.g) * 3.0f + 0.5f),
+            std::floor((at.b - below.b) * 3.0f + 0.5f),
+        };
+        const Vec3f s0{
+            std::min(below.r + (third.r >= 2.0f ? 1.0f : 0.0f), top.r),
+            std::min(below.g + (third.g >= 2.0f ? 1.0f : 0.0f), top.g),
+            std::min(below.b + (third.b >= 2.0f ? 1.0f : 0.0f), top.b),
+        };
+        const Vec3f s1{
+            std::min(below.r + (third.r == 1.0f ? 1.0f : 0.0f) + (third.r == 3.0f ? 1.0f : 0.0f), top.r),
+            std::min(below.g + (third.g == 1.0f ? 1.0f : 0.0f) + (third.g == 3.0f ? 1.0f : 0.0f), top.g),
+            std::min(below.b + (third.b == 1.0f ? 1.0f : 0.0f) + (third.b == 3.0f ? 1.0f : 0.0f), top.b),
+        };
+        best = PlaceBlock(px, s0, s1);
+    }
+
+    const float l = Dot(axis, axis);
+    if (l > 1e-9f) {
+        float t0 = 1e30f;
+        float t1 = -1e30f;
+        for (int i = 0; i < 16; ++i) {
+            const float t = Dot(px[i] - mean, axis) / l;
+            t0 = std::min(t0, t);
+            t1 = std::max(t1, t);
         }
+        BcFit now = PlaceBlock(px, Steps565(mean + axis * t1), Steps565(mean + axis * t0));
+        for (int r = 0; r < 3; ++r) {
+            const bool closer = now.error < best.error;
+            if (closer) best = now;
+            if (r > 0 && !closer) break;
+            float aa = 0.0f, ab = 0.0f, bb = 0.0f;
+            Vec3f ax{}, bx{};
+            for (int i = 0; i < 16; ++i) {
+                const float b = static_cast<float>((now.places >> (2 * i)) & 3u) / 3.0f;
+                const float a = 1.0f - b;
+                aa += a * a;
+                ab += a * b;
+                bb += b * b;
+                ax = ax + a * px[i];
+                bx = bx + b * px[i];
+            }
+            const float det = aa * bb - ab * ab;
+            if (std::fabs(det) < 1e-4f) break;
+            now = PlaceBlock(px, Steps565((bb * ax - ab * bx) / det), Steps565((aa * bx - ab * ax) / det));
+        }
+        if (now.error < best.error) best = now;
     }
-    unsigned axis = 0;
-    for (unsigned k = 1; k != 3; ++k)
-        if (hi[k] - lo[k] > hi[axis] - lo[axis]) axis = k;
-    for (unsigned k = 0; k != 3; ++k) {
-        if (k == axis) continue;
-        int product = 0;
-        for (auto& c : tile) product += c[axis] * c[k];
-        if (16*product < sum[axis]*sum[k]) std::swap(lo[k], hi[k]);
+
+    uint32_t q0 = (static_cast<uint32_t>(best.s0.r) << 11) | (static_cast<uint32_t>(best.s0.g) << 5) |
+                  static_cast<uint32_t>(best.s0.b);
+    uint32_t q1 = (static_cast<uint32_t>(best.s1.r) << 11) | (static_cast<uint32_t>(best.s1.g) << 5) |
+                  static_cast<uint32_t>(best.s1.b);
+    uint32_t color_idx = 0u;
+    if (q0 != q1) {
+        uint32_t p = best.places;
+        if (q0 < q1) {
+            std::swap(q0, q1);
+            p = ~p;
+        }
+        const uint32_t lo = p & 0x55555555u;
+        const uint32_t hi = (p >> 1) & 0x55555555u;
+        color_idx = ((lo ^ hi) << 1) | hi;
     }
-    uint32_t high = Pack565(hi), low = Pack565(lo);
-    if (high < low) std::swap(high, low);
-    const Rgba p = Unpack565(high), q = Unpack565(low);
-    Rgba direction{};
-    int length2 = 0;
-    for (unsigned k = 0; k != 3; ++k) {
-        direction[k] = p[k] - q[k];
-        length2 += direction[k]*direction[k];
-    }
-    uint64_t colors = high | (low << 16);
-    uint64_t alpha = static_cast<uint64_t>(hi[3] | (lo[3] << 8));
-    const int span = hi[3] - lo[3];
+    const uint64_t colors = static_cast<uint64_t>(q0 | (q1 << 16)) | (static_cast<uint64_t>(color_idx) << 32);
+
+    uint64_t alpha = static_cast<uint64_t>(hi_a | (lo_a << 8));
+    const int span = hi_a - lo_a;
     for (unsigned i = 0; i != 16; ++i) {
-        int projection = 0;
-        for (unsigned k = 0; k != 3; ++k) projection += (p[k] - tile[i][k])*direction[k];
-        const int d = 6 * projection;
-        const uint64_t code = d <= length2 ? 0 : d <= 3*length2 ? 2 : d <= 5*length2 ? 3 : 1;
-        colors |= code << (32 + 2*i);
-        const int step = ((hi[3] - tile[i][3])*7 + span/2) / std::max(1, span);
+        const int step = ((hi_a - tile[i][3]) * 7 + span / 2) / std::max(1, span);
         const uint64_t a = step == 0 ? 0u : step == 7 ? 1u : static_cast<unsigned>(step + 1);
-        alpha |= a << (16 + 3*i);
+        alpha |= a << (16 + 3 * i);
     }
     std::memcpy(block, &alpha, 8);
-    std::memcpy(block+8, &colors, 8);
+    std::memcpy(block + 8, &colors, 8);
 }
 } // namespace
 
