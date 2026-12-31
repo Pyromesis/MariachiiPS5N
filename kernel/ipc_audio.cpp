@@ -908,7 +908,7 @@ uint64_t IpcHle::HandleAudSmxRequest(uint32_t session_handle, uint32_t slot, uin
                 uint64_t res = kResultSuccess;
                 if (device != 1u && device != 2u) {
                     res = kAudResInvalidArg;
-                } else if (flags != (input ? 2u : 0x24u)) {
+                } else if (input ? ((flags & ~0x20u) != 2u) : ((flags & ~0x20u) != 4u)) {
                     res = kAudResNotSupported;
                 } else if (buf == 0 || (buf & 0xFFFu) != 0 || (sz & 0xFFFu) != 0 || sz < 0x2000u ||
                            buf + sz < buf || buf + sz > memory::kFastmemSize) {
@@ -1043,7 +1043,10 @@ uint64_t IpcHle::HandleAudSmxRequest(uint32_t session_handle, uint32_t slot, uin
             } else {
                 const uint64_t slots = static_cast<uint64_t>(frames) + 1ull;
                 const uint32_t fbytes = ch * (stype == 2u ? 2u : 4u);
-                const uint64_t ts_bytes = st->input_stream ? 0ull : (std::min<uint64_t>(16ull, slots) * 8ull);
+                const uint64_t ts_bytes =
+                    (!st->input_stream && (st->creation_flags & 0x20u) != 0u)
+                        ? (std::min<uint64_t>(16ull, slots) * 8ull)
+                        : 0ull;
                 const uint64_t min_sz = align_up64(0x1000ull + align_up64(0x40ull + ts_bytes, 64ull) +
                                                    align_up64(slots * fbytes, 64ull), 0x1000ull);
                 if (st->size < min_sz || kPayloadOff + slots * fbytes > st->size) {

@@ -2661,6 +2661,69 @@ int main() {
         HLE_CHECK(!mariachii::kernel::ValidateAndJoinSavePath(root_a.c_str(), "/../s2e_root_b/slot0.sav", bad_join, sizeof(bad_join)));
     }
 
+    // 25. Regression test: audsmx:u CreateStream/OpenStream output flags 0x04 (no optional 0x20 bit) & 0x24
+    {
+        constexpr uint64_t kAudResNotSupported = 153ull | (513ull << 9);
+        const uint32_t smx_h = OpenService(ipc.get(), sm_h, tls, tls_va, "audsmx:u");
+        HLE_CHECK(smx_h != 0u);
+        const uint32_t smx_root = ConvertToDomain(ipc.get(), smx_h, tls, tls_va);
+        HLE_CHECK(smx_root != 0u);
+        BuildDomainReq(tls, smx_root, 0u /*OpenUserSession*/, nullptr, 0u);
+        ipc->SendSyncRequest(smx_h, tls_va);
+        const CmifReply sess_r = ReadCmifResp(tls, true);
+        HLE_CHECK(sess_r.rc == 0ull && sess_r.dom_obj >= 2u);
+        const uint32_t smx_sess = sess_r.dom_obj;
+
+        // Allocate aligned 16 KiB guest ring buffers inside fastmem (0x00440000..0x0044C000).
+        const uint64_t ring04 = 0x00440000ull;
+        const uint64_t ring24 = 0x00444000ull;
+        const uint64_t ringin = 0x00448000ull;
+        std::memset(fastmem.data() + ring04, 0, 0xC000u);
+
+        auto create_stream = [&](uint32_t dev, uint32_t flags, uint64_t buf, uint64_t sz) {
+            const uint32_t args[8] = {
+                dev, flags, 0u, 0u,
+                static_cast<uint32_t>(buf), static_cast<uint32_t>(buf >> 32),
+                static_cast<uint32_t>(sz), static_cast<uint32_t>(sz >> 32),
+            };
+            BuildDomainReq(tls, smx_sess, 1u /*CreateStream*/, args, 8u);
+            ipc->SendSyncRequest(smx_h, tls_va);
+            return ReadCmifResp(tls, true);
+        };
+
+        // Invalid flags must still fail with ResultNotSupported (2153-0513).
+        HLE_CHECK(create_stream(1u, 0x02u, ring04, 0x4000u).rc == kAudResNotSupported);
+        HLE_CHECK(create_stream(1u, 0x08u, ring04, 0x4000u).rc == kAudResNotSupported);
+        HLE_CHECK(create_stream(2u, 0x04u, ringin, 0x4000u).rc == kAudResNotSupported);
+
+        // Output stream with flags=0x04 (without optional 0x20 timestamp bit) must succeed and open
+        // even with a minimal 0x3000 buffer sized for 6ch S16 x 675 frames (slots*12 = 0x1FB0,
+        // 0x1000 + 0x40 + 0x1FC0 == 0x3000, which would fail if ts_bytes=128 were forced).
+        // CreateStream returns 1 extra data word (stream id at words[0]) followed by 1 domain obj (words[1]).
+        const CmifReply st04 = create_stream(1u, 0x04u, ring04, 0x3000u);
+        HLE_CHECK(st04.rc == 0ull && st04.words[0] != 0u && st04.words[1] >= 2u);
+        const uint32_t open_args_04[6] = {2u /*PcmInt16*/, 6u /*ch*/, 48000u, 675u /*frames*/, 0u, 0u};
+        BuildDomainReq(tls, st04.words[1], 0u /*OpenStream*/, open_args_04, 6u);
+        ipc->SendSyncRequest(smx_h, tls_va);
+        HLE_CHECK(ReadCmifResp(tls, true).rc == 0ull);
+
+        // Output stream with flags=0x24 and input stream with flags=0x02 continue to succeed.
+        const CmifReply st24 = create_stream(1u, 0x24u, ring24, 0x4000u);
+        HLE_CHECK(st24.rc == 0ull && st24.words[0] != 0u && st24.words[1] >= 2u);
+        const uint32_t open_args_24[6] = {2u, 2u, 48000u, 480u, 0u, 0u};
+        BuildDomainReq(tls, st24.words[1], 0u /*OpenStream*/, open_args_24, 6u);
+        ipc->SendSyncRequest(smx_h, tls_va);
+        HLE_CHECK(ReadCmifResp(tls, true).rc == 0ull);
+
+        const CmifReply stin = create_stream(2u, 0x02u, ringin, 0x4000u);
+        HLE_CHECK(stin.rc == 0ull && stin.words[0] != 0u && stin.words[1] >= 2u);
+        const uint32_t open_args_in[6] = {2u, 1u, 48000u, 480u, 0u, 0u};
+        BuildDomainReq(tls, stin.words[1], 0u /*OpenStream*/, open_args_in, 6u);
+        ipc->SendSyncRequest(smx_h, tls_va);
+        HLE_CHECK(ReadCmifResp(tls, true).rc == 0ull);
+        ipc->CloseHandle(smx_h);
+    }
+
     ipc->Shutdown();
     CleanupTree(tmp_root);
     std::puts("PASS: hle_compat_test (set:sys, time:u, apm, am, fsp-srv, bcat, ns, mii, pctl, nifm, bsd:u, audout:s, swkbd, nx2:gsv, nvdrv-zbc)");
