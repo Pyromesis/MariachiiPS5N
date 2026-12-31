@@ -1223,7 +1223,8 @@ void ParallelRecorder::WorkerLoop(Worker& w) {
         }
 #endif
 
-        if (w.id < (ep & 7u)) {
+        const uint32_t job_workers = static_cast<uint32_t>(ep & 7u);
+        if (w.id < job_workers) {
             const auto kind = static_cast<WorkerJobKind>(job_kind_.load(std::memory_order_relaxed));
             cpu_trace::Span job(cpu_trace::Work::Worker, w.id * 16u + static_cast<uint32_t>(kind));
             if (kind == WorkerJobKind::SnapshotConstants) {
@@ -1252,9 +1253,8 @@ void ParallelRecorder::WorkerLoop(Worker& w) {
                 continue;
             }
             if (kind == WorkerJobKind::CustomFor) {
-                const uint32_t nw = active_workers_.load(std::memory_order_relaxed);
-                const uint32_t b0 = (pfor_count_ * w.id) / nw;
-                const uint32_t b1 = (pfor_count_ * (w.id + 1u)) / nw;
+                const uint32_t b0 = (pfor_count_ * w.id) / job_workers;
+                const uint32_t b1 = (pfor_count_ * (w.id + 1u)) / job_workers;
                 if (b0 < b1) pfor_fn_(b0, b1, w.id, pfor_user_);
                 completed_workers_.Finish();
                 continue;
