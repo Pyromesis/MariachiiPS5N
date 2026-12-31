@@ -972,7 +972,9 @@ target_compile_options(mariachii-tester-navigation PRIVATE -Wall -Wextra)
 add_test(NAME sol_tester_navigation COMMAND mariachii-tester-navigation)
 
 get_target_property(SOL_MENU_SOURCES mariachii-menu-test SOURCES)
-add_executable(mariachii-tester-menu-render ${SOL_MENU_SOURCES} "${MARIACHII_ROOT}/platform/tester_client.cpp")
+add_executable(mariachii-tester-menu-render ${SOL_MENU_SOURCES} "${MARIACHII_ROOT}/platform/tester_client.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_bundle.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_upload.cpp")
 target_include_directories(mariachii-tester-menu-render PRIVATE "${STB_INC}" ${LIBPNG_INCLUDE_DIRS})
 target_compile_definitions(mariachii-tester-menu-render PRIVATE MARIACHII_TESTER_BUILD=1
     "MARIACHII_GIT_REV=\"${MARIACHII_GIT_REV}\"")
@@ -1041,6 +1043,8 @@ set_tests_properties(mariachii_mcrash_triage PROPERTIES TIMEOUT 15)
 add_executable(mariachii-tester-client-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tester_client_test.cpp"
     "${MARIACHII_ROOT}/platform/tester_client.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_bundle.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_upload.cpp"
     "${MARIACHII_ROOT}/platform/mcrash.cpp"
 )
 target_compile_definitions(mariachii-tester-client-test PRIVATE
@@ -1079,6 +1083,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/quick_menu_test.cpp")
         "${MARIACHII_ROOT}/ui/quick_menu.cpp"
         "${MARIACHII_ROOT}/ui/quick_store.cpp"
         "${MARIACHII_ROOT}/platform/tester_client.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_bundle.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_upload.cpp"
     )
     target_include_directories(mariachii-tester-quick-menu-test PRIVATE
         "${MARIACHII_ROOT}"
@@ -1241,7 +1247,9 @@ add_executable(mariachii-sol-tester-session EXCLUDE_FROM_ALL
     "${CMAKE_CURRENT_SOURCE_DIR}/sol_report_flow.cpp"
     "${MARIACHII_ROOT}/src/report_capture.cpp"
     "${MARIACHII_ROOT}/platform/ps5/audio_out.cpp"
-    "${MARIACHII_ROOT}/platform/tester_client.cpp")
+    "${MARIACHII_ROOT}/platform/tester_client.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_bundle.cpp"
+    "${MARIACHII_ROOT}/platform/tester_client_upload.cpp")
 target_include_directories(mariachii-sol-tester-session PRIVATE "${STB_INC}" ${LIBPNG_INCLUDE_DIRS})
 target_compile_definitions(mariachii-sol-tester-session PRIVATE
     MARIACHII_HOST_BUILD=1 MARIACHII_TESTER_BUILD=1 MARIACHII_TEST_LOOPBACK_TLS=1

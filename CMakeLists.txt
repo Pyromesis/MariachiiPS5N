@@ -293,7 +293,11 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/shader/compiler.cmake")
 mariachii_compiler(mariachii-ps5 FALSE)
 
 if(MARIACHII_TESTER_BUILD AND NOT MARIACHII_PUBLIC_BUILD)
-    target_sources(mariachii-ps5 PRIVATE platform/tester_client.cpp src/report_capture.cpp)
+    target_sources(mariachii-ps5 PRIVATE
+        platform/tester_client.cpp
+        platform/tester_client_bundle.cpp
+        platform/tester_client_upload.cpp
+        src/report_capture.cpp)
     target_compile_definitions(mariachii-ps5 PRIVATE MARIACHII_TESTER_BUILD=1)
     if(NOT "${MARIACHII_TESTER_REQUIRED_HOST}" STREQUAL "")
         target_compile_definitions(mariachii-ps5 PRIVATE
