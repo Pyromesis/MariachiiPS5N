@@ -482,6 +482,7 @@ private:
     void InvalidateCbufFrameCacheRange(uint64_t gva, uint64_t size, bool mark_inline_bits);
     void InvalidateGuestCbuf(uint64_t gva, uint64_t size);
     void WriteMethod(uint32_t method, uint32_t value, uint32_t subchannel);
+    void WriteFermi2dDmaMethod(uint32_t method, uint32_t value, uint32_t subchannel);
     [[gnu::noinline]] void WriteSwappedGuestBytes(uint64_t dst_addr, const uint8_t* src, size_t len);
     [[gnu::noinline]] void FillGuestBytes(uint64_t dst_addr, uint64_t total_bytes, uint32_t val, uint32_t comp_sz);
     void QueueMacroWord(uint32_t method, uint32_t value, uint32_t subch = 0, uint64_t param_gva = 0, bool from_indirect = false);

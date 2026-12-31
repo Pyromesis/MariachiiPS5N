@@ -362,6 +362,7 @@ set(MARIACHII_STAGE1_SOURCES
     "${MARIACHII_ROOT}/gpu/stage1_vb_ranges.cpp"
     "${MARIACHII_ROOT}/gpu/stage1_compute_dma.cpp"
     "${MARIACHII_ROOT}/gpu/stage1_maxwell3d.cpp"
+    "${MARIACHII_ROOT}/gpu/stage1_fermi2d_dma.cpp"
     "${MARIACHII_ROOT}/gpu/stage1_gpfifo.cpp"
 )
 
