@@ -165,6 +165,8 @@ public:
     // evicts CPU-written lines before GPU access, and InvalidateCpuRange evicts
     // stale CPU lines after GPU completion before CPU reads.
     void FlushCpuRange(size_t offset, size_t bytes);
+    void FlushCpuRangeNoFence(size_t offset, size_t bytes);
+    void FlushCpuFence();
     void InvalidateCpuRange(size_t offset, size_t bytes);
 
     uint8_t* MappedBase() const { return mapped_; }

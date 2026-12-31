@@ -1,14 +1,19 @@
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-"""Keep the PS5_Lichii credits attached to the reviewed distribution inputs."""
+"""Verify attribution and source exclusions in the source distribution."""
 from hashlib import sha256
 from pathlib import Path
 
 LEDGER = "LICENSES/Lichii-history.txt"
-LEDGER_HASH = "548391188e48d1a3e3c4f3eefe4c91b80f2a2ddcba5add3c7cb0486580797dd3"
+LEDGER_HASH = "016d15b085e73931c240ed482dfb43a5d0880296ed651368a0913a19d66cb553"
 # Sorted path, NUL and file digest after the recompiler patch and before restoring notices.
 INPUT_HASH = "99488907d33461f992107532cc60d3503a7e02e9882db2f13526dfbcd8b78868"
+# Current shader, texture codec and generated texture shader header are independent
+# clean-room Mariachii sources under GPL-3.0-only.
 SHADER = "gpu/shaders/astc_decoder.comp"
+TEXTURE_FILES = frozenset({SHADER, "gpu/texture_codec.cpp", "gpu/texture_codec.h", "gpu/astc_gpu_shaders.h"})
+TEXTURE_HEADER = (b"// SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>\n"
+                  b"// SPDX-License-Identifier: GPL-3.0-only\n")
 # These drivers and legacy RPC interfaces are outside the PS5 build.
 OMIT = ("sources/PS5_Mesa/src/amd/vpelib/",
         "sources/PS5_Mesa/src/amd/gmlib/",
@@ -55,10 +60,10 @@ def credits(data):
             line = entry
         elif line and entry.startswith(b"    "):
             path = entry.strip().decode()
-            if path in result or (path != SHADER and not path.startswith("sources/PS5_Lichii/src/")):
+            if path in result or not path.startswith("sources/PS5_Lichii/src/"):
                 raise ValueError(f"Invalid credit path {path}")
             result[path] = line
-    if len(result) != 197 or SHADER not in result:
+    if len(result) != 196:
         raise ValueError("Incomplete attribution list")
     return result
 
@@ -86,21 +91,22 @@ class SourceNotices:
     def check(self, path, data):
         if excluded(path):
             raise ValueError(f"Excluded source in distribution at {path}")
+        if path in TEXTURE_FILES:
+            if not isinstance(data, bytes) or not data.startswith(TEXTURE_HEADER):
+                raise ValueError(f"Review independent texture source credit in {path}")
         if path == LEDGER:
             credits(data)
         if path not in self.lines:
             return
         line = self.lines[path]
         marker, block = notice_block(line)
-        expected = line + b"\n" + marker if path == SHADER else block
-        if (not isinstance(data, bytes) or expected not in data[:1024] or
+        if (not isinstance(data, bytes) or block not in data[:1024] or
                 data.count(line + b"\n") != 1 or data.count(marker) != 1):
             raise ValueError(f"Missing or duplicate source credit in {path}")
-        if path != SHADER:
-            self.inputs[path] = sha256(data.replace(block, marker, 1)).digest()
+        self.inputs[path] = sha256(data.replace(block, marker, 1)).digest()
 
     def finish(self, paths):
-        missing = (self.lines.keys() | {LEDGER}) - paths
+        missing = (self.lines.keys() | {LEDGER} | TEXTURE_FILES) - paths
         if missing:
             raise ValueError(f"Missing credited file {min(missing)}")
         h = sha256()

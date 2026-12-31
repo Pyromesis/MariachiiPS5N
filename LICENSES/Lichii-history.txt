@@ -7,8 +7,7 @@ individual grants and the other contributors' notices.
 
 Origin of the listed credits
     PS5_Lichii ab42e090287c04db6c27b6e3c33a5ed6ec4580c5
-    gpu/shaders/astc_decoder.comp derives from src/video_core/host_shaders/astc_decoder.comp.
-    For other paths remove the sources/PS5_Lichii/ prefix.
+    Remove the sources/PS5_Lichii/ prefix to get the path inside the PS5_Lichii snapshot.
 
 Mariachii, 2026-12-20. Restored the following original copyright lines.
 Existing project modifications and upstream grants are retained.
@@ -31,7 +30,6 @@ Existing project modifications and upstream grants are retained.
     sources/PS5_Lichii/src/common/thread_worker.h
 
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
-    gpu/shaders/astc_decoder.comp
     sources/PS5_Lichii/src/common/unique_function.h
     sources/PS5_Lichii/src/shader_recompiler/backend/bindings.h
     sources/PS5_Lichii/src/shader_recompiler/backend/spirv/emit_spirv.cpp

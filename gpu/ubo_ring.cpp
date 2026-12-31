@@ -643,16 +643,55 @@ void DeviceBumpBuffer::FlushAll() {
     }
 }
 
+void DeviceBumpBuffer::FlushCpuRangeNoFence(size_t offset, size_t bytes) {
+    if (bytes == 0u || offset >= size_) return;
+    const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
+#ifndef MARIACHII_HOST_BUILD
+    if (mapped_ != nullptr) {
+        if (!is_sparse_) {
+            const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
+            const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
+            for (uintptr_t p = start; p < end; p += 64u) {
+                _mm_clflushopt(reinterpret_cast<const void*>(p));
+            }
+        } else {
+            const uint32_t c0 = static_cast<uint32_t>(offset >> kSparseChunkShift);
+            const uint32_t c1 = static_cast<uint32_t>((offset + clamped - 1u) >> kSparseChunkShift);
+            const size_t range_end = offset + clamped;
+            for (uint32_t c = c0; c <= c1 && c < num_chunks_; ++c) {
+                if (chunk_resident_[c].load(std::memory_order_acquire) == 0u) continue;
+                const size_t c_lo = static_cast<size_t>(c) << kSparseChunkShift;
+                const size_t c_hi = std::min(c_lo + kSparseChunkBytes, size_);
+                const size_t lo = (offset > c_lo) ? offset : c_lo;
+                const size_t hi = (range_end < c_hi) ? range_end : c_hi;
+                if (hi <= lo) continue;
+                const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + lo) & ~uintptr_t{63u};
+                const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + hi);
+                for (uintptr_t p = start; p < end; p += 64u) {
+                    _mm_clflushopt(reinterpret_cast<const void*>(p));
+                }
+            }
+        }
+    }
+#else
+    FlushCpuRange(offset, clamped);
+#endif
+}
+
+void DeviceBumpBuffer::FlushCpuFence() {
+#ifndef MARIACHII_HOST_BUILD
+    if (mapped_ != nullptr) {
+        _mm_mfence();
+    }
+#endif
+}
+
 void DeviceBumpBuffer::FlushCpuRange(size_t offset, size_t bytes) {
     if (bytes == 0u || offset >= size_) return;
     const size_t clamped = (bytes > size_ - offset) ? (size_ - offset) : bytes;
 #ifndef MARIACHII_HOST_BUILD
     if (mapped_ != nullptr) {
-        const uintptr_t start = reinterpret_cast<uintptr_t>(mapped_ + offset) & ~uintptr_t{63u};
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mapped_ + offset + clamped);
-        for (uintptr_t p = start; p < end; p += 64u) {
-            _mm_clflushopt(reinterpret_cast<const void*>(p));
-        }
+        FlushCpuRangeNoFence(offset, clamped);
         _mm_mfence();
     }
 #else

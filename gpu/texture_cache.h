@@ -821,6 +821,8 @@ private:
         uint32_t mw = 1;
         uint32_t mh = 1;
         bool as_bc3 = false;
+        bool srgb = false;
+        bool wide = false;
         uint32_t bc3_off = 0;
     };
     struct AstcFinalizeImg {
@@ -843,10 +845,11 @@ private:
                             uint32_t block_w, uint32_t block_h,
                             uint32_t mw, uint32_t mh, uint32_t mbw, uint32_t mbh,
                             VkImage dst_image, uint32_t dst_mip,
-                            uint32_t base_layer, uint32_t layer_count, bool as_bc3,
+                            uint32_t base_layer, uint32_t layer_count, bool as_bc3, bool srgb, bool wide,
                             VkOffset3D image_offset = {});
     bool gpu_astc_ready_ = false;
     bool astc_workspace_claimed_ = false;
+    uint32_t astc_last_used_frame_ = 0u;
     bool astc_scratch_init_ = false;
     VkImage astc_scratch_img_ = VK_NULL_HANDLE;
     VkDeviceMemory astc_scratch_mem_ = VK_NULL_HANDLE;
@@ -862,6 +865,7 @@ private:
     VkDeviceSize astc_dset_size_ = 0;
     VkDeviceSize astc_off_b0_ = 0;
     VkDeviceSize astc_off_b1_ = 0;
+    VkDeviceSize astc_off_b2_ = 0;
     VkDescriptorSetLayout bc3_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout bc3_pl_ = VK_NULL_HANDLE;
     VkPipeline bc3_pipe_ = VK_NULL_HANDLE;

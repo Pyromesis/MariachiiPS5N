@@ -95,8 +95,9 @@ inline bool ValidateTextureHistoryShape(const ImageHistory& h) {
         !h.mips || h.mips > 16 || (h.mip_written_mask >> h.mips) ||
         TextureHistoryMinMip(h) >= h.mips ||
         !h.layers || h.layers > 2048 || !h.depth || h.depth > 2048 ||
-        (h.tex_type != 0 && h.tex_type != 2) ||
+        h.tex_type > 2 ||
         (h.tex_type == 2 ? h.layers != 1 : h.depth != 1) ||
+        (h.tex_type == 1 && h.height != 1) ||
         (std::max({h.width, h.height, h.depth}) >> (h.mips - 1)) == 0) return false;
     return ImageHistoryTexelBytes(h) != 0;
 }

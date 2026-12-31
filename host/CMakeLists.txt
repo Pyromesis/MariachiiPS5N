@@ -82,6 +82,7 @@ add_library(mariachii_host_core STATIC
     "${MARIACHII_ROOT}/gpu/mme64.cpp"
     "${MARIACHII_ROOT}/gpu/mme64_jit.cpp"
     "${MARIACHII_ROOT}/gpu/tegra_swizzle.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_codec.cpp"
     "${MARIACHII_ROOT}/gpu/image_registry.cpp"
     "${MARIACHII_ROOT}/gpu/mframe.cpp"
     "${MARIACHII_ROOT}/gpu/framegen/adaptive_scheduler.cpp"

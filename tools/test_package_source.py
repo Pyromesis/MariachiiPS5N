@@ -14,7 +14,8 @@ from package_release import (LIBRARIES, MEDIA, RUNTIME_LIBS, check_link_map, che
                              check_recording_paths, check_runtime_link, check_staged_inputs)
 from package_source import SourceTar, git_tree, project_file
 from runtime_sources import BUILTINS, BUILTIN_FILES, RUNTIMES, check_runtime_sources, selected
-from source_notices import BASE_SDK_ONLY, FREEBSD, LEDGER, OMIT, SHADER, UAPI, credits, restore
+from source_notices import (BASE_SDK_ONLY, FREEBSD, LEDGER, OMIT, SHADER, TEXTURE_FILES, UAPI,
+                            credits, restore)
 from standalone_inputs import (ARCHIVES, SIRIT_ROOT, ZSTD_ROOT, check_standalone_build,
                                selected as standalone_file, standalone_inputs)
 from release_inputs import MANIFEST, RECORD_HEADER, ReleaseInputs, read_manifest
@@ -90,13 +91,15 @@ class SourcePackageTest(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         data = (root / LEDGER).read_bytes()
         lines = credits(data)
-        self.assertEqual(len(lines), 197)
+        self.assertEqual(len(lines), 196)
+        self.assertNotIn(SHADER, lines)
         with self.assertRaises(ValueError):
             credits(data.replace(b"2021", b"2011", 1))
-        shader = (root / SHADER).read_bytes()
-        self.out.add(SHADER, shader)
-        with self.assertRaisesRegex(ValueError, "credit"):
-            self.out.notices.check(SHADER, shader.replace(lines[SHADER], b""))
+        for path in TEXTURE_FILES:
+            blob = (root / path).read_bytes()
+            self.out.notices.check(path, blob)
+            with self.assertRaisesRegex(ValueError, "texture source credit"):
+                self.out.notices.check(path, blob.replace(b"SPDX-License-Identifier", b"SPDX-Unknown"))
         with self.assertRaisesRegex(ValueError, "credited file"):
             self.out.notices.finish(self.out.paths)
 
@@ -115,7 +118,7 @@ class SourcePackageTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.out.notices.check(path, result + line + b"\n")
         with self.assertRaisesRegex(ValueError, "changed PS5_Lichii"):
-            self.out.notices.finish(self.out.paths | {SHADER, LEDGER})
+            self.out.notices.finish(self.out.paths | {LEDGER} | TEXTURE_FILES)
 
     def test_base_sdk_headers(self):
         for path in BASE_SDK_ONLY:

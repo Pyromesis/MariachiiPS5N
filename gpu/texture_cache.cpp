@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/texture_cache.h"
+#include "gpu/texture_codec.h"
 #include "memory/scene_residency.h"
 #include "gpu/astc_gpu_shaders.h"
 #include "gpu/astc_tiles.h"
@@ -23,118 +24,9 @@
 #include <span>
 #include <sys/mman.h>
 
-namespace Tegra::Texture::ASTC {
-void Decompress(std::span<const uint8_t> data, uint32_t width, uint32_t height, uint32_t depth,
-                uint32_t block_width, uint32_t block_height, std::span<uint8_t> output);
-}
-
 namespace mariachii::gpu {
 
 namespace {
-
-// Fast Waveren-style 4x4 RGBA8 -> BC3 (DXT5) block compressor:
-// Cuts ASTC decompressed VRAM & GPU texture bandwidth by 4.0x while preserving full RGB + 8-bit alpha.
-void EncodeRgba8ToBc3(const uint8_t* rgba, uint32_t width, uint32_t height, uint8_t* dst_bc3) {
-    const uint32_t bw = (width + 3u) >> 2;
-    const uint32_t bh = (height + 3u) >> 2;
-    // Maps linear 0..7 (0=min .. 7=max) to BC3 alpha selector (0=a0(max), 1=a1(min), 2..7 = 6/7..1/7)
-    static constexpr uint8_t kAlphaSel[8] = {1, 7, 6, 5, 4, 3, 2, 0};
-    // Maps linear 0..3 (0=min .. 3=max) to BC1 color selector (0=c0(max), 1=c1(min), 2=2/3, 3=1/3)
-    static constexpr uint8_t kColorSel[4] = {1, 3, 2, 0};
-
-    uint8_t* out = dst_bc3;
-    for (uint32_t by = 0; by < bh; ++by) {
-        const uint32_t py0 = by << 2;
-        for (uint32_t bx = 0; bx < bw; ++bx) {
-            const uint32_t px0 = bx << 2;
-            uint8_t blk[16][4];
-            uint8_t min_r = 255, min_g = 255, min_b = 255, min_a = 255;
-            uint8_t max_r = 0, max_g = 0, max_b = 0, max_a = 0;
-            for (uint32_t y = 0; y < 4u; ++y) {
-                const uint32_t sy = (py0 + y < height) ? (py0 + y) : (height - 1u);
-                const uint8_t* row = rgba + static_cast<size_t>(sy) * width * 4u;
-                for (uint32_t x = 0; x < 4u; ++x) {
-                    const uint32_t sx = (px0 + x < width) ? (px0 + x) : (width - 1u);
-                    const uint8_t* p = row + sx * 4u;
-                    const uint32_t idx = y * 4u + x;
-                    const uint8_t r = p[0], g = p[1], b = p[2], a = p[3];
-                    blk[idx][0] = r; blk[idx][1] = g; blk[idx][2] = b; blk[idx][3] = a;
-                    if (r < min_r) min_r = r;
-                    if (r > max_r) max_r = r;
-                    if (g < min_g) min_g = g;
-                    if (g > max_g) max_g = g;
-                    if (b < min_b) min_b = b;
-                    if (b > max_b) max_b = b;
-                    if (a < min_a) min_a = a;
-                    if (a > max_a) max_a = a;
-                }
-            }
-
-            // 1. Alpha block (8 bytes): a0 = max_a, a1 = min_a
-            out[0] = max_a;
-            out[1] = min_a;
-            uint64_t a_bits = 0;
-            if (max_a > min_a) {
-                const uint32_t span = max_a - min_a;
-                const uint32_t half = span >> 1;
-                for (uint32_t i = 0; i < 16u; ++i) {
-                    uint32_t q = (static_cast<uint32_t>(blk[i][3] - min_a) * 7u + half) / span;
-                    if (q > 7u) q = 7u;
-                    a_bits |= static_cast<uint64_t>(kAlphaSel[q]) << (i * 3u);
-                }
-            }
-            for (uint32_t k = 0; k < 6u; ++k) {
-                out[2u + k] = static_cast<uint8_t>((a_bits >> (k * 8u)) & 0xFFu);
-            }
-
-            // 2. Color block (8 bytes): Waveren 1/16th inset bounding box
-            const uint8_t ir = static_cast<uint8_t>((max_r - min_r) >> 4);
-            const uint8_t ig = static_cast<uint8_t>((max_g - min_g) >> 4);
-            const uint8_t ib = static_cast<uint8_t>((max_b - min_b) >> 4);
-            const uint8_t hi_r = static_cast<uint8_t>(max_r - ir);
-            const uint8_t hi_g = static_cast<uint8_t>(max_g - ig);
-            const uint8_t hi_b = static_cast<uint8_t>(max_b - ib);
-            const uint8_t lo_r = static_cast<uint8_t>(min_r + ir);
-            const uint8_t lo_g = static_cast<uint8_t>(min_g + ig);
-            const uint8_t lo_b = static_cast<uint8_t>(min_b + ib);
-            uint16_t c0 = static_cast<uint16_t>(((hi_r >> 3) << 11) | ((hi_g >> 2) << 5) | (hi_b >> 3));
-            uint16_t c1 = static_cast<uint16_t>(((lo_r >> 3) << 11) | ((lo_g >> 2) << 5) | (lo_b >> 3));
-            if (c0 < c1) { const uint16_t t = c0; c0 = c1; c1 = t; }
-            out[8] = static_cast<uint8_t>(c0 & 0xFFu);
-            out[9] = static_cast<uint8_t>(c0 >> 8);
-            out[10] = static_cast<uint8_t>(c1 & 0xFFu);
-            out[11] = static_cast<uint8_t>(c1 >> 8);
-            uint32_t c_bits = 0;
-            if (c0 > c1) {
-                const int32_t r0 = ((c0 >> 11) & 31) * 255 / 31;
-                const int32_t g0 = ((c0 >> 5) & 63) * 255 / 63;
-                const int32_t b0 = (c0 & 31) * 255 / 31;
-                const int32_t r1 = ((c1 >> 11) & 31) * 255 / 31;
-                const int32_t g1 = ((c1 >> 5) & 63) * 255 / 63;
-                const int32_t b1 = (c1 & 31) * 255 / 31;
-                const int32_t dr = r0 - r1, dg = g0 - g1, db = b0 - b1;
-                const int32_t denom = dr * dr + dg * dg + db * db;
-                if (denom > 0) {
-                    const int32_t half = denom >> 1;
-                    for (uint32_t i = 0; i < 16u; ++i) {
-                        const int32_t dot = (static_cast<int32_t>(blk[i][0]) - r1) * dr +
-                                            (static_cast<int32_t>(blk[i][1]) - g1) * dg +
-                                            (static_cast<int32_t>(blk[i][2]) - b1) * db;
-                        int32_t q = (dot * 3 + half) / denom;
-                        if (q < 0) q = 0;
-                        if (q > 3) q = 3;
-                        c_bits |= static_cast<uint32_t>(kColorSel[q]) << (i * 2u);
-                    }
-                }
-            }
-            out[12] = static_cast<uint8_t>(c_bits & 0xFFu);
-            out[13] = static_cast<uint8_t>((c_bits >> 8) & 0xFFu);
-            out[14] = static_cast<uint8_t>((c_bits >> 16) & 0xFFu);
-            out[15] = static_cast<uint8_t>((c_bits >> 24) & 0xFFu);
-            out += 16;
-        }
-    }
-}
 
 struct TicFormatInfo {
     VkFormat vk_fmt = VK_FORMAT_UNDEFINED;
@@ -277,7 +169,9 @@ bool ParallelRecorder::CaptureTextures(MframeStream& stream, std::unordered_set<
         h.width = v.width;
         h.height = v.height;
         h.depth = v.depth;
-        h.tex_type = v.type == VK_IMAGE_VIEW_TYPE_3D ? 2u : 0u;
+        h.tex_type = (v.type == VK_IMAGE_VIEW_TYPE_3D)
+                         ? 2u
+                         : ((v.type == VK_IMAGE_VIEW_TYPE_1D || v.type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ? 1u : 0u);
         h.layers = v.layers;
         h.mips = v.mips;
         h.aspect = v.aspect;
@@ -484,8 +378,11 @@ bool ParallelRecorder::RestoreTextures(const MframeData& frame, bool incremental
             (cube && (h.width != h.height || h.layers % 6 != 0)) ||
             (desc.view_type == VK_IMAGE_VIEW_TYPE_CUBE && h.layers != 6) ||
             (desc.view_type == VK_IMAGE_VIEW_TYPE_2D && h.layers != 1) ||
+            (desc.view_type == VK_IMAGE_VIEW_TYPE_1D && h.layers != 1) ||
             (h.tex_type == 2) != (desc.view_type == VK_IMAGE_VIEW_TYPE_3D) ||
-            (!cube && desc.view_type != VK_IMAGE_VIEW_TYPE_2D && desc.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
+            (h.tex_type == 1) != (desc.view_type == VK_IMAGE_VIEW_TYPE_1D || desc.view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY) ||
+            (!cube && desc.view_type != VK_IMAGE_VIEW_TYPE_1D && desc.view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
+             desc.view_type != VK_IMAGE_VIEW_TYPE_2D && desc.view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
              desc.view_type != VK_IMAGE_VIEW_TYPE_3D) ||
             cache.Find(h.gpu_va, desc.width, desc.height, desc.view_key)) return false;
         next_slot = h.slot + 1;
@@ -513,7 +410,7 @@ bool ParallelRecorder::RestoreTextures(const MframeData& frame, bool incremental
             ici.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                          VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
         }
-        ici.imageType = h.tex_type == 2 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        ici.imageType = (h.tex_type == 2) ? VK_IMAGE_TYPE_3D : ((h.tex_type == 1) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
         ici.format = static_cast<VkFormat>(h.format);
         ici.extent = {h.width, h.height, h.depth};
         ici.mipLevels = h.mips;
@@ -832,6 +729,8 @@ uint32_t TextureCache::DefragSparseSlabs(DefragCmdBufFn get_cb, void* cb_user,
         ++live_cnt[si];
         const auto& v = views_[i];
         const bool ok_type =
+            v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_1D) ||
+            v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_1D_ARRAY) ||
             v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_2D) ||
             v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_2D_ARRAY) ||
             v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_CUBE) ||
@@ -957,13 +856,15 @@ uint32_t TextureCache::DefragSparseSlabs(DefragCmdBufFn get_cb, void* cb_user,
             if (!e.gpu_va || e.slab_id != static_cast<int32_t>(src_si)) continue;
             const auto& v = views_[i];
             const bool is_3d = (v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_3D));
+            const bool is_1d = (v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_1D) ||
+                                v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_1D_ARRAY));
             const bool is_cube = (v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_CUBE) ||
                                   v.type == static_cast<uint8_t>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY));
 
             VkImageCreateInfo ici{};
             ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             ici.flags = is_cube ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) : 0u;
-            ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+            ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : (is_1d ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
             ici.format = v.format;
             ici.extent = {v.width, v.height, is_3d ? static_cast<uint32_t>(v.depth) : 1u};
             ici.mipLevels = v.mips;
@@ -2513,9 +2414,9 @@ bool TextureCache::InitGpuAstc(VkPipelineCache pipeline_cache) {
         ShutdownGpuAstc();
         return false;
     }
-    // ASTC decoder pipeline (b0=STORAGE_BUFFER, b1=STORAGE_IMAGE, 48B push constants)
+    // Compressed blocks, RGBA8 atlas and a direct RGBA16 transfer range.
     {
-        VkDescriptorSetLayoutBinding b[2]{};
+        VkDescriptorSetLayoutBinding b[3]{};
         b[0].binding = 0; b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b[0].descriptorCount = 1; b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         b[1].binding = 1; b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -2523,13 +2424,16 @@ bool TextureCache::InitGpuAstc(VkPipelineCache pipeline_cache) {
         VkDescriptorSetLayoutCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         dci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
-        dci.bindingCount = 2; dci.pBindings = b;
+        b[2] = b[0];
+        b[2].binding = 2;
+        dci.bindingCount = 3; dci.pBindings = b;
         if (ctx_->CreateDescriptorSetLayout(ctx_->device, &dci, nullptr, &astc_dsl_) != VK_SUCCESS) {
             ShutdownGpuAstc(); return false;
         }
         ctx_->GetDescriptorSetLayoutSizeEXT(ctx_->device, astc_dsl_, &astc_dset_size_);
         ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, astc_dsl_, 0, &astc_off_b0_);
         ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, astc_dsl_, 1, &astc_off_b1_);
+        ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, astc_dsl_, 2, &astc_off_b2_);
         VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 48u};
         VkPipelineLayoutCreateInfo plci{};
         plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2639,6 +2543,7 @@ void TextureCache::ShutdownGpuAstc() {
     astc_desc_buf_.Shutdown();
     FreeAstcWorkspace();
     astc_workspace_claimed_ = false;
+    astc_last_used_frame_ = 0u;
     if (ctx_ && ctx_->device) {
         if (astc_pipe_) { ctx_->DestroyPipeline(ctx_->device, astc_pipe_, nullptr); astc_pipe_ = VK_NULL_HANDLE; }
         if (astc_pl_) { ctx_->DestroyPipelineLayout(ctx_->device, astc_pl_, nullptr); astc_pl_ = VK_NULL_HANDLE; }
@@ -2650,11 +2555,19 @@ void TextureCache::ShutdownGpuAstc() {
 }
 
 // The resolver owns both the prewarmed workspace and the descriptor at offset zero.
-// Only an entirely unused atlas may be lent back. Claim it before allocating an
-// ASTC destination, so a queued upload or a sparse layer can never lose its source.
+// Release the ~85 MiB atlas either before its first use or once all queued ASTC
+// batches have been idle for >= 4 frames (>= 2x kFramesInFlight, fence-safe).
+// ClaimAstcWorkspace() transparently reallocates it on the next ASTC upload.
 bool TextureCache::ReleaseUnusedAstcWorkspace() {
-    if (!gpu_astc_ready_ || astc_workspace_claimed_ || !astc_scratch_mem_) return false;
+    if (!gpu_astc_ready_ || !astc_scratch_mem_) return false;
+    if (astc_workspace_claimed_) {
+        if (!astc_jobs_.empty() || !astc_pending_finalize_.empty() ||
+            cur_frame_ < astc_last_used_frame_ + 4u) {
+            return false;
+        }
+    }
     FreeAstcWorkspace();
+    astc_workspace_claimed_ = false;
     return true;
 }
 
@@ -2662,6 +2575,7 @@ bool TextureCache::ClaimAstcWorkspace() {
     if (!gpu_astc_ready_) return false;
     if (!astc_scratch_mem_ && !AllocateAstcWorkspace()) return false;
     astc_workspace_claimed_ = true;
+    astc_last_used_frame_ = cur_frame_;
     return true;
 }
 
@@ -2787,7 +2701,7 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
                                       uint32_t block_w, uint32_t block_h,
                                       uint32_t mw, uint32_t mh, uint32_t mbw, uint32_t mbh,
                                       VkImage dst_image, uint32_t dst_mip,
-                                      uint32_t base_layer, uint32_t layer_count, bool as_bc3,
+                                      uint32_t base_layer, uint32_t layer_count, bool as_bc3, bool srgb, bool wide,
                                       VkOffset3D image_offset) {
     if (!gpu_astc_ready_ || layer_count == 0u) return;
     uint32_t tile_w = ((mbw * block_w) + 15u) & ~15u;
@@ -2802,9 +2716,10 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
     const uint32_t max_atlas_layers = max_cols * max_rows;
     const uint32_t bc_bx = (mw + 3u) >> 2;
     const uint32_t bc_by = (mh + 3u) >> 2;
-    const size_t bc3_slice = static_cast<size_t>(bc_bx) * bc_by * 16u;
-    const uint32_t max_bc3_layers =
-        (as_bc3 && bc3_slice > 0u) ? static_cast<uint32_t>(kBc3ScratchBytes / bc3_slice) : UINT32_MAX;
+    // Raw linear output and BC3 share the transfer arena, with disjoint offsets.
+    const size_t transfer_slice = wide ? size_t(mw)*mh*8u : as_bc3 ? size_t(bc_bx)*bc_by*16u : 0;
+    const uint32_t max_bc3_layers = transfer_slice ?
+        static_cast<uint32_t>(kBc3ScratchBytes / transfer_slice) : UINT32_MAX;
     uint32_t max_chunk = (max_atlas_layers < max_bc3_layers) ? max_atlas_layers : max_bc3_layers;
     if (max_chunk == 0u) max_chunk = 1u;
 
@@ -2816,13 +2731,13 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
         const uint32_t grid_rows = (chunk + grid_cols - 1u) / grid_cols;
         const uint32_t need_w = grid_cols * tile_w;
         const uint32_t need_h = grid_rows * tile_h;
-        const uint32_t bc3_bytes = as_bc3 ? static_cast<uint32_t>(bc3_slice * chunk) : 0u;
+        const uint32_t bc3_bytes = static_cast<uint32_t>(transfer_slice * chunk);
 
         if (astc_jobs_.size() >= 2048u) {
             FlushAstcBatch(cb);
         }
         uint32_t bc3_aligned = (bc3_cursor_ + 15u) & ~15u;
-        if (as_bc3 && (bc3_aligned + bc3_bytes > kBc3ScratchBytes)) {
+        if (transfer_slice && bc3_aligned + bc3_bytes > kBc3ScratchBytes) {
             FlushAstcBatch(cb);
             bc3_aligned = 0u;
         }
@@ -2848,7 +2763,7 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
             atlas_x_ = need_w;
             atlas_row_h_ = need_h;
         }
-        if (as_bc3) {
+        if (transfer_slice) {
             bc3_cursor_ = bc3_aligned + bc3_bytes;
         }
 
@@ -2872,6 +2787,8 @@ void TextureCache::QueueAstcMipLayers(VkCommandBuffer cb, uint64_t src_va, size_
         job.mw = mw;
         job.mh = mh;
         job.as_bc3 = as_bc3;
+        job.srgb = srgb;
+        job.wide = wide;
         job.bc3_off = bc3_aligned;
         astc_jobs_.push_back(job);
         off += chunk;
@@ -2939,14 +2856,18 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
 
             const VkDeviceSize d_off = d_va - astc_desc_buf_.GpuBase();
             ctx_->CmdSetDescriptorBufferOffsetsEXT(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pl_, 0, 1, &buf_idx, &d_off);
+            std::memcpy(dp + astc_off_b2_, astc_desc_buf_.MappedBase() + bc3_static_desc_off_ + bc3_off_b1_,
+                        ssbo_dsz);
+            astc_desc_buf_.FlushCpuRangeNoFence(static_cast<size_t>(d_off), astc_dset_stride_);
             const uint32_t pc_astc[12] = {
-                j.block_w, j.block_h, j.mbw * j.mbh, j.mbw,
-                j.dst_x, j.mbh, j.dst_y, 2u,
-                j.tile_pitch_x, j.tile_pitch_y, j.grid_cols, 0u
+                j.block_w, j.block_h, j.bc3_off >> 3, j.mbw,
+                j.dst_x, j.mbh, j.dst_y, j.mw | (j.mh << 16),
+                j.tile_pitch_x, j.tile_pitch_y, j.grid_cols, uint32_t(j.srgb) | (uint32_t(j.wide) << 1)
             };
             ctx_->CmdPushConstants(cb, astc_pl_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_astc), pc_astc);
             ctx_->CmdDispatch(cb, (j.mbw + 7u) >> 3, (j.mbh + 7u) >> 3, j.layer_count);
         }
+        astc_desc_buf_.FlushCpuFence();
 
         // Single barrier after ALL ASTC decodes in the entire atlas!
         {
@@ -2960,20 +2881,10 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                 dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
                 dst_access |= VK_ACCESS_TRANSFER_READ_BIT;
             }
-            // Scope the barrier to astc_scratch_img_ so RADV sees an L2-coherent single-sample
-            // storage image and skips a full L2 writeback/invalidate between ASTC decode and BC3 encode.
-            VkImageMemoryBarrier imb0{};
-            imb0.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            imb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            imb0.dstAccessMask = dst_access;
-            imb0.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-            imb0.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            imb0.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            imb0.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            imb0.image = astc_scratch_img_;
-            imb0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            VkMemoryBarrier mb0{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
+                                VK_ACCESS_SHADER_WRITE_BIT, dst_access};
             ctx_->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stage,
-                                     0, 0, nullptr, 0, nullptr, 1, &imb0);
+                                     0, 1, &mb0, 0, nullptr, 0, nullptr);
         }
 
         // Phase 2: Encode ALL BC3 jobs in parallel using our ONE static BC3 descriptor (ZERO per-job descriptors!)
@@ -2998,10 +2909,10 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                                      0, 1, &mb1, 0, nullptr, 0, nullptr);
         }
 
-        // Copy disjoint tiles and mip levels of a BC3 image in one command.
+        // Copy disjoint transfer ranges for one image in a single command.
         for (size_t i = 0; i < astc_jobs_.size();) {
             const auto& j = astc_jobs_[i];
-            if (j.as_bc3) {
+            if (j.as_bc3 || j.wide) {
                 VkBufferImageCopy regions[16];
                 uint32_t count = 0;
                 do {
@@ -3013,8 +2924,8 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, tile.dst_mip,
                                                tile.dst_base_layer, tile.layer_count};
                     region.imageExtent = {tile.mw, tile.mh, 1u};
-                } while (count < 16 && i < astc_jobs_.size() && astc_jobs_[i].as_bc3 &&
-                         astc_jobs_[i].dst_image == j.dst_image);
+                } while (count < 16 && i < astc_jobs_.size() &&
+                         (astc_jobs_[i].as_bc3 || astc_jobs_[i].wide) && astc_jobs_[i].dst_image == j.dst_image);
                 ctx_->CmdCopyBufferToImage(cb, bc3_scratch_buf_, j.dst_image,
                                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions);
             } else {
@@ -3067,6 +2978,9 @@ void TextureCache::FlushAstcBatch(VkCommandBuffer cb) {
                              0, nullptr,
                              static_cast<uint32_t>(astc_barrier_scratch_.size()),
                              astc_barrier_scratch_.empty() ? nullptr : astc_barrier_scratch_.data());
+    if (has_jobs || !astc_pending_finalize_.empty()) {
+        astc_last_used_frame_ = cur_frame_;
+    }
     ResetAstcBatchState();
 }
 
@@ -3347,7 +3261,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
         if (info.vk_fmt == VK_FORMAT_UNDEFINED) return 0;
         const bool volume = tex_type == 2u;
         const uint32_t layers = tex_type == 8u ? depth * 6u : tex_type == 3u ? 6u :
-                                tex_type == 5u ? depth : 1u;
+                                (tex_type == 5u || tex_type == 4u) ? depth : 1u;
         const uint32_t slices = volume ? depth : 1u;
         const uint32_t max_slices = (ctx_->max_image_dim_3d > 2048u) ? ctx_->max_image_dim_3d : 2048u;
         if (!layers || !slices || layers > 2048 || slices > max_slices) return 0;
@@ -3605,13 +3519,18 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     }
 
     const uint32_t max_3d = (ctx_->max_image_dim_3d > 0u) ? ctx_->max_image_dim_3d : 2048u;
+    const uint32_t max_1d = (ctx_->props.limits.maxImageDimension1D > 0u) ? ctx_->props.limits.maxImageDimension1D : 16384u;
+    const bool is_1d = (tex_type == 0u && height == 1u && width <= max_1d &&
+                        !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u);
+    const bool is_1d_array = (tex_type == 4u && height == 1u && width <= max_1d && depth >= 1u && depth <= 2048u &&
+                              !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u);
     const bool is_3d = (tex_type == 2u && depth > 1u &&
                         width <= max_3d && height <= max_3d && depth <= max_3d && !fi.is_astc);
     const bool is_cube = (tex_type == 3u && width == height);
     const bool is_cube_array = (tex_type == 8u && width == height && depth >= 1u && depth <= 32u);
     const bool is_2d_array = (tex_type == 5u && depth >= 1u && depth <= 2048u);
     const uint32_t eff_depth = is_3d ? depth : 1u;
-    const uint32_t eff_layers = is_cube_array ? (depth * 6u) : (is_cube ? 6u : (is_2d_array ? depth : 1u));
+    const uint32_t eff_layers = is_cube_array ? (depth * 6u) : (is_cube ? 6u : ((is_2d_array || is_1d_array) ? depth : 1u));
     const uint32_t bw = (width + fi.block_w - 1u) / fi.block_w;
     const uint32_t bh = (height + fi.block_h - 1u) / fi.block_h;
     const size_t slice_bytes = static_cast<size_t>(bw) * bh * fi.bpb;
@@ -3642,11 +3561,13 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     const bool use_gpu_astc = fi.is_astc && !is_3d && ClaimAstcWorkspace();
     const bool stream_astc = use_gpu_astc && (width > AstcTiles::kExtent || height > AstcTiles::kExtent ||
                                               linear_bytes > kMaxScratchBytes);
-    const bool stream_linear = !is_3d && !block_linear && !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u &&
+    const bool stream_linear = !is_3d && !is_1d && !is_1d_array && !block_linear && !fi.is_astc &&
+                               fi.block_w == 1u && fi.block_h == 1u &&
                                linear_bytes > kMaxScratchBytes && linear_bytes <= (256ull << 20) &&
                                width <= ctx_->props.limits.maxImageDimension2D &&
                                height <= ctx_->props.limits.maxImageDimension2D;
-    const bool stream_bl_2d = !is_3d && block_linear && !fi.is_astc && fi.block_w == 1u && fi.block_h == 1u &&
+    const bool stream_bl_2d = !is_3d && !is_1d && !is_1d_array && block_linear && !fi.is_astc &&
+                              fi.block_w == 1u && fi.block_h == 1u &&
                               linear_bytes > kMaxScratchBytes && linear_bytes <= (256ull << 20) &&
                               width <= ctx_->props.limits.maxImageDimension2D &&
                               height <= ctx_->props.limits.maxImageDimension2D &&
@@ -4019,9 +3940,13 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     const uint8_t* upload_ptr = linear_tmp;
     size_t upload_bytes = total_dst_bytes;
     VkFormat upload_vk_fmt = fi.vk_fmt;
+    const auto target = fi.is_astc ? codec::Storage({fi.block_w, fi.block_h}, width, height, eff_layers, srgb)
+                                   : codec::Target{};
+    const VkFormat decoded_format = target.wide ? VK_FORMAT_R16G16B16A16_UNORM :
+                                    srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     bool astc_as_bc3 = false;
     if (use_gpu_astc) {
-        astc_as_bc3 = (width >= 64u && height >= 64u);
+        astc_as_bc3 = target.bc3;
         size_t need_jobs = astc_jobs_.size();
         for (uint32_t m = 0; m < mip_levels; ++m) {
             if (stream_astc) {
@@ -4039,8 +3964,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
             uint32_t mc = (kAstcAtlasW / tw > 0u) ? (kAstcAtlasW / tw) : 1u;
             uint32_t mr = (kAstcAtlasH / th > 0u) ? (kAstcAtlasH / th) : 1u;
             uint32_t max_ch = mc * mr;
-            if (astc_as_bc3) {
-                const size_t bcs = static_cast<size_t>((mips[m].width + 3u) >> 2) * ((mips[m].height + 3u) >> 2) * 16u;
+            if (astc_as_bc3 || target.wide) {
+                const size_t bcs = target.wide ? size_t(mips[m].width)*mips[m].height*8u :
+                    size_t((mips[m].width + 3u) >> 2) * ((mips[m].height + 3u) >> 2) * 16u;
                 const uint32_t mbc = (bcs > 0u) ? static_cast<uint32_t>(kBc3ScratchBytes / bcs) : UINT32_MAX;
                 if (mbc < max_ch) max_ch = mbc;
             }
@@ -4052,30 +3978,33 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
             return nullptr;
         }
         upload_vk_fmt = astc_as_bc3 ? (srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK)
-                                    : (srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM);
+                                    : decoded_format;
         upload_ptr = linear_tmp;
         upload_bytes = total_dst_bytes;
     } else if (fi.is_astc) {
-        const size_t rgba_slice = static_cast<size_t>(width) * height * 4u;
+        const size_t rgba_slice = size_t(width)*height*(target.wide ? 8u : 4u);
+        upload_vk_fmt = decoded_format;
         const size_t rgba_bytes = rgba_slice * eff_layers;
         if (!EnsureScratchAstc(rgba_bytes)) return cache_fallback("astc_32m");
         const uint64_t ta0 = platform::NowNs();
         for (uint32_t l = 0; l < eff_layers; ++l) {
-            Tegra::Texture::ASTC::Decompress(
-                std::span<const uint8_t>(linear_tmp + static_cast<size_t>(l) * slice_bytes, slice_bytes),
-                width, height, 1u, fi.block_w, fi.block_h,
-                std::span<uint8_t>(scratch_astc_ + static_cast<size_t>(l) * rgba_slice, rgba_slice));
+            const std::span<const uint8_t> input{linear_tmp + size_t(l)*slice_bytes, slice_bytes};
+            const std::span<uint8_t> output{scratch_astc_ + size_t(l)*rgba_slice, rgba_slice};
+            const codec::AstcFootprint fp{fi.block_w, fi.block_h};
+            const bool ok = target.wide ? codec::DecodeAstc16(input, fp, width, height, output) :
+                                          codec::DecodeAstc(input, fp, width, height, srgb, output);
+            if (!ok) return cache_fallback("astc_input");
         }
         const uint64_t ta1 = platform::NowNs();
         frame_astc_ns_ += (ta1 - ta0);
-        // Re-compress ASTC textures >= 64x64 to native BC3 (4x less VRAM & 4x less GPU bandwidth!)
-        if (width >= 64u && height >= 64u) {
+        if (target.bc3) {
             const size_t bc3_slice = static_cast<size_t>((width + 3u) >> 2) * ((height + 3u) >> 2) * 16u;
             const size_t bc3_bytes = bc3_slice * eff_layers;
             if (EnsureScratchLinear(bc3_bytes)) {
                 for (uint32_t l = 0; l < eff_layers; ++l) {
-                    EncodeRgba8ToBc3(scratch_astc_ + static_cast<size_t>(l) * rgba_slice,
-                                     width, height, scratch_linear_ + static_cast<size_t>(l) * bc3_slice);
+                    if (!codec::EncodeBc3({scratch_astc_ + size_t(l)*rgba_slice, rgba_slice}, width, height,
+                                          {scratch_linear_ + size_t(l)*bc3_slice, bc3_slice}))
+                        return cache_fallback("astc_output");
                 }
                 frame_bc3_ns_ += (platform::NowNs() - ta1);
                 upload_ptr = scratch_linear_;
@@ -4166,7 +4095,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ici.flags = (is_cube || is_cube_array) ? static_cast<VkImageCreateFlags>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) : 0u;
-    ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+    ici.imageType = is_3d ? VK_IMAGE_TYPE_3D : ((is_1d || is_1d_array) ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
     ici.format = upload_vk_fmt;
     ici.extent = {subchain ? mips[first_upload_mip].width : width,
                   subchain ? mips[first_upload_mip].height : height, eff_depth};
@@ -4241,7 +4170,9 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                           : (is_cube_array ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                                            : (is_cube ? VK_IMAGE_VIEW_TYPE_CUBE
                                                       : (is_2d_array ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
-                                                                     : VK_IMAGE_VIEW_TYPE_2D)));
+                                                                     : (is_1d_array ? VK_IMAGE_VIEW_TYPE_1D_ARRAY
+                                                                                    : (is_1d ? VK_IMAGE_VIEW_TYPE_1D
+                                                                                             : VK_IMAGE_VIEW_TYPE_2D)))));
     ivci.format = upload_vk_fmt;
     if (swizzle_bits != 0) {
         ivci.components.r = map_swiz(swizzle_bits);
@@ -4530,7 +4461,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                     tiles.Visit([&](const AstcTiles::Tile& t) {
                         QueueAstcMipLayers(cb, va + t.offset, size_t(t.cols) * t.rows * 16,
                                            fi.block_w, fi.block_h, t.width, t.height, t.cols, t.rows,
-                                           tex.image, m, l, 1u, astc_as_bc3,
+                                           tex.image, m, l, 1u, astc_as_bc3, srgb, target.wide,
                                            {static_cast<int32_t>(t.x), static_cast<int32_t>(t.y), 0});
                         return true;
                     });
@@ -4541,7 +4472,7 @@ const CachedTexture* TextureCache::UploadFromTic(VkCommandBuffer cb, uint64_t gp
                                fi.block_w, fi.block_h,
                                mips[m].width, mips[m].height,
                                mips[m].blocks_w, mips[m].blocks_h,
-                               tex.image, m, 0u, eff_layers, astc_as_bc3);
+                               tex.image, m, 0u, eff_layers, astc_as_bc3, srgb, target.wide);
         }
         astc_pending_finalize_.push_back({tex.image, VK_IMAGE_ASPECT_COLOR_BIT, 0u, mip_levels, 0u, eff_layers});
     } else if (mip_levels > 1u && block_linear) {
@@ -5134,7 +5065,7 @@ void TextureCache::RefreshSparseArray(VkCommandBuffer cb, int32_t sidx, const ui
 
             if (sa.use_gpu_astc) {
                 QueueAstcMipLayers(cb, stage_va, m_slice, sa.block_w, sa.block_h,
-                                   mw, mh, mbw, mbh, sa.image, dst_mip, l, 1u, sa.astc_as_bc3);
+                                   mw, mh, mbw, mbh, sa.image, dst_mip, l, 1u, sa.astc_as_bc3, sa.srgb, false);
             } else {
                 VkBufferImageCopy b2i{};
                 b2i.bufferOffset = stage_off;
