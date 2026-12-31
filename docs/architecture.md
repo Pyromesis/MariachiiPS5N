@@ -58,11 +58,11 @@ Mariachii implements its entire 60 FPS parallel PS5-native runtime and hardware 
 | **PS5_Mesa (RADV + ACO) & PS5_Vulkan** | **Our open-source companion repos** (`libvulkan_radeon.ps5.a` + open runtime/packaging) | Open-source PS5 RADV (`VK_EXT_descriptor_buffer`, `VK_KHR_dynamic_rendering`, `VK_KHR_display` WSI, native sparse residency) + `PS5_Vulkan` open `libc.prx` stub/title packaging |
 | **Tegra Register & Format Semantics (Pillar 1)** | **Clean-room Maxwell/Ampere rules** | `gpu/tegra_regs.h`, `gpu/stage1_*`, `shader/pipeline_cache.cpp` |
 | **Tegra Block-Linear Math & Sparse Textures (Pillar 2)** | **Reuse pure math + PS5-native GPU ASTC/BC3 & sparse** | `gpu/tegra_swizzle.{h,cpp}`, `gpu/texture_cache.{h,cpp}`, `gpu/astc_gpu_shaders.h` |
-| **Shader Compiler** | **Clean-room SM86/SM53 SASS → SPIR-V 1.5** | `shader/native/`, `shader/nx2_sass_compiler.{h,cpp}` (feeds RADV ACO directly via `shader/pipeline_cache.{h,cpp}`) |
-| **GPU Parallel Engine (Pillar 3)** | **Built from scratch for PS5 Pro** | 5-TU `gpu/stage1_*`, `gpu/mme64_jit.*`, 8-TU `gpu/parallel_recorder_*`, `gpu/ubo_ring.*` (`288 MiB` 3-slice demand-sparse UBO ring) |
+| **Shader Compiler** | **Clean-room SM86/SM53 SASS → SPIR-V 1.5** | `shader/native/` (`maxwell{,_mem,_alu}.cpp`), `shader/nx2_sass_compiler.{h,cpp}` (feeds RADV ACO/GPL directly via 3-TU `shader/pipeline_cache{,_compute,_gpl}.cpp`) |
+| **GPU Parallel Engine (Pillar 3)** | **Built from scratch for PS5 Pro** | 8-TU `gpu/stage1_*`, `gpu/mme64_jit.*`, modular `gpu/parallel_recorder_*` (lean `<= 1,100L` public header), `gpu/ubo_ring.*` (`288 MiB` 3-slice demand-sparse UBO ring) |
 | **Hardware Video (Host1x)** | **Self-contained Host1x / NVDEC / VIC** | `video/host1x_{cdma,nvdec,vic}.{h,cpp}` (H.264 / VP9 decoding & VIC compositing) |
-| **CPU JIT** | **Built from scratch** | 5-TU `cpu/a64_jit*`, `cpu/x64_emitter.*`, `cpu/jit_memory.*` (shared `1024 MiB` lazy-committed RX/RW cache) |
-| **Memory & HLE Kernel / Services** | **Built from scratch (hardware-verified)** | `memory/guest_memory.*`, `kernel/microkernel.*`, `kernel/clock_domains.h`, `kernel/ipc_hle.*` + modular `kernel/ipc_*`, `loader/*` |
+| **CPU JIT** | **Built from scratch** | 9-TU `cpu/a64_jit*` (split scalar FP + 4 AdvSIMD units), `cpu/x64_emitter.*`, `cpu/jit_memory.*` (shared `1024 MiB` lazy-committed RX/RW cache) |
+| **Memory & HLE Kernel / Services** | **Built from scratch (hardware-verified)** | 6-TU `memory/guest_memory*`, 5-TU `kernel/microkernel*`, `kernel/clock_domains.h`, lean `kernel/ipc_hle.h` (`<= 1,100L`) + thin `kernel/ipc_hle.cpp` (`<= 2,500L`) + modular `kernel/ipc_*`, `loader/*` |
 | **Launcher, Overlay & Keyboard UI** | **Built from scratch (SDF Vulkan UI)** | `ui/` (`Jardín`/`Sol` overlay, Jardin Keyboard `swkbd` HLE, controller viewer, GameDB) |
 
 ## Actual Directory Structure

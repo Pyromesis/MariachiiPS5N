@@ -271,7 +271,7 @@ VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation ctest --test-dir build-host --out
 
 On the audit desktop the implicit `VK_LAYER_DUAL3080_offload` layer requested swapchain support without a surface in headless tests. Prefix the validation command with `VK_LOADER_LAYERS_DISABLE=VK_LAYER_DUAL3080_offload` to isolate the direct GPU path on that machine. Keep the validation layer enabled.
 
-**Built-in test coverage (`host/tests_main.cpp`):**
+**Built-in test coverage (`host/tests_main.cpp` + `host/tests_{core_swizzle,loader_shader,media_gpu,perf_framegen}.cpp` + `host/a64_jit_tests*.cpp`):**
 - `TestGmmuTable`: 64 KiB / 4 KiB GPU virtual-address translation and TLB epoch invalidation.
 - `TestMme64JitParity`: x86-64 Zen 2 MME64 JIT vs. reference MME64 interpreter parity.
 - `RunA64JitTests` (`host/a64_jit_tests.cpp`): runs small A64 programs through the real A64→x64 JIT on Linux (scalar and SIMD FP arithmetic, rounding and conversion forms, literal loads, sNaN/qNaN `FMAXNM`/`FMINNM`) against host-computed results.
@@ -286,7 +286,7 @@ On the audit desktop the implicit `VK_LAYER_DUAL3080_offload` layer requested sw
   ./build-host/mariachii-host-tests /tmp/bug.mframe
   ```
 
-When fixing a bug in `gmmu_table.h`, `mme64*`, `tegra_swizzle*`, or `shader/`, add a regression check in `host/tests_main.cpp` so it runs on every future change.
+When fixing a bug in `gmmu_table.h`, `mme64*`, `tegra_swizzle*`, or `shader/`, add a regression check in the matching domain TU (`host/tests_{core_swizzle,loader_shader,media_gpu,perf_framegen,main}.cpp`) so it runs on every future change.
 
 ---
 
@@ -351,49 +351,49 @@ VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
 
 ---
 
-## 4. Modular Multi-TU Splits (Fast Incremental Rebuilds)
+## 4. Modular Multi-TU Splits & Permanent Guardrail (Fast Incremental Rebuilds)
 
-Large subsystems are split into focused translation units so incremental PS5 (`PGO=use` or `PS5_PGO=off`) and Linux host rebuilds only recompile the touched unit:
+Every eligible first-party file is bounded by `tools/check_modularity.py` (`<= 2,800` physical lines and `<= 163,840` bytes / `160 KiB`, plus specialized ceilings `gpu/parallel_recorder.h <= 1,100L`, `kernel/ipc_hle.h <= 1,100L`, and `kernel/ipc_hle.cpp <= 2,500L`), enforced automatically via CTest (`modularity_guardrail` and `modularity_guardrail_tests`). Keep edits scoped to the matching translation unit and private `*_internal.h` / `*_state.h` headers so incremental PS5 (`PGO=use` or `PS5_PGO=off`) and Linux host rebuilds never recompile unrelated subsystems:
 
-### 8-TU `ParallelRecorder` (`gpu/parallel_recorder_*`)
-The former monolithic `gpu/parallel_recorder.cpp` is split into **eight translation units** sharing `gpu/parallel_recorder_internal.h`, `gpu/parallel_recorder_resolve_internal.h`, and `gpu/parallel_recorder_frame_internal.h`:
+### Modular `ParallelRecorder` (`gpu/parallel_recorder_*`, public `gpu/parallel_recorder.h <= 1,100L`)
+Public consumers include only the lean `gpu/parallel_recorder.h` contract; private mutable state and helpers live in `gpu/parallel_recorder_{internal,rt_internal,resolve_internal,resolve_state,compute_state,frame_internal,frame_record,upload}.h` and `gpu/recorder_*_inl.h`:
 
-| File | Responsibility |
-|---|---|
-| `gpu/parallel_recorder_internal.h` | Shared internal helpers, constants, and struct helpers |
-| `gpu/parallel_recorder_resolve_internal.h` | Shared helpers between graphics/texture resolution and compute dispatch resolution |
-| `gpu/parallel_recorder_frame_internal.h` | Shared helpers between frame recording/splitting and submission/present/readback |
-| `gpu/parallel_recorder_init.cpp` | `Init` / `Shutdown`, Vulkan pools, rings, staging buffers, worker thread startup |
-| `gpu/parallel_recorder_rt.cpp` | `rt_pool_`, `vol_pool_`, `depth_pool_`, layout transitions, retirement, self-sample scratch |
-| `gpu/parallel_recorder_ssbo.cpp` | Persistent `ssbo_pool_` resolution, copy-on-change, compute UBO/SSBO binding |
-| `gpu/parallel_recorder_resolve.cpp` | Parallel 4-worker VB/IB/pipeline & TIC/TSC texture resolution, ASTC→BC3 dispatch |
-| `gpu/parallel_recorder_resolve_cs.cpp` | Compute dispatch resolution sharing canonical SSBO/aliasing helpers across parallel, serial, and capture paths |
-| `gpu/parallel_recorder_draws.cpp` | Stage 2 worker secondary CB recording (VK 1.3 dynamic state, `VK_EXT_vertex_input_dynamic_state`, descriptor buffer writes) |
-| `gpu/parallel_recorder_frame.cpp` | Stage 3 pass recording, large-pass splitting, barriers, and compute/mesh execution |
-| `gpu/parallel_recorder_frame_submit.cpp` | Frame submission, WSI blit/present, readback, debug server & `.mframe` hooks |
+| Group | Translation Units | Responsibility |
+|---|---|---|
+| **Lifecycle & Workers** | `init`, `workers`, `worker_bindings`, `invalidation` | `Init`/`Shutdown`, pools/rings, CCX-1 worker threads, invalidation |
+| **Render Targets & Images** | `rt`, `depth_volume`, `image_copies`, `image_history`, `promotions` | `rt_pool_`/`vol_pool_`/`depth_pool_`, layout transitions, copies, history & promotions |
+| **Storage & Bindless** | `ssbo`, `storage_ranges`, `storage_readback`, `storage_sync`, `bindless` | Persistent `ssbo_pool_`, GPU-written ranges, readbacks, sync barriers, bindless TIC heap |
+| **Resolve & Compute** | `resolve`, `resolve_buffers`, `resolve_presync`, `resolve_tex`, `resolve_completion`, `resolve_cs`, `compute_bindings`, `compute_workers`, `pipeline_compile` | Parallel 4-worker VB/IB/pipeline/TIC resolution, compute dispatch resolution, async ACO/GPL compile |
+| **Draw & Frame Recording** | `draws`, `frame`, `frame_passes`, `frame_compute`, `frame_copies`, `frame_submit`, `present` | Stage 2 secondary CBs, Stage 3 pass/compute/copy recording, single-submit WSI present & readback |
 
-### 5-TU `Stage1FrontEnd` (`gpu/stage1_*`)
-Split across `gpu/stage1_internal.h` and five `.cpp` files:
-- `gpu/stage1_front.cpp` — frontend entry/orchestration and shared state
-- `gpu/stage1_gpfifo.cpp` — GPFIFO parsing and MME64 dispatch
-- `gpu/stage1_maxwell3d.cpp` — Maxwell3D register file, `ClearSurface`, and `RenderEnable`
-- `gpu/stage1_compute_dma.cpp` — compute and DMA engine method handling
+### 8-TU `Stage1FrontEnd` (`gpu/stage1_*`)
+Split across `gpu/stage1_internal.h` and eight `.cpp` files:
+- `gpu/stage1_front.cpp` — frontend initialization, frame exchange/begin/end, and snapshot save/restore
+- `gpu/stage1_channel.cpp` — channel switching, cbuf frame cache, TIC/TSC pool snapshots, semaphores, and parking
+- `gpu/stage1_gpfifo.cpp` — GPFIFO parsing and MME64 macro dispatch
+- `gpu/stage1_maxwell3d.cpp` — Maxwell3D register file, `ClearSurface`, `RenderEnable`, and inline upload
+- `gpu/stage1_fermi2d_dma.cpp` — Fermi2D (`0x2D`) blitter and Kepler/Ampere DMA (`0xB5`) copy subchannels
+- `gpu/stage1_compute_dma.cpp` — compute engine method handling and macro fast paths
 - `gpu/stage1_pass_emit.cpp` — Stage 1 UBO ring snapshots and `PassBatch` / `DrawPacket` emission
+- `gpu/stage1_vb_ranges.cpp` — MSAA/recent-RT tracking, VB range indexing/folding, and pre-snapshotting
 
-### 5-TU `A64Jit` (`cpu/a64_jit*`)
-Split across `cpu/a64_jit_internal.h` and five `.cpp` files:
+### 9-TU `A64Jit` (`cpu/a64_jit*`)
+Split across `cpu/a64_jit_internal.h` and nine `.cpp` files:
 - `cpu/a64_jit.cpp` — core dispatcher, cache lifecycle, and shared emission entry points
 - `cpu/a64_jit_int.cpp` — integer ALU, bitfield, multiply/divide, and control flow
-- `cpu/a64_jit_fp_simd.cpp` — scalar FP/FMA and NEON AdvSIMD
+- `cpu/a64_jit_fp_scalar.cpp` — scalar FP/FMA/fixed-point/FPCR/FPSR and FP/SIMD dispatch router
+- `cpu/a64_jit_simd_{fp,int,shift,ldst}.cpp` — AdvSIMD FP, integer ALU/3-diff, shift/permute/table, and load/store/crypto units
 - `cpu/a64_jit_mem_atomic.cpp` — loads/stores, exclusives (`LDXR`/`STXR`/`LDXP`/`STXP`), and LSE atomics
-- `cpu/a64_jit_tier2.cpp` — Tier-2 promotion and helper/optimization passes
+- `cpu/a64_jit_tier2.cpp` — Tier-2 promotion and optimization passes
 
-### Domain-Split `IpcHle` (`kernel/ipc_*`)
-`kernel/ipc_hle.cpp` is kept as a thin CMIF/TIPC transport & router (**`<= 2,500` lines**), delegating service handlers into domain-specific modules and classifying fallbacks via the explicit `FallbackPolicy` registry (never add inline monolith handlers back into `kernel/ipc_hle.cpp`):
-- Core transport & shared state: `kernel/ipc_hle.{h,cpp}`, `kernel/ipc_hle_internal.h`, `kernel/ipc_hle_gpu.cpp`, `kernel/ipc_hle_state.cpp`, `kernel/ipc_pad.cpp`
-- Service modules (`.h`/`.cpp` pairs): `kernel/ipc_{hid,gpu_va,save_fs,audio,nvdrv,vi,video,fs,am,sys,account_net,gpu_submit}.{h,cpp}`
+### 6-TU `GuestMemory`, 5-TU `Microkernel`, Modular Shaders & Domain-Split `IpcHle`
+- **`GuestMemory` (`memory/guest_memory_internal.h`):** `guest_memory.cpp` (lifecycle/mapping), `_fault.cpp` (SIGSEGV fault recovery/dirty bitmap), `_residency.cpp` (cold-band hysteresis/reclaim), `_swap.cpp` (KSM/flex slabs/swap I/O), `_burst.cpp`, and `_packer.cpp` (zstd1 background packer).
+- **`Microkernel` (`kernel/microkernel_internal.h`):** `microkernel.cpp` (scheduler/lifecycle), `_sync.cpp` (mutex/condvar/arbiter), `_debug.cpp`, `_mem.cpp`, and `_svc.cpp` (SVC dispatch).
+- **`IpcHle` (`kernel/ipc_hle.h <= 1,100L`, `kernel/ipc_hle.cpp <= 2,500L`):** thin CMIF/TIPC router + private state headers (`kernel/ipc_hle_{internal,service_state,gpu_state,gpu_internal}.h`), `kernel/ipc_{hle_gpu,hle_gpu_render,hle_state,pad,nvdrv_nx2}.cpp`, and domain service modules `kernel/ipc_{hid,gpu_va,save_fs,audio,nvdrv,vi,video,fs,am,sys,account_net,gpu_submit}.{h,cpp}`.
+- **Native Shader Compiler & Pipeline Cache:** `shader/native/maxwell{,_mem,_alu}.cpp` (`maxwell_internal.h`) and `shader/pipeline_cache{,_compute,_gpl}.cpp` (`pipeline_cache_internal.h`).
+- **Loader, Platform & Tooling:** `loader/nup_archive{,_stream}.cpp`, `platform/tester_client{,_bundle,_upload}.cpp`, `tools/hot_lab{,_ab}.py`, `tools/tester_hub/db{,_core,_reports,_ai_queue,_maintenance}.py`, and modular `host/` replay (`mariachii_replay.cpp` + `replay_*.cpp`) and test suites.
 
-Keep edits scoped to the appropriate TU and avoid bloating shared headers (`gpu/parallel_recorder.h`, `gpu/parallel_recorder_internal.h`, `gpu/parallel_recorder_resolve_internal.h`, `gpu/parallel_recorder_frame_internal.h`, `gpu/stage1_internal.h`, `cpu/a64_jit_internal.h`, `kernel/ipc_hle_internal.h`) with non-inline helpers so parallel ninja builds stay fast.
+Run `python3 -B tools/check_modularity.py` locally (or `ctest --test-dir build-host -R modularity_guardrail`) before every commit to keep file sizes and header fan-out disciplined.
 
 ---
 
