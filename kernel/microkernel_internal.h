@@ -6,6 +6,7 @@
 
 #include "kernel/microkernel.h"
 #include "kernel/deadline_sched.h"
+#include "platform/hot_config.h"
 
 #include <cstdint>
 #include <pthread.h>
@@ -21,6 +22,11 @@ inline int HorizonToPs5Prio(int32_t /*hprio*/) {
     // GPU/WSI 340..384 and above background packers 720..730) prevents real-time starvation of lower-
     // priority guest threads while they hold short emulator/libc locks (ArbBucket, ipc_mtx, malloc).
     return sched::kPrioGuestUniform;
+}
+
+inline uint64_t HostAffinityMaskForCoreMask(uint64_t cmask, uint32_t fallback_core) {
+    return sched::GuestDispatchMask(cmask, fallback_core, HOT_PARAM(aff_guest_mask),
+                                    HOT_PARAM(aff_guest_assist_cpu));
 }
 
 inline void InitPiMutex(pthread_mutex_t* mtx) {

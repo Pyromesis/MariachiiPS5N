@@ -466,6 +466,8 @@ set(MARIACHII_MICROKERNEL_SOURCES
     "${MARIACHII_ROOT}/kernel/microkernel.cpp"
     "${MARIACHII_ROOT}/kernel/microkernel_sync.cpp"
     "${MARIACHII_ROOT}/kernel/microkernel_debug.cpp"
+    "${MARIACHII_ROOT}/kernel/microkernel_mem.cpp"
+    "${MARIACHII_ROOT}/kernel/microkernel_svc.cpp"
 )
 
 set(MARIACHII_IPC_HLE_SOURCES
