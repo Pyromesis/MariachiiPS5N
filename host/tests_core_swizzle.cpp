@@ -476,6 +476,78 @@ void TestMframeRoundTrip() {
               result.pages.size() == (fail ? 0u : 3u), "missing coverage in extended capture");
     }
 
+    // Speculative tail sweeps (e.g. 256 KiB shader sweep crossing an unmapped CPU guard past
+    // a 64 KiB padded GMMU entry) must fall back to per-page reads, preserve every mapped page
+    // in the same 64 KiB unit, and strip unreadable tail pages without setting
+    // kMframeSnapshotReadFailed — while an unreadable required page 0 must still fail.
+    {
+        constexpr uint64_t kShaderStart = kVbCpu + 0x2D000ull; // 3 pages before 64 KiB boundary (0x130000)
+        constexpr uint64_t kGuardStart  = kVbCpu + 0x30000ull; // 13 unmapped tail pages in padded 64 KiB GMMU
+        constexpr uint64_t kShaderMapEnd = kVbCpu + 0x3D000ull;
+        auto sample = in;
+        sample.buffers.clear();
+        sample.texture_ranges.clear();
+        sample.reads = nullptr;
+        auto sdraws = draws;
+        sdraws[0].vs_gpu_va = kShaderStart;
+        sample.draws = &sdraws;
+        struct GuardCtx {
+            const uint8_t* base;
+            uint64_t guard_start;
+            uint64_t map_end;
+            bool fail_page0;
+            uint64_t page0;
+        } gctx{fastmem.data(), kGuardStart, kShaderMapEnd, false, kShaderStart};
+        sample.translate_user = &gctx;
+        sample.translate_span = [](uint64_t gva, uint64_t* contig, void* ctx) -> uint64_t {
+            const auto& g = *static_cast<const GuardCtx*>(ctx);
+            if (gva >= kVbCpu && gva < kVbCpu + 0x10000ull) {
+                *contig = (kVbCpu + 0x10000ull) - gva;
+                return gva;
+            }
+            if (gva >= kShaderStart && gva < g.map_end) {
+                *contig = g.map_end - gva;
+                return gva;
+            }
+            *contig = 0;
+            return 0;
+        };
+        sample.read_guest = [](const uint8_t* p, size_t n, uint8_t* dst, void* ctx) -> const uint8_t* {
+            const auto& g = *static_cast<const GuardCtx*>(ctx);
+            const uint64_t lo = static_cast<uint64_t>(p - g.base);
+            const uint64_t hi = lo + n;
+            if (g.fail_page0 && lo <= g.page0 && hi > g.page0) return nullptr;
+            if (hi > g.guard_start && lo < g.map_end) return nullptr;
+            std::memcpy(dst, p, n);
+            return dst;
+        };
+        for (const bool delta : {false, true}) {
+            std::unordered_map<uint64_t, uint64_t> hashes;
+            sample.delta_page_hashes = delta ? &hashes : nullptr;
+            sample.is_delta_frame = false;
+            gctx.fail_page0 = false;
+            std::vector<uint8_t> wire;
+            gpu::MframeData res;
+            CHECK(gpu::CaptureMframeToBuffer(sample, &wire) &&
+                  gpu::LoadMframeFromBuffer(wire.data(), wire.size(), &res),
+                  "speculative guard capture failed (delta=%d)", delta);
+            CHECK((res.hdr.flags & gpu::kMframeSnapshotReadFailed) == 0u,
+                  "speculative tail hole poisoned completeness (delta=%d flags=0x%x)", delta, res.hdr.flags);
+            // Expect 3 required VB pages + 3 mapped shader pages (0x12d000..0x12f000); 13 guard pages stripped.
+            CHECK(res.pages.size() == 6u,
+                  "speculative tail page count mismatch (delta=%d got=%zu exp=6)", delta, res.pages.size());
+
+            // Now fail required shader page 0: must still report kMframeSnapshotReadFailed.
+            gctx.fail_page0 = true;
+            hashes.clear();
+            CHECK(gpu::CaptureMframeToBuffer(sample, &wire) &&
+                  gpu::LoadMframeFromBuffer(wire.data(), wire.size(), &res),
+                  "required page0 fail capture failed (delta=%d)", delta);
+            CHECK((res.hdr.flags & gpu::kMframeSnapshotReadFailed) != 0u,
+                  "required shader page 0 failure was not flagged (delta=%d)", delta);
+        }
+    }
+
     // Cross two chunk boundaries with incompressible recorded vertex data.
     std::vector<uint8_t> vertices((2u << 20) + 256u);
     uint32_t seed = 12345;

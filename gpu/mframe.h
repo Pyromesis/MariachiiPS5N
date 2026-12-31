@@ -51,6 +51,10 @@ struct MframePageRecord {
     // fails. Such records carry no guest data. The loader reports the flag
     // above and strips the record before any replay can seed memory with it.
     static constexpr uint64_t kUnavailable = 1ull << 63;
+    // Unreadable page from a speculative sweep tail (e.g. 256 KiB shader or
+    // 512 KiB TIC sweep extending past the mapped CPU backing of a 64 KiB
+    // padded GMMU entry). Stripped on load without failing capture completeness.
+    static constexpr uint64_t kSpeculativeHole = 1ull << 62;
     uint64_t cpu_va = 0; // 4 KiB aligned guest CPU VA
     // followed by 4096 raw bytes
 };

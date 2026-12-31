@@ -758,16 +758,20 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
     const size_t max_pages = max_page_bytes / 4096u;
     std::unordered_set<uint64_t> page_set;
     page_set.reserve(16384);
+    std::unordered_set<uint64_t> required_pages;
+    required_pages.reserve(16384);
 
-    auto add_gpu_range = [&](uint64_t gva, uint64_t bytes) {
+    auto add_gpu_range = [&](uint64_t gva, uint64_t bytes, bool speculative_tail = false) {
         if (gva < 0x100000ull || bytes == 0 || bytes > UINT64_MAX - gva) return;
         uint64_t done = 0;
+        bool first_page = true;
         while (done < bytes) {
             uint64_t contig = 0;
             const uint64_t cpu = in.translate_span(gva + done, &contig, in.translate_user);
             if (cpu < 0x100000ull || cpu >= 0x4000000000ull || contig == 0) {
                 // A sparse mapping can have resident pages after a hole.
                 done += std::min<uint64_t>(bytes - done, 4096 - ((gva + done) & 4095));
+                first_page = false;
                 continue;
             }
             const uint64_t take = std::min<uint64_t>({bytes - done, contig, 0x4000000000ull - cpu});
@@ -779,17 +783,21 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
                     return;
                 }
                 page_set.insert(p);
+                if (!speculative_tail || first_page) required_pages.insert(p);
+                first_page = false;
             }
             done += take;
         }
     };
 
     // 1. Collect all shader code pages (VS/GS/FS/Task/Mesh/CS) — 256 KiB per unique shader VA
-    //    (compute shaders past 64 KiB exist; neighbours overlap, so the union stays small)
+    //    (compute shaders past 64 KiB exist; neighbours overlap, so the union stays small).
+    //    Tail pages beyond page 0 are speculative so padded 64 KiB GMMU tails past mapped CPU
+    //    memory do not poison capture completeness.
     std::unordered_set<uint64_t> seen_sh;
     auto add_shader = [&](uint64_t va) {
         if (va >= 0x100000ull && seen_sh.insert(va).second) {
-            add_gpu_range(va, 262144ull);
+            add_gpu_range(va, 262144ull, true);
         }
     };
     for (const auto& d : *in.draws) {
@@ -813,10 +821,10 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
             if (mi.mesh_prim_hdr_va) add_gpu_range(mi.mesh_prim_hdr_va, 80u);
         }
         if (dr.tic_pool_va >= 0x100000ull && seen_tic_pool.insert(dr.tic_pool_va).second) {
-            add_gpu_range(dr.tic_pool_va, 512ull * 1024); // up to 16384 TICs
+            add_gpu_range(dr.tic_pool_va, 512ull * 1024, true); // up to 16384 TICs
         }
         if (dr.tsc_pool_va >= 0x100000ull && seen_tsc_pool.insert(dr.tsc_pool_va).second) {
-            add_gpu_range(dr.tsc_pool_va, 128ull * 1024); // up to 4096 TSCs
+            add_gpu_range(dr.tsc_pool_va, 128ull * 1024, true); // up to 4096 TSCs
         }
         // Guest cbufs (when not already snapshotted into ubo_ring_)
         const uint32_t st_end = dr.tess ? 5u : 3u;
@@ -843,9 +851,10 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
                 const uint64_t ce = (static_cast<uint64_t>(dr.ib_first) + (*in.draws)[di].vertex_count) * isz;
                 if (ce > ib_bytes) ib_bytes = ce;
             }
+            const bool ib_spec = (ib_bytes < 4096u);
             if (ib_bytes < 4096u) ib_bytes = 65536u;
             if (ib_bytes > 2097152u) { ib_bytes = 2097152u; flags |= kMframeGeometryLimit; }
-            add_gpu_range(dr.ib_gpu_va, ib_bytes);
+            add_gpu_range(dr.ib_gpu_va, ib_bytes, ib_spec);
         }
         uint32_t vm = dr.vb_valid_mask;
         while (vm != 0) {
@@ -853,9 +862,10 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
             vm &= vm - 1u;
             if (s < kMaxVbStreams && dr.vb_gpu_va[s] != 0) {
                 uint64_t vb_sz = dr.has_vb_limits ? dr.vb_limit_bytes[s] : 0ull;
+                const bool vb_spec = (vb_sz == 0);
                 if (vb_sz == 0) vb_sz = 65536u;
                 if (vb_sz > 2097152u) { vb_sz = 2097152u; flags |= kMframeGeometryLimit; }
-                add_gpu_range(dr.vb_gpu_va[s], vb_sz);
+                add_gpu_range(dr.vb_gpu_va[s], vb_sz, vb_spec);
             }
         }
     }
@@ -866,10 +876,10 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
             add_shader(c.code_va);
             add_gpu_range(c.indirect_gpu_va, 12);
             if (c.tic_pool_va >= 0x100000ull && seen_tic_pool.insert(c.tic_pool_va).second) {
-                add_gpu_range(c.tic_pool_va, 512ull * 1024);
+                add_gpu_range(c.tic_pool_va, 512ull * 1024, true);
             }
             if (c.tsc_pool_va >= 0x100000ull && seen_tsc_pool.insert(c.tsc_pool_va).second) {
-                add_gpu_range(c.tsc_pool_va, 128ull * 1024);
+                add_gpu_range(c.tsc_pool_va, 128ull * 1024, true);
             }
             for (uint32_t b = 0; b < 8u; ++b) {
                 if ((c.cbuf_mask & (1u << b)) && c.guest_cbuf_va[b] != 0) {
@@ -915,7 +925,10 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
     // Include handle-program, indirect-pointer, high descriptor and compute
     // table lookups made while the guest was frozen for this frame.
     if (in.reads) {
-        in.reads->Visit([&](uint64_t va) { page_set.insert(va); });
+        in.reads->Visit([&](uint64_t va) {
+            page_set.insert(va);
+            required_pages.insert(va);
+        });
         if (page_set.size() > max_pages) return false;
     }
     if (in.extra_pages) {
@@ -927,6 +940,7 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
                     break;
                 }
                 page_set.insert(p);
+                required_pages.insert(p);
             }
         }
     }
@@ -936,6 +950,12 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
     std::sort(sorted_pages.begin(), sorted_pages.end());
 
     size_t missing_pages = 0;
+    const auto has_speculative_page = [&](size_t first, size_t end) {
+        for (size_t p = first; p < end; ++p) {
+            if (required_pages.count(sorted_pages[p]) == 0u) return true;
+        }
+        return false;
+    };
     const auto unavailable = [&](size_t first, size_t end) {
         flags |= kMframeSnapshotReadFailed;
         missing_pages += end - first;
@@ -959,6 +979,27 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
             const uint8_t* src = in.fastmem_base + start;
             if (in.read_guest) src = in.read_guest(src, (end - i) * 4096, hscratch.data(), in.translate_user);
             if (!src) {
+                if (in.read_guest && has_speculative_page(i, end)) {
+                    for (; i < end; ++i) {
+                        const uint64_t va = sorted_pages[i];
+                        const uint8_t* psrc = in.read_guest(in.fastmem_base + va, 4096u, hscratch.data(), in.translate_user);
+                        if (!psrc) {
+                            if (required_pages.count(va) != 0u) {
+                                unavailable(i, i + 1);
+                            } else {
+                                in.delta_page_hashes->erase(va);
+                            }
+                            continue;
+                        }
+                        const uint64_t h = MframeChecksum(psrc, 4096u);
+                        auto it = in.delta_page_hashes->find(va);
+                        if (!in.is_delta_frame || it == in.delta_page_hashes->end() || it->second != h) {
+                            emit_pages.push_back(va);
+                            (*in.delta_page_hashes)[va] = h;
+                        }
+                    }
+                    continue;
+                }
                 unavailable(i, end);
                 i = end;
                 continue;
@@ -1128,10 +1169,32 @@ bool CaptureMframeChunks(const MframeCaptureInput& in, std::vector<std::vector<u
         const uint8_t* src = in.fastmem_base + start;
         if (in.read_guest) src = in.read_guest(src, (end - i) * 4096, scratch.data(), in.translate_user);
         if (!src) {
+            static constexpr uint8_t padding[4096]{};
+            if (in.read_guest && has_speculative_page(i, end)) {
+                for (; i < end; ++i) {
+                    const uint64_t va = sorted_pages[i];
+                    const uint8_t* psrc = in.read_guest(in.fastmem_base + va, 4096u, scratch.data(), in.translate_user);
+                    if (psrc) {
+                        const MframePageRecord pr{va};
+                        put(&pr, sizeof(pr), ZSTD_e_continue);
+                        put(psrc, 4096u, ZSTD_e_continue);
+                    } else if (required_pages.count(va) != 0u) {
+                        unavailable(i, i + 1);
+                        const MframePageRecord hole{va | MframePageRecord::kUnavailable};
+                        put(&hole, sizeof(hole), ZSTD_e_continue);
+                        put(padding, sizeof(padding), ZSTD_e_continue);
+                    } else {
+                        if (in.delta_page_hashes) in.delta_page_hashes->erase(va);
+                        const MframePageRecord hole{va | MframePageRecord::kSpeculativeHole};
+                        put(&hole, sizeof(hole), ZSTD_e_continue);
+                        put(padding, sizeof(padding), ZSTD_e_continue);
+                    }
+                }
+                continue;
+            }
             unavailable(i, end);
             // Keep the pledged stream size without exposing stale scratch
             // contents or producing a valid page record for unreadable data.
-            static constexpr uint8_t padding[4096]{};
             for (; i < end; ++i) {
                 const MframePageRecord hole{sorted_pages[i] | MframePageRecord::kUnavailable};
                 put(&hole, sizeof(hole), ZSTD_e_continue);
@@ -1253,13 +1316,18 @@ static bool LoadCore(const uint8_t* data, size_t size, MframeData* out, bool ext
     if (!read_dres_ok || !read_array(out->computes, h.comp_count) ||
         !read_array(out->gpu_copies, h.copy_count) || !read_array(out->gmmu_maps, h.gmmu_count) ||
         !read_array(out->ubo_slice, h.ubo_slice_bytes) || !read_array(out->pages, h.page_count)) return false;
-    const auto first_hole = std::remove_if(out->pages.begin(), out->pages.end(), [](const auto& page) {
-        return (page.cpu_va & MframePageRecord::kUnavailable) != 0;
+    bool had_unavailable = false;
+    const auto first_hole = std::remove_if(out->pages.begin(), out->pages.end(), [&](const auto& page) {
+        if ((page.cpu_va & MframePageRecord::kUnavailable) != 0) {
+            had_unavailable = true;
+            return true;
+        }
+        return (page.cpu_va & MframePageRecord::kSpeculativeHole) != 0;
     });
     if (first_hole != out->pages.end()) {
         out->pages.erase(first_hole, out->pages.end());
         out->hdr.page_count = static_cast<uint32_t>(out->pages.size());
-        out->hdr.flags |= kMframeSnapshotReadFailed;
+        if (had_unavailable) out->hdr.flags |= kMframeSnapshotReadFailed;
     }
     if (!extended || !(h.flags & kHasRtLayerStride)) {
         for (auto& pass : out->passes) pass.rt_layer_stride = 0;
