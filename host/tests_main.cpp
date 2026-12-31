@@ -1495,7 +1495,7 @@ static void TestComputeIndexedVbBytesFastPath() {
     gpu::DrawPacket d{};
     d.vertex_count = 4u;
     gpu::DrawResources dr{};
-    std::memset(&dr, 0, sizeof(dr));
+    dr.indirect_gpu_va = 0u;
     dr.indexed = true;
     dr.ib_in_ssbo = false;
     dr.ib_format = 1u;
