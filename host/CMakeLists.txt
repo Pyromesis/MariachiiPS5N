@@ -260,6 +260,7 @@ set_tests_properties(mariachii_compiler_verify PROPERTIES TIMEOUT 20
 
 # Layer 6C: Offline PS5_Mesa RADV/ACO (gfx1030) shader compiler & static GPU-hang gate.
 add_executable(mariachii-aco-check
+    "${CMAKE_CURRENT_SOURCE_DIR}/aco_check_aoffi_test.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/mariachii_aco_check.cpp"
 )
 target_compile_definitions(mariachii-aco-check PRIVATE MARIACHII_HOST_BUILD=1)

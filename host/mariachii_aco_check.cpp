@@ -1997,6 +1997,44 @@ int RunSelfTest(AcoDevice& aco, bool aco_available) {
         std::printf("  [PASS] ACO v2 content-SHA256 fingerprint & missing-peer classification verified\n");
     }
 
+    // 8. Dynamic AOFFI texture offsets on Maxwell SM53 and Ampere SM86.
+    {
+        struct VerifyCtx {
+            AcoDevice& aco;
+            bool aco_available;
+            std::vector<uint32_t> min_vs;
+            SpirvReflectInfo min_rvs;
+        } vctx{aco, aco_available, AcoDevice::MakeMinimalVsSpirv(), {}};
+        vctx.min_rvs = ReflectAndAnalyzeSpirv(vctx.min_vs);
+        auto verify_fs = [](const char* label, const std::vector<uint32_t>& spv, void* u) -> bool {
+            auto& c = *static_cast<VerifyCtx*>(u);
+            std::string verr;
+            if (!ValidateSpirv(spv, &verr)) {
+                std::fprintf(stderr, "FAIL %s: spirv-val: %s\n", label, verr.c_str());
+                return false;
+            }
+            const auto ref = ReflectAndAnalyzeSpirv(spv);
+            if (!ref.hazards.empty()) {
+                std::fprintf(stderr, "FAIL %s: hazard: %s\n", label, ref.hazards[0].c_str());
+                return false;
+            }
+            if (c.aco_available) {
+                AcoStats st{};
+                std::string cerr;
+                if (!c.aco.CompileGraphicsPipeline(&c.min_vs, &c.min_rvs, nullptr, nullptr,
+                                                   &spv, &ref, &st, &cerr) ||
+                    st.code_bytes == 0u) {
+                    std::fprintf(stderr, "FAIL %s: RADV/ACO: %s\n", label, cerr.c_str());
+                    return false;
+                }
+            }
+            return true;
+        };
+        extern bool RunDynamicAoffiAcoSelfTest(bool (*)(const char*, const std::vector<uint32_t>&, void*), void*);
+        ACO_CHECK(RunDynamicAoffiAcoSelfTest(verify_fs, &vctx));
+        std::printf("  [PASS] Maxwell SM53 & Ampere SM86 dynamic AOFFI offsets (12 variants) valid SPIR-V + RADV/ACO\n");
+    }
+
     std::printf("mariachii-aco-check: all Layer 6C self-tests PASS\n");
     return 0;
 }

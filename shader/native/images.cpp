@@ -840,6 +840,8 @@ void Translation::Texture() {
     const Id level = !gather && (lod == 3 || bias) ? Read(other++).id : zero;
     if (!gather && (lod>3 || (bias && fetch))) { Reject("sample lod mode"); return; }
     Id offset = 0;
+    bool dyn_gather_offset = false;
+    Id dyn_aoffi = 0;
     if (per_pixel) {
         if (dim != Dim::Dim2D) { Reject("per-pixel gather shape"); return; }
         Id offsets[4]{};
@@ -863,8 +865,7 @@ void Translation::Texture() {
             for (unsigned i = 0; i < count; ++i)
                 coords[i] = Plus(coords[i],m.Expr(m.U32,Op::OpBitFieldSExtract,packed,K(4*i),K(4)));
             coord = VectorOf(m.U32,coords,components);
-        } else {
-            if (!m.Known(packed)) { Reject("dynamic sample offset"); return; }
+        } else if (m.Known(packed)) {
             const unsigned step = gather ? 8 : 4;
             const unsigned bits = gather ? 6 : 4;
             Id v[3]{};
@@ -873,11 +874,53 @@ void Translation::Texture() {
                 v[i] = m.Literal(m.S32,uint32_t(int32_t(shifted) >> (32-bits)));
             }
             offset = m.SignedVector(v,count);
+        } else if (gather) {
+            Id v[3]{};
+            for (unsigned i = 0; i < count; ++i)
+                v[i] = ToI(m.Expr(m.U32,Op::OpBitFieldSExtract,packed,K(8*i),K(6)));
+            offset = VectorOf(m.S32,v,count);
+            dyn_gather_offset = true;
+        } else {
+            dyn_aoffi = packed;
         }
     }
     const auto mask_op = Word(multi ? ImageOp::Sample : ImageOp::Lod);
-    const auto extra = Word(per_pixel ? ImageOp::ConstOffsets : ImageOp::ConstOffset);
+    const auto extra = Word(per_pixel ? ImageOp::ConstOffsets
+                                      : (dyn_gather_offset ? ImageOp::Offset : ImageOp::ConstOffset));
     const Id compare = depth ? ToF(Read(other++).id) : 0;
+    if (dyn_aoffi) {
+        // Vulkan SPIR-V forbids runtime ImageOp::Offset on OpImageSample*; shift normalized
+        // spatial coordinates by signed 4-bit texel offset / mip level extent instead.
+        m.Require(Capability::ImageQuery);
+        const Id tex_img = m.Expr(m.Image(dim, array, false, false, depth), Op::OpImage, sampled);
+        const bool implicit = !grad && Stage() == ProgramStage::Fragment && (lod == 0 || bias);
+        Id lod_u = zero;
+        if (!grad && !implicit && lod == 3) {
+            const Id lvls = m.Expr(m.U32, Op::OpImageQueryLevels, tex_img);
+            const Id max_lvl = Minus(m.Ext(m.U32, GLSLstd450UMax, lvls, one), one);
+            const Id fl = m.Ext(m.F32, GLSLstd450FMax, m.Ext(m.F32, GLSLstd450Floor, ToF(level)), m.Real(0.0f));
+            lod_u = m.Ext(m.U32, GLSLstd450UMin, m.Expr(m.U32, Op::OpConvertFToU, fl), max_lvl);
+        } else if (implicit) {
+            const Id qlod = m.Expr(m.Vector(m.F32, 2), Op::OpImageQueryLod, sampled, VectorOf(m.F32, coords, count));
+            const Id mip_f = bias ? m.Binary(Op::OpFAdd, m.Extract(m.F32, qlod, 1), ToF(level))
+                                  : m.Extract(m.F32, qlod, 0);
+            const Id lvls = m.Expr(m.U32, Op::OpImageQueryLevels, tex_img);
+            const Id max_lvl = Minus(m.Ext(m.U32, GLSLstd450UMax, lvls, one), one);
+            const Id fl = m.Ext(m.F32, GLSLstd450FMax, m.Ext(m.F32, GLSLstd450Floor, mip_f), m.Real(0.0f));
+            lod_u = m.Ext(m.U32, GLSLstd450UMin, m.Expr(m.U32, Op::OpConvertFToU, fl), max_lvl);
+        }
+        const unsigned qlen = count + unsigned(array);
+        const Id qtype = qlen == 1u ? m.U32 : m.Vector(m.U32, qlen);
+        const Id qsize = m.Expr(qtype, Op::OpImageQuerySizeLod, tex_img, lod_u);
+        for (unsigned i = 0; i < count; ++i) {
+            const Id soff = ToI(m.Expr(m.U32, Op::OpBitFieldSExtract, dyn_aoffi, K(4 * i), K(4)));
+            const Id foff = m.Expr(m.F32, Op::OpConvertSToF, soff);
+            const Id dim_u = qlen == 1u ? qsize : m.Extract(m.U32, qsize, i);
+            const Id dim_f = m.Ext(m.F32, GLSLstd450FMax, m.Expr(m.F32, Op::OpConvertUToF, dim_u), m.Real(1.0f));
+            coords[i] = m.Binary(Op::OpFAdd, coords[i], m.Binary(Op::OpFDiv, foff, dim_f));
+        }
+        coord = VectorOf(m.F32, coords, components);
+    }
     Id result;
     const auto fetch_type = m.Vector(scalar,4);
     if (linear) {

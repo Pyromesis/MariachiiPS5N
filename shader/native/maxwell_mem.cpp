@@ -1836,10 +1836,17 @@ void MaxwellTranslator::ExecTlds() {
     Id offset = 0;
     if (has_off) {
         const Id packed = SingleLiteral(m.IfTrue(off_reg, guard));
-        if (!m.Known(packed)) { Reject("dynamic TLDS offset"); return; }
-        const Id v[]{m.Literal(m.S32, uint32_t(int32_t(m.Bits(packed) << 28) >> 28)),
-                     m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> 4) << 28) >> 28))};
-        offset = m.SignedVector(v, 2);
+        if (m.Known(packed)) {
+            const Id v[]{m.Literal(m.S32, uint32_t(int32_t(m.Bits(packed) << 28) >> 28)),
+                         m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> 4) << 28) >> 28))};
+            offset = m.SignedVector(v, 2);
+        } else {
+            const Id v[]{
+                Plus(m.Extract(m.U32, coords, 0), m.Expr(m.U32, Op::OpBitFieldSExtract, packed, zero, K(4u))),
+                Plus(m.Extract(m.U32, coords, 1), m.Expr(m.U32, Op::OpBitFieldSExtract, packed, K(4u), K(4u)))
+            };
+            coords = VectorOf(m.U32, v, 2);
+        }
     }
     const Id vec4 = m.Vector(scalar, 4);
     const Id res = linear ? m.Expr(vec4, Op::OpImageFetch, image, coords)
@@ -1877,16 +1884,23 @@ void MaxwellTranslator::ExecTld4s() {
     const Id sampled = ImageHandle(handle, Dim::Dim2D, false, false, false, false, dc);
     if (Failed()) return;
     Id coords = 0, offset = 0, dref = 0;
+    bool dyn_offset = false;
     unsigned off_r = rb;
     if (aoffi || dc) {
         const Id v[]{ToF(Read(ra).id), ToF(Read(ra + 1u).id)};
         coords = VectorOf(m.F32, v, 2);
         if (aoffi) {
             const Id packed = SingleLiteral(m.IfTrue(Read(off_r++).id, guard));
-            if (!m.Known(packed)) { Reject("dynamic TLD4S offset"); return; }
-            const Id ov[]{m.Literal(m.S32, uint32_t(int32_t(m.Bits(packed) << 26) >> 26)),
-                          m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> 8) << 26) >> 26))};
-            offset = m.SignedVector(ov, 2);
+            if (m.Known(packed)) {
+                const Id ov[]{m.Literal(m.S32, uint32_t(int32_t(m.Bits(packed) << 26) >> 26)),
+                              m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> 8) << 26) >> 26))};
+                offset = m.SignedVector(ov, 2);
+            } else {
+                const Id ov[]{ToI(m.Expr(m.U32, Op::OpBitFieldSExtract, packed, zero, K(6u))),
+                              ToI(m.Expr(m.U32, Op::OpBitFieldSExtract, packed, K(8u), K(6u)))};
+                offset = VectorOf(m.S32, ov, 2);
+                dyn_offset = true;
+            }
         }
         if (dc) dref = ToF(Read(off_r).id);
     } else {
@@ -1896,7 +1910,9 @@ void MaxwellTranslator::ExecTld4s() {
     const Id vec4 = m.Vector(m.F32, 4);
     const Op op = dc ? Op::OpImageDrefGather : Op::OpImageGather;
     const Id target = dc ? dref : K(comp);
-    const Id res = offset ? m.ImageExpr(vec4, op, 3, sampled, coords, target, Word(ImageOp::ConstOffset), offset)
+    if (offset) m.Require(Capability::ImageGatherExtended);
+    const uint32_t oflag = Word(dyn_offset ? ImageOp::Offset : ImageOp::ConstOffset);
+    const Id res = offset ? m.ImageExpr(vec4, op, 3, sampled, coords, target, oflag, offset)
                           : m.Expr(vec4, op, sampled, coords, target);
     Id vals[4]{};
     for (unsigned c = 0; c < 4u; ++c) vals[c] = ToU(m.Extract(m.F32, res, c));
@@ -1938,20 +1954,58 @@ void MaxwellTranslator::ExecTex(bool bindless) {
     const bool bias = (blod == 2u || blod == 6u);
     const Id lod = (blod >= 2u) ? ToF(Read(mr++).id) : m.Real(0.0f);
     Id offset = 0;
+    Id dyn_aoffi = 0;
     if (aoffi) {
         if (dim == Dim::Cube) { Reject("cube offset"); return; }
         const Id packed = SingleLiteral(m.IfTrue(Read(mr++).id, guard));
-        if (!m.Known(packed)) { Reject("dynamic TEX offset"); return; }
-        Id ov[3]{};
-        for (unsigned i = 0; i < count; ++i)
-            ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (4u * i)) << 28) >> 28));
-        offset = m.SignedVector(ov, count);
+        if (m.Known(packed)) {
+            Id ov[3]{};
+            for (unsigned i = 0; i < count; ++i)
+                ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (4u * i)) << 28) >> 28));
+            offset = m.SignedVector(ov, count);
+        } else {
+            dyn_aoffi = packed;
+        }
     }
     const Id dref = dc ? ToF(Read(mr++).id) : 0;
     const Id sampled = ImageHandle(handle, dim, array, false, false, false, dc);
     if (Failed()) return;
 
     const bool implicit = (Stage() == ProgramStage::Fragment) && !explicit_lod;
+    Id sample_coords = coords;
+    if (dyn_aoffi) {
+        // Vulkan SPIR-V forbids runtime ImageOp::Offset on OpImageSample*; shift normalized
+        // spatial coordinates by signed 4-bit texel offset / mip level extent instead.
+        m.Require(Capability::ImageQuery);
+        const Id img = m.Expr(m.Image(dim, array, false, false, dc), Op::OpImage, sampled);
+        Id lod_u = zero;
+        if (explicit_lod && blod != 1u) {
+            const Id lvls = m.Expr(m.U32, Op::OpImageQueryLevels, img);
+            const Id max_lvl = Minus(m.Ext(m.U32, GLSLstd450UMax, lvls, one), one);
+            const Id fl = m.Ext(m.F32, GLSLstd450FMax, m.Ext(m.F32, GLSLstd450Floor, lod), m.Real(0.0f));
+            lod_u = m.Ext(m.U32, GLSLstd450UMin, m.Expr(m.U32, Op::OpConvertFToU, fl), max_lvl);
+        } else if (implicit) {
+            const Id qlod = m.Expr(m.Vector(m.F32, 2), Op::OpImageQueryLod, sampled, VectorOf(m.F32, cv, count));
+            const Id mip_f = bias ? m.Binary(Op::OpFAdd, m.Extract(m.F32, qlod, 1), lod)
+                                  : m.Extract(m.F32, qlod, 0);
+            const Id lvls = m.Expr(m.U32, Op::OpImageQueryLevels, img);
+            const Id max_lvl = Minus(m.Ext(m.U32, GLSLstd450UMax, lvls, one), one);
+            const Id fl = m.Ext(m.F32, GLSLstd450FMax, m.Ext(m.F32, GLSLstd450Floor, mip_f), m.Real(0.0f));
+            lod_u = m.Ext(m.U32, GLSLstd450UMin, m.Expr(m.U32, Op::OpConvertFToU, fl), max_lvl);
+        }
+        const unsigned qcomps = count + unsigned(array);
+        const Id qtype = (qcomps == 1u) ? m.U32 : m.Vector(m.U32, qcomps);
+        const Id qsize = m.Expr(qtype, Op::OpImageQuerySizeLod, img, lod_u);
+        Id scv[4]{cv[0], cv[1], cv[2], cv[3]};
+        for (unsigned i = 0; i < count; ++i) {
+            const Id soff = ToI(m.Expr(m.U32, Op::OpBitFieldSExtract, dyn_aoffi, K(4u * i), K(4u)));
+            const Id foff = m.Expr(m.F32, Op::OpConvertSToF, soff);
+            const Id dim_u = (qcomps == 1u) ? qsize : m.Extract(m.U32, qsize, i);
+            const Id dim_f = m.Ext(m.F32, GLSLstd450FMax, m.Expr(m.F32, Op::OpConvertUToF, dim_u), m.Real(1.0f));
+            scv[i] = m.Binary(Op::OpFAdd, scv[i], m.Binary(Op::OpFDiv, foff, dim_f));
+        }
+        sample_coords = VectorOf(m.F32, scv, count + unsigned(array));
+    }
     const Id vec4 = m.Vector(m.F32, 4);
     auto sample = [&](Id res_ty, Op op, auto... args) {
         constexpr unsigned m_idx = unsigned(sizeof...(args));
@@ -1967,14 +2021,14 @@ void MaxwellTranslator::ExecTex(bool bindless) {
     unsigned dst = ins.D();
     if (dc) {
         const Op op = implicit ? Op::OpImageSampleDrefImplicitLod : Op::OpImageSampleDrefExplicitLod;
-        const Id s = sample(m.F32, op, sampled, coords, dref);
+        const Id s = sample(m.F32, op, sampled, sample_coords, dref);
         for (unsigned c = 0; c < 4u; ++c) {
             if (!(mask & (1u << c))) continue;
             Write(dst++, {c < 3u ? ToU(s) : K(0x3f800000u)});
         }
     } else {
         const Op op = implicit ? Op::OpImageSampleImplicitLod : Op::OpImageSampleExplicitLod;
-        const Id s = sample(vec4, op, sampled, coords);
+        const Id s = sample(vec4, op, sampled, sample_coords);
         for (unsigned c = 0; c < 4u; ++c) {
             if (!(mask & (1u << c))) continue;
             Write(dst++, {ToU(m.Extract(m.F32, s, c))});
@@ -2003,14 +2057,21 @@ void MaxwellTranslator::ExecTld(bool bindless) {
     const Value handle = bindless ? Read(mr++) : Value{0, (TexCbufBank() << 16) | (ins.U<36, 13>() * 4u)};
     const Id lod = lod_en ? Read(mr++).id : zero;
     Id offset = 0;
+    Id fetch_coords = coords;
     if (aoffi) {
         if (dim == Dim::Cube) { Reject("cube TLD offset"); return; }
         const Id packed = SingleLiteral(m.IfTrue(Read(mr++).id, guard));
-        if (!m.Known(packed)) { Reject("dynamic TLD offset"); return; }
-        Id ov[3]{};
-        for (unsigned i = 0; i < count; ++i)
-            ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (4u * i)) << 28) >> 28));
-        offset = m.SignedVector(ov, count);
+        if (m.Known(packed)) {
+            Id ov[3]{};
+            for (unsigned i = 0; i < count; ++i)
+                ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (4u * i)) << 28) >> 28));
+            offset = m.SignedVector(ov, count);
+        } else {
+            Id fcv[4]{cv[0], cv[1], cv[2], cv[3]};
+            for (unsigned i = 0; i < count; ++i)
+                fcv[i] = Plus(fcv[i], m.Expr(m.U32, Op::OpBitFieldSExtract, packed, K(4u * i), K(4u)));
+            fetch_coords = VectorOf(m.U32, fcv, count + unsigned(array));
+        }
     }
     const Id ms_idx = ms ? Read(mr++).id : zero;
     const Id scalar = linear ? BufferScalar(handle) : m.F32;
@@ -2018,11 +2079,11 @@ void MaxwellTranslator::ExecTld(bool bindless) {
     if (Failed()) return;
     const Id image = linear ? sampled : m.Expr(m.Image(dim, array, ms, false), Op::OpImage, sampled);
     const Id vec4 = m.Vector(scalar, 4);
-    const Id res = linear ? m.Expr(vec4, Op::OpImageFetch, image, coords)
-                          : (offset ? m.ImageExpr(vec4, Op::OpImageFetch, 2, image, coords,
+    const Id res = linear ? m.Expr(vec4, Op::OpImageFetch, image, fetch_coords)
+                          : (offset ? m.ImageExpr(vec4, Op::OpImageFetch, 2, image, fetch_coords,
                                                   Word(ms ? ImageOp::Sample : ImageOp::Lod) | Word(ImageOp::ConstOffset),
                                                   ms ? ms_idx : lod, offset)
-                                    : m.ImageExpr(vec4, Op::OpImageFetch, 2, image, coords,
+                                    : m.ImageExpr(vec4, Op::OpImageFetch, 2, image, fetch_coords,
                                                   Word(ms ? ImageOp::Sample : ImageOp::Lod),
                                                   ms ? ms_idx : lod));
     unsigned dst = ins.D();
@@ -2054,14 +2115,22 @@ void MaxwellTranslator::ExecTld4(bool bindless) {
     unsigned mr = ins.Reg20();
     const Value handle = bindless ? Read(mr++) : Value{0, (TexCbufBank() << 16) | (ins.U<36, 13>() * 4u)};
     Id offset = 0;
+    bool dyn_offset = false;
     if (off_mode == 1u) {
         if (dim == Dim::Cube) { Reject("cube TLD4 offset"); return; }
         const Id packed = SingleLiteral(m.IfTrue(Read(mr++).id, guard));
-        if (!m.Known(packed)) { Reject("dynamic TLD4 offset"); return; }
-        Id ov[3]{};
-        for (unsigned i = 0; i < count; ++i)
-            ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (8u * i)) << 26) >> 26));
-        offset = m.SignedVector(ov, count);
+        if (m.Known(packed)) {
+            Id ov[3]{};
+            for (unsigned i = 0; i < count; ++i)
+                ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (8u * i)) << 26) >> 26));
+            offset = m.SignedVector(ov, count);
+        } else {
+            Id ov[3]{};
+            for (unsigned i = 0; i < count; ++i)
+                ov[i] = ToI(m.Expr(m.U32, Op::OpBitFieldSExtract, packed, K(8u * i), K(6u)));
+            offset = VectorOf(m.S32, ov, count);
+            dyn_offset = true;
+        }
     } else if (off_mode == 2u) {
         if (dim != Dim::Dim2D) { Reject("PTP gather shape"); return; }
         Id offsets[4]{};
@@ -2083,7 +2152,8 @@ void MaxwellTranslator::ExecTld4(bool bindless) {
     if (offset) m.Require(Capability::ImageGatherExtended);
     const Op op = dc ? Op::OpImageDrefGather : Op::OpImageGather;
     const Id target = dc ? dref : K(comp);
-    const uint32_t flag = Word(off_mode == 2u ? ImageOp::ConstOffsets : ImageOp::ConstOffset);
+    const uint32_t flag = Word(off_mode == 2u ? ImageOp::ConstOffsets
+                                              : (dyn_offset ? ImageOp::Offset : ImageOp::ConstOffset));
     const Id res = offset ? m.ImageExpr(m.Vector(m.F32, 4), op, 3, sampled, coords, target, flag, offset)
                           : m.Expr(m.Vector(m.F32, 4), op, sampled, coords, target);
     unsigned dst = ins.D();
@@ -2117,20 +2187,41 @@ void MaxwellTranslator::ExecTxd(bool bindless) {
     }
     const Id vx = VectorOf(m.F32, dx, count), vy = VectorOf(m.F32, dy, count);
     Id offset = 0;
+    Id dyn_aoffi = 0;
     if (aoffi) {
         const Id packed = SingleLiteral(m.IfTrue(Read(last_reg).id, guard));
-        if (!m.Known(packed)) { Reject("dynamic TXD offset"); return; }
-        Id ov[2]{};
-        for (unsigned i = 0; i < count; ++i)
-            ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (16u + 4u * i)) << 28) >> 28));
-        offset = m.SignedVector(ov, count);
+        if (m.Known(packed)) {
+            Id ov[2]{};
+            for (unsigned i = 0; i < count; ++i)
+                ov[i] = m.Literal(m.S32, uint32_t(int32_t((m.Bits(packed) >> (16u + 4u * i)) << 28) >> 28));
+            offset = m.SignedVector(ov, count);
+        } else {
+            dyn_aoffi = packed;
+        }
     }
     const Id sampled = ImageHandle(handle, dim, array, false, false, false, false);
     if (Failed()) return;
+    Id sample_coords = coords;
+    if (dyn_aoffi) {
+        m.Require(Capability::ImageQuery);
+        const Id img = m.Expr(m.Image(dim, array, false, false, false), Op::OpImage, sampled);
+        const unsigned qcomps = count + unsigned(array);
+        const Id qtype = (qcomps == 1u) ? m.U32 : m.Vector(m.U32, qcomps);
+        const Id qsize = m.Expr(qtype, Op::OpImageQuerySizeLod, img, zero);
+        Id scv[3]{cv[0], cv[1], cv[2]};
+        for (unsigned i = 0; i < count; ++i) {
+            const Id soff = ToI(m.Expr(m.U32, Op::OpBitFieldSExtract, dyn_aoffi, K(16u + 4u * i), K(4u)));
+            const Id foff = m.Expr(m.F32, Op::OpConvertSToF, soff);
+            const Id dim_u = (qcomps == 1u) ? qsize : m.Extract(m.U32, qsize, i);
+            const Id dim_f = m.Ext(m.F32, GLSLstd450FMax, m.Expr(m.F32, Op::OpConvertUToF, dim_u), m.Real(1.0f));
+            scv[i] = m.Binary(Op::OpFAdd, scv[i], m.Binary(Op::OpFDiv, foff, dim_f));
+        }
+        sample_coords = VectorOf(m.F32, scv, count + unsigned(array));
+    }
     const Id vec4 = m.Vector(m.F32, 4);
-    const Id res = offset ? m.ImageExpr(vec4, Op::OpImageSampleExplicitLod, 2, sampled, coords,
+    const Id res = offset ? m.ImageExpr(vec4, Op::OpImageSampleExplicitLod, 2, sampled, sample_coords,
                                         Word(ImageOp::Grad) | Word(ImageOp::ConstOffset), vx, vy, offset)
-                          : m.ImageExpr(vec4, Op::OpImageSampleExplicitLod, 2, sampled, coords,
+                          : m.ImageExpr(vec4, Op::OpImageSampleExplicitLod, 2, sampled, sample_coords,
                                         Word(ImageOp::Grad), vx, vy);
     unsigned dst = ins.D();
     for (unsigned c = 0; c < 4u; ++c) {
