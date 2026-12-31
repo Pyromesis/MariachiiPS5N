@@ -406,6 +406,8 @@ set(MARIACHII_RENDERER_SOURCES
     "${MARIACHII_ROOT}/gpu/parallel_recorder_worker_bindings.cpp"
     ${MARIACHII_FRAME_SOURCES}
     "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
+    "${MARIACHII_ROOT}/shader/pipeline_cache_compute.cpp"
+    "${MARIACHII_ROOT}/shader/pipeline_cache_gpl.cpp"
 )
 add_library(mariachii_host_renderer OBJECT ${MARIACHII_RENDERER_SOURCES})
 target_include_directories(mariachii_host_renderer PRIVATE ${LIBPNG_INCLUDE_DIRS})

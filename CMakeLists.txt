@@ -243,6 +243,8 @@ add_executable(mariachii-ps5
     shader/heap_access.cpp
     ${MARIACHII_NATIVE_SOURCES}
     shader/pipeline_cache.cpp
+    shader/pipeline_cache_compute.cpp
+    shader/pipeline_cache_gpl.cpp
     ui/config.cpp
     ui/library.cpp
     ui/application_titles.cpp
