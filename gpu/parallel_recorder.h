@@ -1812,6 +1812,11 @@ public:
                                   const std::vector<PassBatch>* passes = nullptr);
 
 private:
+    struct ResolveSurface;
+    inline void EnsureTextureUpload(bool& cb_open);
+    bool PromoteArrayTexture(const ResolveSurface& surface);
+    bool PromoteMipTexture(const ResolveSurface& surface);
+    bool PromoteCubeTexture(const ResolveSurface& surface);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);
