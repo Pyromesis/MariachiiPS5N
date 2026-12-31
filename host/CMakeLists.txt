@@ -216,6 +216,10 @@ set_tests_properties(mariachii_texture_codec_gpu PROPERTIES TIMEOUT 30
     ENVIRONMENT "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation")
 add_executable(mariachii-host-tests
     "${CMAKE_CURRENT_SOURCE_DIR}/tests_main.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests_core_swizzle.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests_loader_shader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests_media_gpu.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests_perf_framegen.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_tests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_tests_fp_simd.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_tests_tier2.cpp"
