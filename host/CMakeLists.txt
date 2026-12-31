@@ -429,6 +429,13 @@ add_executable(mariachii-replay
     recorder_test_support.cpp
     $<TARGET_OBJECTS:mariachii_host_renderer>
     "${CMAKE_CURRENT_SOURCE_DIR}/mariachii_replay.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_frame.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_stage1.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_sequence.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_self_tests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_vk_tests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_vk_tests_part2.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/replay_vk_tests_part3.cpp"
 )
 target_include_directories(mariachii-replay PRIVATE ${LIBPNG_INCLUDE_DIRS})
 target_compile_definitions(mariachii-replay PRIVATE MARIACHII_HOST_BUILD=1)
