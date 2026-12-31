@@ -1042,6 +1042,7 @@ set_tests_properties(mariachii_mcrash_triage PROPERTIES TIMEOUT 15)
 
 add_executable(mariachii-tester-client-test
     "${CMAKE_CURRENT_SOURCE_DIR}/tester_client_test.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tester_client_bundle_test.cpp"
     "${MARIACHII_ROOT}/platform/tester_client.cpp"
     "${MARIACHII_ROOT}/platform/tester_client_bundle.cpp"
     "${MARIACHII_ROOT}/platform/tester_client_upload.cpp"
