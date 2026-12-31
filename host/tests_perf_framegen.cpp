@@ -996,6 +996,36 @@ void TestAdaptiveFrameGen() {
         }
     }
 
+    // 2h. At 35 Hz a one-frame generation budget can still cover all 60 output slots.
+    {
+        gpu::AdaptiveFrameGenScheduler sched;
+        gpu::AdaptiveFrameGenScheduler::Config cfg{};
+        cfg.enabled = true;
+        cfg.target_fps = 60u;
+        cfg.display_refresh_mhz = 60000u;
+        sched.Configure(cfg);
+        const uint64_t start = 1'000'000'000ull;
+        sched.OnRealFrame(start);
+        uint32_t slots = 0u;
+        for (uint32_t i = 1; i <= 35; ++i) {
+            const auto plan = sched.OnRealFrame(start + i * 1'000'000'000ull / 35u, 1u);
+            CHECK(plan.generated_count <= 1u && plan.slot_count >= 1u && plan.slot_count <= 2u,
+                  "fractional pacing exceeded the per-pair budget at %u", i);
+            slots += plan.slot_count;
+        }
+        CHECK(slots == 60u, "expected 60 slots for 35 frames, got %u", slots);
+
+        // A slightly longer interval puts the next tick within the previous endpoint's tolerance.
+        sched.Reset();
+        sched.OnRealFrame(start);
+        sched.OnRealFrame(start + 32'400'000ull, 1u);
+        const auto capped = sched.OnRealFrame(start + 65'980'000ull, 1u);
+        const auto next = sched.OnRealFrame(start + 102'480'000ull, 1u);
+        CHECK(capped.slot_count == 2u && capped.slots[1].t == 1.0f &&
+              next.slot_count == 2u && next.slots[0].t > 0.0f,
+              "repeated a real frame after the per-pair cap");
+    }
+
     // 3. LSFG 4 User DLL Loader + SM 5.0 DXBC -> SPIR-V 1.5 Translator + spirv-val verification.
     {
         char tmp_dir[96];

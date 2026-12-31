@@ -29,6 +29,7 @@ void AdaptiveFrameGenScheduler::Configure(const Config& cfg) {
 
 void AdaptiveFrameGenScheduler::Reset() {
     has_prev_ = false;
+    current_scheduled_ = false;
     prev_real_ns_ = 0;
     next_output_ns_ = 0;
     ema_source_dt_ns_ = 0.0;
@@ -64,6 +65,8 @@ AdaptiveFrameGenScheduler::SchedulePlan AdaptiveFrameGenScheduler::OnRealFrame(
     const uint64_t period_ns = TargetPeriodNs();
     plan.target_period_ns = period_ns;
     ++total_real_frames_;
+    const bool prev_scheduled = current_scheduled_;
+    current_scheduled_ = true;
 
     auto emit_passthrough_curr = [&]() {
         plan.passthrough_only = true;
@@ -192,21 +195,18 @@ AdaptiveFrameGenScheduler::SchedulePlan AdaptiveFrameGenScheduler::OnRealFrame(
         // across upcoming VBlanks instead of bursting in the past and overflowing FIFO queues.
         slot.target_present_ns = now_ns + static_cast<uint64_t>(out_n) * period_ns;
         if (t <= eps) {
+            // A capped pair may already have shown this endpoint on the preceding tick.
+            if (prev_scheduled && out_n == 0u) {
+                next_output_ns_ += period_ns;
+                continue;
+            }
             slot.t = 0.0f;
             slot.kind = SlotKind::PassthroughPrev;
-        } else if (t >= 1.0f - eps) {
+        } else if (t >= 1.0f - eps || gen_n >= eff_max_gen) {
+            // Substitute the real frame on the same clock when the budget is spent.
             slot.t = 1.0f;
             slot.kind = SlotKind::PassthroughCurr;
         } else {
-            if (gen_n >= eff_max_gen) {
-                // Respect per-pair GPU budget cap; advance clock to real frame cleanly.
-                next_output_ns_ = now_ns + period_ns;
-                slot.t = 1.0f;
-                slot.kind = SlotKind::PassthroughCurr;
-                slot.target_present_ns = now_ns + static_cast<uint64_t>(out_n) * period_ns;
-                plan.slots[out_n++] = slot;
-                break;
-            }
             slot.kind = SlotKind::Generated;
             ++gen_n;
         }
@@ -236,6 +236,7 @@ AdaptiveFrameGenScheduler::SchedulePlan AdaptiveFrameGenScheduler::OnRealFrame(
         return plan;
     }
 
+    current_scheduled_ = plan.slots[out_n - 1u].kind == SlotKind::PassthroughCurr;
     plan.slot_count = out_n;
     plan.generated_count = gen_n;
     plan.passthrough_only = (gen_n == 0u);
@@ -249,6 +250,7 @@ AdaptiveFrameGenScheduler::SchedulePlan AdaptiveFrameGenScheduler::OnRealFrame(
 
 void AdaptiveFrameGenScheduler::NotifyDroppedSlots(uint32_t dropped_slots) {
     if (dropped_slots == 0u) return;
+    current_scheduled_ = false;
     if (total_output_frames_ > dropped_slots) total_output_frames_ -= dropped_slots;
     ema_slots_per_real_ = std::max(1.0, ema_slots_per_real_ - static_cast<double>(dropped_slots) * 0.15);
 }
