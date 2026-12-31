@@ -102,7 +102,8 @@ cmake -G Ninja -S "$shaderc_dir" -B "$tools_dir/build-shaderc" \
     -DSHADERC_ENABLE_WERROR_COMPILE=OFF \
     -DSHADERC_SPIRV_TOOLS_DIR="$spirv_tools_dir" \
     -DSHADERC_SPIRV_HEADERS_DIR="$spirv_headers_dir" \
-    -DSHADERC_GLSLANG_DIR="$glslang_dir"
+    -DSHADERC_GLSLANG_DIR="$glslang_dir" \
+    -DGLSLANG_ENABLE_INSTALL=OFF
 cmake --build "$tools_dir/build-shaderc" --target glslc_exe spirv-val -j "$JOBS"
 install -m 0755 "$tools_dir/build-shaderc/glslc/glslc" /usr/local/bin/glslc
 spirv_val=$(find "$tools_dir/build-shaderc" -type f -name spirv-val -perm -u+x -print -quit)
