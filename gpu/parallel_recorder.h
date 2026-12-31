@@ -2632,7 +2632,8 @@ private:
                                           (r.is_srgb && r.view_unorm != VK_NULL_HANDLE)
                                               ? tegra::SrgbToUnormAlias(r.vk_fmt)
                                               : r.vk_fmt),
-                                      eff_rf, r.rt_cpu_va, r.view_srgb != VK_NULL_HANDLE);
+                                      eff_rf, r.rt_cpu_va, /*has_rgba8_storage=*/false,
+                                      r.view_srgb != VK_NULL_HANDLE, /*has_r64_uint=*/false);
             }
         }
         for (uint32_t ds = 0u; ds < depth_pool_active_; ++ds) {

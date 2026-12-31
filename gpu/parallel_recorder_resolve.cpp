@@ -4536,7 +4536,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         BloomInsert(vol_va_bloom_, tex_gva);
                         RebuildImageRegistry();
                         const CachedTexture* vtex = GetVolSwizzledView(
-                            vl, SurfaceViewVariant::Default, 0u, false, swizzle_bits, tic_fmt, true);
+                            vl, SurfaceViewVariant::Default, 0u, false, swizzle_bits, tic_fmt, true, arr_fmt);
                         if (vtex == nullptr) vtex = &vl.tex;
                         out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vtex));
                         s_tic_cache[tslot] = {tic_pool_key, tic_key, s_frame_cache_epoch, vtex};
@@ -4731,7 +4731,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                         BloomInsert(vol_va_bloom_, tex_gva);
                         RebuildImageRegistry();
                         const CachedTexture* vtex = GetVolSwizzledView(
-                            vl, SurfaceViewVariant::Default, 0u, false, swizzle_bits, tic_fmt, true);
+                            vl, SurfaceViewVariant::Default, 0u, false, swizzle_bits, tic_fmt, true, tic_vk_fmt);
                         if (vtex == nullptr) vtex = &vl.tex;
                         out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vtex));
                         s_tic_cache[tslot] = {tic_pool_key, tic_key, s_frame_cache_epoch, vtex};
@@ -5025,7 +5025,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
                                        ? SurfaceViewVariant::Cube
                                        : SurfaceViewVariant::Default);
                         const CachedTexture* vtex = GetVolSwizzledView(
-                            vl, cv_var, 0u, false, swizzle_bits, tic_fmt, true);
+                            vl, cv_var, 0u, false, swizzle_bits, tic_fmt, true, cube_fmt);
                         if (vtex == nullptr) vtex = &vl.tex;
                         out_slot.a = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(vtex));
                         s_tic_cache[tslot] = {tic_pool_key, tic_key, s_frame_cache_epoch, vtex};

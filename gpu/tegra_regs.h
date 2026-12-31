@@ -151,10 +151,11 @@ inline bool IsIntegerVkFormat(VkFormat fmt) {
     }
 }
 
-// Maxwell/Tegra TIC depth/stencil texture format enums (0x29 Z24S8 .. 0x3E Z32_X16V8S8__COV8R24V,
-// including Z32=0x2F, Z32_X24S8=0x30, Z16=0x3A).
+// Maxwell/Tegra TIC depth/stencil texture format enums:
+// 0x0D G8R24 (Z24_S8), 0x0E G24R8 (S8_Z24), and 0x29 Z24S8 .. 0x3E Z32_X16V8S8__COV8R24V
+// (including Z32=0x2F, Z32_X24S8=0x30, Z16=0x3A).
 inline bool IsDepthStencilTicFormat(uint32_t tic_fmt) {
-    return tic_fmt >= 0x29u && tic_fmt <= 0x3Eu;
+    return tic_fmt == 0x0Du || tic_fmt == 0x0Eu || (tic_fmt >= 0x29u && tic_fmt <= 0x3Eu);
 }
 
 // Tegra TIC word 0 bits 19..30: four 3-bit SwizzleSource fields (x, y, z, w).
@@ -193,7 +194,7 @@ inline uint32_t NormalizeTicSwizzleForFormat(uint32_t swizzle_bits, VkFormat vie
             else if (c == 4u) c = 2u;
         }
     }
-    if (is_depth && (s[0] == 3u || tic_fmt == 0x0Eu || tic_fmt == 0x28u || tic_fmt == 0x2Au || tic_fmt == 0x2Bu || is_stencil_aspect)) {
+    if (is_depth && (s[0] == 3u || tic_fmt == 0x0Du || tic_fmt == 0x0Eu || tic_fmt == 0x28u || tic_fmt == 0x2Au || tic_fmt == 0x2Bu || is_stencil_aspect)) {
         // Depth/stencil views in Vulkan always expose the selected aspect in channel R,
         // while Tegra places the second component (Z24 in G24R8/X8Z24/S8Z24, or S8 in
         // Z24S8/Z32_X24S8) in channel G.

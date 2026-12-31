@@ -13,8 +13,7 @@
 
 namespace mariachii::gpu {
 
-// The live render targets can fill 4,096 slots. Keep eight filter bits per
-// slot for scans over that set and use the smaller filters for the other pools.
+// Surface bloom filters used by ParallelRecorder (rt/vol/depth VA lookups).
 inline constexpr size_t kRtBloomWords = 512;
 
 template <size_t Words>
@@ -53,7 +52,9 @@ enum class SurfaceViewVariant : uint8_t {
     DepthArray = 6,
     VolMip = 7,
     FormatAlias = 8,
-    Srgb = 9,
+    Rgba8Storage = 9,
+    Srgb = 10,
+    R64Uint = 11,
 };
 
 struct SurfaceQuery {
@@ -69,6 +70,8 @@ struct SurfaceQuery {
     bool skip_vol = false;
     int8_t single_mip = -1; // >= 0 when TIC selects a single mip level (min_lod == max_lod)
     uint64_t exclude_depth_va = 0;
+    uint64_t layer_stride = 0;
+    uint32_t min_mips = 0;
 };
 
 struct SurfaceMatch {
@@ -104,7 +107,9 @@ bool Is32BitMutableColorFormat(VkFormat fmt);
 bool SurfaceFmtCompatible(VkFormat slot_fmt, bool slot_is_srgb, VkFormat want_fmt,
                           uint32_t tic_fmt, bool for_storage,
                           bool has_r32_uint, bool has_e5b9g9r9,
-                          bool has_mutable_4bpp = false);
+                          bool has_mutable_4bpp = false,
+                          bool has_rgba8_storage = false,
+                          bool has_r64_uint = false);
 
 // Unified VA-interval index across active rt_pool_, depth_pool_, and vol_pool_ surfaces.
 // Built once per frame after surface allocation; 100% lock-free read-only for all parallel workers.
@@ -119,7 +124,9 @@ public:
     static constexpr uint16_t kFlagHasDepthArray = 1u << 6;
     static constexpr uint16_t kFlagSupportsStorage = 1u << 7;
     static constexpr uint16_t kFlagHasMutable4Bpp = 1u << 8;
-    static constexpr uint16_t kFlagHasSrgb = 1u << 9;
+    static constexpr uint16_t kFlagHasRgba8Storage = 1u << 9;
+    static constexpr uint16_t kFlagHasSrgb = 1u << 10;
+    static constexpr uint16_t kFlagHasR64Uint = 1u << 11;
 
     struct Entry {
         uint64_t gpu_va = 0;
@@ -151,12 +158,12 @@ public:
                VkFormat vk_fmt, bool is_srgb, uint64_t last_used_frame,
                bool has_unorm, bool has_e5b9g9r9, bool has_r32_uint, bool supports_storage,
                uint64_t last_render_frame = UINT64_MAX, uint64_t cpu_va = 0ull,
-               bool has_srgb = false);
+               bool has_rgba8_storage = false, bool has_srgb = false, bool has_r64_uint = false);
 
     void AddDepth(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                   uint32_t layers, uint32_t mip_levels, uint64_t layer_stride,
                   const uint32_t* mip_offsets, VkFormat vk_fmt, uint64_t last_used_frame,
-                  bool has_array_view);
+                  bool has_array_view, uint64_t last_render_frame = UINT64_MAX);
 
     void AddVol(uint16_t slot, uint64_t gpu_va, uint32_t width, uint32_t height,
                 uint32_t depth, uint32_t array_layers, uint32_t mip_levels,
@@ -164,7 +171,7 @@ public:
                 VkFormat vk_fmt, uint64_t last_used_frame,
                 bool has_cube_view, bool has_cube_array_view, uint8_t mip_view_mask,
                 const uint32_t* mip_offsets = nullptr, uint64_t cpu_va = 0ull,
-                bool is_4bpp_mutable = false);
+                bool is_4bpp_mutable = false, uint64_t last_write_frame = UINT64_MAX);
 
     void Finalize();
 
@@ -181,6 +188,10 @@ public:
     // Lock-free O(log N) check whether any format-compatible 2D RT of matching dimensions lies within [va_start, va_end).
     bool HasOverlappingRt(uint64_t va_start, uint64_t va_end, uint32_t want_w, uint32_t want_h,
                           VkFormat want_fmt = VK_FORMAT_UNDEFINED, uint32_t tic_fmt = 0u) const;
+    inline bool MayOverlapAnyRt(uint64_t va_start, uint64_t max_bytes) const {
+        return !entries_.empty() && va_start < max_end_ &&
+               (va_start <= UINT64_MAX - max_bytes ? (va_start + max_bytes) > min_va_ : true);
+    }
 
     // Check whether a vol_pool_ entry at the same GPU VA matches a compute TIC descriptor
     // without allowing transient 2D RTs to alias 3D/cube/array volumes (or format-mismatched aliases).
@@ -218,12 +229,36 @@ public:
     const std::vector<Entry>& Entries() const { return entries_; }
 
 private:
+    static constexpr size_t kBloomWords = 512u; // 32,768 bits (4 KiB L1-resident; <3% FP even at 3,054 RTs)
+    static constexpr uint32_t kBloomMask = static_cast<uint32_t>(kBloomWords * 64u - 1u);
+    static inline void BloomAdd(uint64_t bloom[kBloomWords], uint64_t va) {
+        const uint32_t h1 = static_cast<uint32_t>(((va >> 12) ^ (va >> 24)) & kBloomMask);
+        const uint32_t h2 = static_cast<uint32_t>(((va >> 8) * 2654435761ull) >> 17) & kBloomMask;
+        bloom[h1 >> 6] |= (1ull << (h1 & 63u));
+        bloom[h2 >> 6] |= (1ull << (h2 & 63u));
+    }
+    static inline bool BloomTest(const uint64_t bloom[kBloomWords], uint64_t va) {
+        const uint32_t h1 = static_cast<uint32_t>(((va >> 12) ^ (va >> 24)) & kBloomMask);
+        if (((bloom[h1 >> 6] >> (h1 & 63u)) & 1ull) == 0ull) return false;
+        const uint32_t h2 = static_cast<uint32_t>(((va >> 8) * 2654435761ull) >> 17) & kBloomMask;
+        return ((bloom[h2 >> 6] >> (h2 & 63u)) & 1ull) != 0ull;
+    }
+
     std::vector<Entry> entries_;
-    uint64_t va_bloom_[64]{};
-    uint64_t cpu_va_bloom_[kRtBloomWords]{};
+    uint64_t va_bloom_[kBloomWords]{};
+    uint64_t cpu_va_bloom_[kBloomWords]{};
     uint64_t min_va_ = 0;
     uint64_t max_end_ = 0;
     bool has_cpu_va_ = false;
 };
+
+// Pure cubemap candidate ranking helper shared by Find() and FindByCpuVa().
+uint8_t ComputeCubeCandidateRank(const SurfaceQuery& q, const ImageRegistry::Entry& e) noexcept;
+
+// Pure volume primary candidate tie-breaker shared by Find() and FindByCpuVa().
+bool IsBetterVolumePrimaryCandidate(bool has_best, bool best_fmt_ok, uint8_t best_cube_rank,
+                                    uint64_t best_render_frame, uint64_t best_used_frame,
+                                    bool cand_fmt_ok, uint8_t cand_cube_rank,
+                                    uint64_t cand_render_frame, uint64_t cand_used_frame) noexcept;
 
 } // namespace mariachii::gpu

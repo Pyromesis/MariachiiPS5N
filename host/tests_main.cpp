@@ -3107,10 +3107,10 @@ void TestImageRegistryAndGob() {
         sreg.Clear();
         sreg.AddRt(4u, 0x50000000ull, 2560u, 1440u, VK_FORMAT_R8G8B8A8_UNORM, false, 100ull,
                    false, false, true, true, /*last_render_frame=*/UINT64_MAX, /*cpu_va=*/0ull,
-                   /*has_srgb=*/true);
+                   /*has_rgba8_storage=*/false, /*has_srgb=*/true);
         sreg.AddRt(5u, 0x51000000ull, 2560u, 1440u, VK_FORMAT_R8G8B8A8_UNORM, false, 100ull,
                    false, false, true, true, /*last_render_frame=*/UINT64_MAX, /*cpu_va=*/0ull,
-                   /*has_srgb=*/false);
+                   /*has_rgba8_storage=*/false, /*has_srgb=*/false);
         sreg.Finalize();
         SurfaceQuery q{};
         q.gpu_va = 0x50000000ull; q.width = 2560u; q.height = 1440u; q.tex_type = 1u;
