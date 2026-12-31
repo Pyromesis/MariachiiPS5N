@@ -4,17 +4,12 @@
 #include "gpu/texture_cache.h"
 #include "gpu/mframe.h"
 #include "gpu/parallel_recorder.h"
-#include "gpu/tegra_swizzle.h"
-#include "gpu/tegra_regs.h"
 #include "platform/ps5/log.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <span>
 #include <utility>
-#include <sys/mman.h>
 
 namespace mariachii::gpu {
 

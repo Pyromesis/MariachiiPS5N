@@ -9,15 +9,15 @@
 #include "gpu/recorder_jobs_inl.h"
 #include "shader/descriptor_plan.h"
 #include "gpu/attachment_plan.h"
-#include "gpu/depth_reservation.h"
-#include "kernel/sync_trace.h"
-#include "platform/hot_config.h"
 #include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
+#include "gpu/guest_span_read.h"
+#include "gpu/resolve_ranges.h"
+#include "gpu/tegra_swizzle.h"
+#include "gpu/volume_upload.h"
 
 #include <algorithm>
 #include <cstring>
-#include <numeric>
 #include <time.h>
 
 namespace mariachii::gpu {

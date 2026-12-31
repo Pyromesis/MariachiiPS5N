@@ -3,18 +3,15 @@
 
 #include "gpu/texture_cache.h"
 #include "gpu/texture_hash_internal.h"
-#include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
-#include "platform/memory_account.h"
 #include "platform/ps5/log.h"
+#include "gpu/volume_upload.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <span>
 #include <utility>
-#include <sys/mman.h>
 
 namespace mariachii::gpu {
 

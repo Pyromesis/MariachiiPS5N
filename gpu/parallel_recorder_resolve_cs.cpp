@@ -5,19 +5,13 @@
 #include "gpu/parallel_recorder_compute_state.h"
 #include "gpu/parallel_recorder_upload.h"
 #include "gpu/recorder_buffers_inl.h"
-#include "shader/descriptor_plan.h"
-#include "gpu/attachment_plan.h"
-#include "gpu/depth_reservation.h"
-#include "platform/memory_account.h"
 #include "kernel/deadline_sched.h"
-#include "kernel/sync_trace.h"
-#include "platform/hot_config.h"
-#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
+#include "gpu/guest_span_read.h"
+#include "gpu/storage_span.h"
 
 #include <algorithm>
 #include <cstring>
-#include <numeric>
 #include <time.h>
 
 namespace mariachii::gpu {

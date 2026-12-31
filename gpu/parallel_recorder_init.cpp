@@ -1,20 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include "platform/ps5/flip_observer.h"
 #include "kernel/deadline_sched.h"
-#include "kernel/frame_timeline.h"
-#include "kernel/cpu_trace.h"
 #include "platform/hot_config.h"
-#include "platform/hot_loader.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/recorder_buffers_inl.h"
 #include "gpu/recorder_jobs_inl.h"
-#include "gpu/geometry_plan.h"
-#include "platform/sigaltstack_guard.h"
-#include "gpu/compile_order.h"
-#include "platform/memory_account.h"
-#include "shader/spirv_cache.h"
 #include "shader/vulkan_float_controls.h"
 #include "gpu/indirect_governor_spv.h"
 #include "gpu/mesh_batch_spv.h"

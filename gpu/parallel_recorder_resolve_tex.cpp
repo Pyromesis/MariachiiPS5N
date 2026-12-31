@@ -7,15 +7,15 @@
 #include "gpu/recorder_surfaces_inl.h"
 #include "gpu/recorder_jobs_inl.h"
 #include "shader/descriptor_plan.h"
-#include "gpu/attachment_plan.h"
-#include "gpu/geometry_plan.h"
 #include "platform/hot_loader.h"
-#include "platform/hot_config.h"
-#include "kernel/sync_trace.h"
+#include "gpu/guest_span_read.h"
+#include "gpu/pending_views.h"
+#include "gpu/resolve_ranges.h"
+#include "gpu/tegra_swizzle.h"
+#include "platform/ps5/log.h"
 
 #include <algorithm>
 #include <cstring>
-#include <span>
 
 namespace mariachii::gpu {
 

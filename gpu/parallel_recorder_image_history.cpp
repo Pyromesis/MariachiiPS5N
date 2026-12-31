@@ -2,10 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/parallel_recorder_internal.h"
-#include "gpu/attachment.hpp"
-#include "gpu/attachment_plan.h"
-#include "gpu/tegra_swizzle.h"
-#include "platform/memory_account.h"
 #include "platform/ps5/log.h"
 
 #include <algorithm>

@@ -4,10 +4,10 @@
 #include "gpu/parallel_recorder_frame_record.h"
 #include "gpu/recorder_jobs_inl.h"
 #include "gpu/attachment.hpp"
-#include "gpu/mframe.h"
 #include "gpu/large_pass_split.h"
 #include "kernel/cpu_trace.h"
 #include "platform/ps5/log.h"
+#include "gpu/tegra_swizzle.h"
 
 #include <algorithm>
 #include <cstring>

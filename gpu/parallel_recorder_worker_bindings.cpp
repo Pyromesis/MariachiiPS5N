@@ -12,8 +12,8 @@
 #include "platform/ps5/log.h"
 
 #include "platform/memory_account.h"
+#include "gpu/tegra_swizzle.h"
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <immintrin.h>
 

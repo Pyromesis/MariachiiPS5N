@@ -4,12 +4,11 @@
 #include "kernel/frame_timeline.h"
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"
-#include "gpu/parallel_recorder_internal.h"
+#include "gpu/parallel_recorder.h"
 #include "gpu/recorder_jobs_inl.h"
 #include "platform/sigaltstack_guard.h"
 #include "gpu/constant_plan.h"
 #include "platform/hot_config.h"
-#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
 
 #ifndef MARIACHII_HOST_BUILD
@@ -22,7 +21,6 @@ extern "C" int sceKernelUsleep(uint32_t microseconds);
 #endif
 #include "platform/memory_account.h"
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <immintrin.h>
 #include <sched.h>

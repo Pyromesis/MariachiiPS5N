@@ -3,24 +3,19 @@
 
 #include "gpu/texture_cache.h"
 #include "gpu/texture_format_internal.h"
-#include "gpu/texture_codec.h"
-#include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
-#include "gpu/astc_tiles.h"
-#include "platform/memory_account.h"
 #include "platform/ps5/log.h"
+#include "gpu/capture_reads.h"
+#include "gpu/volume_upload.h"
 #ifndef MARIACHII_HOST_BUILD
 #include <ps5platform/memory.h>
 #include <immintrin.h>
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <span>
 #include <utility>
-#include <sys/mman.h>
 
 namespace mariachii::gpu {
 

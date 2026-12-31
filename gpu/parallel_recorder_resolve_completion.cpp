@@ -5,17 +5,11 @@
 #include "gpu/parallel_recorder_resolve_state.h"
 #include "gpu/recorder_buffers_inl.h"
 #include "gpu/recorder_jobs_inl.h"
-#include "shader/descriptor_plan.h"
-#include "gpu/geometry_plan.h"
-#include "kernel/deadline_sched.h"
-#include "kernel/sync_trace.h"
-#include "platform/memory_account.h"
-#include "platform/hot_config.h"
-#include "platform/hot_loader.h"
+#include "gpu/resolve_ranges.h"
+#include "platform/ps5/log.h"
 
 #include <algorithm>
 #include <cstring>
-#include <span>
 
 namespace mariachii::gpu {
 

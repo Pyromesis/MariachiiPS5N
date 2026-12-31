@@ -7,11 +7,13 @@
 #include "gpu/recorder_jobs_inl.h"
 #include "shader/descriptor_plan.h"
 #include "gpu/geometry_plan.h"
-#include "kernel/deadline_sched.h"
 #include "kernel/sync_trace.h"
 #include "platform/memory_account.h"
 #include "platform/hot_config.h"
-#include "platform/hot_loader.h"
+#include "gpu/guest_span_read.h"
+#include "gpu/memory_version.h"
+#include "gpu/storage_span.h"
+#include "platform/ps5/log.h"
 
 #include <algorithm>
 #include <cstring>

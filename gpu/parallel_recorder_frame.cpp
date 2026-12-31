@@ -1,10 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include "platform/ps5/flip_observer.h"
 #include "kernel/frame_timeline.h"
 #include "kernel/cpu_trace.h"
-#include "gpu/mframe.h"
 #include "gpu/attachment.hpp"
 #ifdef MARIACHII_HOST_BUILD
 #include "gpu/mesh_budget.h"
@@ -12,11 +10,11 @@
 #include "gpu/parallel_recorder_frame_record.h"
 #include "gpu/recorder_buffers_inl.h"
 #include "gpu/recorder_jobs_inl.h"
-#include "gpu/large_pass_split.h"
-#include "gpu/tegra_swizzle.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
+#include "gpu/memory_version.h"
+#include "platform/ps5/video_out.h"
 #ifndef MARIACHII_HOST_BUILD
 #include "ui/perf_overlay.h"
 #include <ps5platform/kernel.h>
@@ -24,7 +22,6 @@ extern "C" int scePthreadSetprio(pthread_t thread, int prio);
 extern "C" void radv_ps5_set_global_l2_elision(bool enable);
 #endif
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <immintrin.h>

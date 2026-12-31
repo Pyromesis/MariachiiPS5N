@@ -5,21 +5,16 @@
 #include "gpu/parallel_recorder_resolve_state.h"
 #include "gpu/recorder_buffers_inl.h"
 #include "gpu/recorder_jobs_inl.h"
-#include "shader/descriptor_plan.h"
 #include "gpu/attachment_plan.h"
 #include "gpu/depth_reservation.h"
-#include "gpu/geometry_plan.h"
-#include "platform/memory_account.h"
-#include "kernel/deadline_sched.h"
-#include "kernel/sync_trace.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
+#include "gpu/tegra_swizzle.h"
 
 #include <algorithm>
 #include <cstring>
 #include <numeric>
-#include <span>
 #include <time.h>
 
 namespace mariachii::gpu {

@@ -2,11 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "platform/hot_config.h"
-#include "platform/hot_loader.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/recorder_surfaces_inl.h"
-#include "platform/memory_account.h"
 #include "platform/ps5/log.h"
+#include "gpu/bindless_demand.h"
 
 #include <algorithm>
 #include <cstdio>

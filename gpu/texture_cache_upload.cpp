@@ -6,12 +6,10 @@
 #include "gpu/texture_hash_internal.h"
 #include "gpu/texture_codec.h"
 #include "gpu/astc_tiles.h"
-#include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/memory_account.h"
-#include "memory/scene_residency.h"
-#include "platform/hot_config.h"
 #include "platform/ps5/log.h"
+#include "gpu/volume_upload.h"
 #ifndef MARIACHII_HOST_BUILD
 #include <ps5platform/memory.h>
 #endif

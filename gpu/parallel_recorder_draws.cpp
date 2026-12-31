@@ -1,17 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include "kernel/frame_timeline.h"
-#include "gpu/attachment_plan.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/recorder_surfaces_inl.h"
-#include "shader/descriptor_plan.h"
-#include "gpu/constant_plan.h"
 #include "platform/hot_config.h"
-#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
 
-#include "platform/memory_account.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>

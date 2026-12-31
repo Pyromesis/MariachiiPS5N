@@ -1,13 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
 
-#include "gpu/parallel_recorder_internal.h"
+#include "gpu/parallel_recorder.h"
 #include "gpu/recorder_buffers_inl.h"
-#include "gpu/tegra_swizzle.h"
 #include "gpu/geometry_plan.h"
-#include "gpu/storage_span.h"
-#include "gpu/word_diff.h"
-#include "kernel/sync_trace.h"
 #include "platform/ps5/log.h"
 
 #include <algorithm>

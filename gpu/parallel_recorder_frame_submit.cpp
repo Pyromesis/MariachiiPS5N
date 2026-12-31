@@ -11,11 +11,9 @@
 #endif
 #include "gpu/parallel_recorder_frame_internal.h"
 #include "gpu/recorder_jobs_inl.h"
-#include "gpu/large_pass_split.h"
-#include "gpu/tegra_swizzle.h"
-#include "platform/hot_config.h"
-#include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
+#include "gpu/storage_writes.h"
+#include "platform/memory_account.h"
 #ifndef MARIACHII_HOST_BUILD
 #include "ui/perf_overlay.h"
 #include <ps5platform/kernel.h>

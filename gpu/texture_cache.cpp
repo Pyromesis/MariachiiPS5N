@@ -7,18 +7,14 @@
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
 #include "platform/memory_account.h"
-#include "gpu/tegra_regs.h"
-#include "gpu/tegra_swizzle.h"
 #include "platform/ps5/log.h"
 #ifndef MARIACHII_HOST_BUILD
 #include <ps5platform/memory.h>
 #endif
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <span>
 #include <utility>
 #include <sys/mman.h>
 

@@ -8,6 +8,7 @@
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_loader.h"
 #include "platform/ps5/log.h"
+#include "platform/hot_abi.h"
 
 #include <algorithm>
 #include <cstring>

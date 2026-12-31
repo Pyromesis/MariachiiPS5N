@@ -6,12 +6,9 @@
 #include "platform/ps5/log.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include <span>
 #include <utility>
-#include <sys/mman.h>
 
 namespace mariachii::gpu {
 
