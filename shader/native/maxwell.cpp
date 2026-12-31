@@ -905,6 +905,30 @@ void MaxwellTranslator::Join(Id lhs, const RegState& a, Id rhs, const RegState& 
     regs.s = merge(m.Bool, a.s, b.s, m.False);
     regs.c = merge(m.Bool, a.c, b.c, m.False);
     regs.o = merge(m.Bool, a.o, b.o, m.False);
+    std::array<SpillTag, RegState::kMaxSpillTags> merged_spills{};
+    uint8_t merged_spill_count = 0;
+    for (uint8_t i = 0; i < a.spill_count; ++i) {
+        const auto& ea = a.spills[i];
+        for (uint8_t j = 0; j < b.spill_count; ++j) {
+            const auto& eb = b.spills[j];
+            if (ea.space != eb.space || ea.base != eb.base || ea.offset != eb.offset) continue;
+            uint32_t merged_src = Value::None;
+            if (ea.source == eb.source) {
+                merged_src = ea.source;
+            } else if (use_right && !(ea.source & Indirect) && !(eb.source & Indirect)) {
+                lift_overflow = false;
+                const uint32_t lx = lift(lift, ea.source, false, 0);
+                const uint32_t ly = lift_overflow ? Value::None : lift(lift, eb.source, true, 0);
+                if (!lift_overflow) merged_src = SelectBase(use_right, {one, ly}, {one, lx});
+            }
+            if (merged_src != Value::None && merged_spill_count < RegState::kMaxSpillTags) {
+                merged_spills[merged_spill_count++] = {ea.space, ea.base, ea.offset, merged_src};
+            }
+            break;
+        }
+    }
+    regs.spills = merged_spills;
+    regs.spill_count = merged_spill_count;
 }
 
 void MaxwellTranslator::Return(Id condition) {
@@ -990,6 +1014,23 @@ uint32_t MaxwellTranslator::CollectExits(size_t start, uint32_t end, unsigned de
     regs.s = merge(m.Bool, m.False, [](const ExitPath& ep) { return ep.state.s; });
     regs.c = merge(m.Bool, m.False, [](const ExitPath& ep) { return ep.state.c; });
     regs.o = merge(m.Bool, m.False, [](const ExitPath& ep) { return ep.state.o; });
+    regs.spill_count = 0;
+    for (uint8_t i = 0; i < paths[0].state.spill_count; ++i) {
+        const auto& e0 = paths[0].state.spills[i];
+        bool all_same = true;
+        for (size_t k = 1; k < count && all_same; ++k) {
+            bool found = false;
+            for (uint8_t j = 0; j < paths[k].state.spill_count; ++j) {
+                const auto& ek = paths[k].state.spills[j];
+                if (ek.space == e0.space && ek.base == e0.base && ek.offset == e0.offset && ek.source == e0.source) {
+                    found = true;
+                    break;
+                }
+            }
+            all_same = found;
+        }
+        if (all_same && regs.spill_count < RegState::kMaxSpillTags) regs.spills[regs.spill_count++] = e0;
+    }
     const Id address = merge(m.U32, zero, [&](const ExitPath& ep) { return K(ep.target_idx); });
     if (enclosing_.leave) join = std::min(join, enclosing_.end);
     exits_.resize(start);
@@ -1186,14 +1227,24 @@ bool MaxwellTranslator::EarlierArm(uint32_t at, uint32_t first, unsigned depth) 
 
 void MaxwellTranslator::Loop(uint32_t first, uint32_t last, unsigned depth) {
     std::bitset<256> mask;
+    bool writes_local = false;
+    bool writes_shared = false;
     for (uint32_t i = first; i < last; ++i) {
         const auto& nd = nodes_[i];
         if (!nd.reachable) continue;
+        if (nd.op == Op53::STL) writes_local = true;
+        if (nd.op == Op53::STS || nd.op == Op53::BAR || nd.op == Op53::ATOMS || nd.op == Op53::ATOMS_cas)
+            writes_shared = true;
         if (nd.kind == CfgNode::Kind::Branch || nd.kind == CfgNode::Kind::Jump) {
             if (nd.target_idx < first) mask.set();
             continue;
         }
-        if (nd.kind == CfgNode::Kind::Call) { mask.set(); continue; }
+        if (nd.kind == CfgNode::Kind::Call) {
+            mask.set();
+            writes_local = true;
+            writes_shared = true;
+            continue;
+        }
         const Insn53 in{nd.raw};
         const uint32_t d = in.D();
         if (d < 255u) {
@@ -1225,6 +1276,8 @@ void MaxwellTranslator::Loop(uint32_t first, uint32_t last, unsigned depth) {
             }
         }
     }
+    if (writes_local) ClearSpillSpace(1u);
+    if (writes_shared) ClearSpillSpace(2u);
     const Id prev = m.current, loop = m.Fresh(), latch = m.Fresh(), leave = m.Fresh(), body = m.Fresh();
     m.Emit(Op::OpBranch, loop);
     m.Emit(Op::OpLabel, loop);

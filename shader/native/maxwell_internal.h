@@ -154,10 +154,20 @@ struct Resource {
     bool is_atomic = false;
 };
 
+struct SpillTag {
+    uint8_t space = 0; // 1 = Storage::Function (STL/LDL), 2 = Storage::Workgroup (STS/LDS)
+    Id base = 0;
+    int32_t offset = 0;
+    uint32_t source = Value::None;
+};
+
 struct RegState {
+    static constexpr size_t kMaxSpillTags = 32;
     std::array<Value, 256> r{};
     std::array<Id, 8> p{};
     Id z = 0, s = 0, c = 0, o = 0;
+    std::array<SpillTag, kMaxSpillTags> spills{};
+    uint8_t spill_count = 0;
 };
 
 enum class TokenKind : uint8_t { Ssy, Pbk, Pcnt, Pexit, Plongjmp, Pret };
@@ -383,6 +393,66 @@ private:
     }
     void Dest(Value v) { Write(ins.D(), v); }
     void Dest(Id id) { Dest(Value{id}); }
+
+    static uint8_t SpillSpaceId(Storage space) {
+        if (space == Storage::Function) return 1u;
+        if (space == Storage::Workgroup) return 2u;
+        return 0u;
+    }
+
+    void ClearSpillSpace(uint8_t sp) {
+        uint8_t out_n = 0;
+        for (uint8_t i = 0; i < regs.spill_count; ++i) {
+            if (regs.spills[i].space != sp) regs.spills[out_n++] = regs.spills[i];
+        }
+        regs.spill_count = out_n;
+    }
+
+    void RecordSpillTag(uint8_t sp, Id base, int32_t offset, const Value& val, Id active_guard, bool narrow) {
+        if (!sp || active_guard == m.False) return;
+        const int32_t slot_off = narrow ? (offset & ~3) : offset;
+        // Any write via a different base SSA value may alias existing slots in the same space.
+        uint8_t out_n = 0;
+        int match = -1;
+        for (uint8_t i = 0; i < regs.spill_count; ++i) {
+            const auto& e = regs.spills[i];
+            if (e.space == sp && e.base != base) continue;
+            if (e.space == sp && e.base == base && e.offset == slot_off) {
+                match = static_cast<int>(out_n);
+            }
+            regs.spills[out_n++] = e;
+        }
+        regs.spill_count = out_n;
+        const bool can_tag = !narrow && val.Tagged() && val.secondary == Value::None && !val.condition;
+        uint32_t next_src = Value::None;
+        if (active_guard == m.True) {
+            next_src = can_tag ? val.source : Value::None;
+        } else if (match >= 0 && can_tag) {
+            next_src = SelectBase(active_guard, val, {one, regs.spills[match].source});
+        }
+        if (next_src != Value::None) {
+            if (match >= 0) {
+                regs.spills[match].source = next_src;
+            } else {
+                if (regs.spill_count == RegState::kMaxSpillTags) {
+                    for (uint8_t i = 1; i < RegState::kMaxSpillTags; ++i) regs.spills[i - 1] = regs.spills[i];
+                    --regs.spill_count;
+                }
+                regs.spills[regs.spill_count++] = {sp, base, slot_off, next_src};
+            }
+        } else if (match >= 0) {
+            regs.spills[match] = regs.spills[--regs.spill_count];
+        }
+    }
+
+    uint32_t LookupSpillTag(uint8_t sp, Id base, int32_t offset) const {
+        if (!sp) return Value::None;
+        for (uint8_t i = 0; i < regs.spill_count; ++i) {
+            const auto& e = regs.spills[i];
+            if (e.space == sp && e.base == base && e.offset == offset) return e.source;
+        }
+        return Value::None;
+    }
 
     Id Predicate(unsigned field) {
         const unsigned reg = field & 7u;

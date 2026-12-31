@@ -1184,6 +1184,7 @@ void MaxwellTranslator::ExecBar() {
         return;
     }
     m.Emit(Op::OpControlBarrier, K(2), K(2), K(0x108u));
+    ClearSpillSpace(2u);
 }
 
 void MaxwellTranslator::ExecMembar() {

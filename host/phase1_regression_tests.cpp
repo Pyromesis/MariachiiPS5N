@@ -396,6 +396,87 @@ void TestMaxwellKilFallthroughMeasurement() {
     CHECK(ValidateSpirv(pair.fs_spirv, &diag), "Maxwell KIL->EXIT FS spirv-val failed: %s", diag.c_str());
 }
 
+void TestMaxwellSpilledGlobalAddressInSharedAndLocal() {
+    using namespace mariachii;
+    constexpr uint64_t kS2rTidX    = 0xF0C8000002170001ull; // S2R R1, SR_TID.X
+    constexpr uint64_t kIaddCbLo   = 0x4C1000000C47FF0Cull; // IADD R12, RZ, c[0][0x310]
+    constexpr uint64_t kIaddCbHi   = 0x4C1000000C57FF0Dull; // IADD R13, RZ, c[0][0x314]
+    constexpr uint64_t kStsR12     = 0xEF5C00000007010Cull; // STS [R1+0], R12
+    constexpr uint64_t kStsR13     = 0xEF5C00000047010Dull; // STS [R1+4], R13
+    constexpr uint64_t kLdsR58     = 0xEF4C00000007013Aull; // LDS R58, [R1+0]
+    constexpr uint64_t kLdsR59     = 0xEF4C00000047013Bull; // LDS R59, [R1+4]
+    constexpr uint64_t kStlR12     = 0xEF5400000007010Cull; // STL [R1+0], R12
+    constexpr uint64_t kStlR13     = 0xEF5400000047010Dull; // STL [R1+4], R13
+    constexpr uint64_t kLdlR58     = 0xEF4400000007013Aull; // LDL R58, [R1+0]
+    constexpr uint64_t kLdlR59     = 0xEF4400000047013Bull; // LDL R59, [R1+4]
+    constexpr uint64_t kStgR58     = 0xEEDC200000073A2Aull; // STG.E [R58+0], R42
+    constexpr uint64_t kBarSync    = 0xF0A8188000070000ull; // BAR.SYNC 0
+    constexpr uint64_t kIsetpEqP0  = 0x3664038000070107ull; // ISETP.EQ.AND P0, PT, R1, 0, PT
+    constexpr uint64_t kBraP0Skip  = 0xE24000000180000Full; // @P0 BRA +0x18 (skip 1 insn + ctrl)
+    constexpr uint64_t kNop        = 0x50B0000000070F00ull;
+    constexpr uint64_t kExitAlways = 0xE30000000007000Full;
+
+    auto run_case = [&](const char* name, std::initializer_list<uint64_t> insns,
+                        uint32_t smem, uint32_t lmem, bool expect_ok) {
+        constexpr uint64_t kCpuBase = 0x100000ull;
+        constexpr uint64_t kGpuBase = 0x1000000ull;
+        std::vector<uint8_t> arena(kCpuBase + 4096u, 0u);
+        size_t off = 8u;
+        for (uint64_t w : insns) {
+            if ((off & 31u) == 0u) off += 8u;
+            std::memcpy(arena.data() + kCpuBase + off, &w, 8u);
+            off += 8u;
+        }
+        shader::ShaderEnvContext env{};
+        env.is_maxwell_sass = true;
+        env.workgroup_size[0] = 32u;
+        env.workgroup_size[1] = 1u;
+        env.workgroup_size[2] = 1u;
+        env.shared_mem_size = smem;
+        env.local_mem_size = lmem;
+        const auto res = shader::CompileSwitch2ComputeToSpirv(
+            arena.data(), kCpuBase, kGpuBase, &env);
+        if (expect_ok) {
+            CHECK(res.ok, "Maxwell spill case '%s' failed: %s", name, res.error);
+            if (res.ok) {
+                std::string diag;
+                CHECK(ValidateSpirv(res.spirv, &diag), "Maxwell spill case '%s' spirv-val failed: %s",
+                      name, diag.c_str());
+                bool found_ssbo = false;
+                for (const auto& b : res.bindings) {
+                    if (b.type == 1u && b.cbuf_index == 0u && b.cbuf_offset == 0x310u && b.is_written) {
+                        found_ssbo = true;
+                    }
+                }
+                CHECK(found_ssbo, "Maxwell spill case '%s' missing c[0][0x310] written SSBO binding", name);
+            }
+        } else {
+            CHECK(!res.ok, "Maxwell spill negative case '%s' unexpectedly succeeded", name);
+        }
+    };
+
+    // 1. Workgroup STS -> LDS global pointer spill/reload.
+    run_case("sts_lds_basic",
+             {kS2rTidX, kIaddCbLo, kIaddCbHi, kStsR12, kStsR13, kLdsR58, kLdsR59, kStgR58, kExitAlways},
+             512u, 0u, true);
+
+    // 2. Workgroup STS -> selection Join() -> LDS reload (guards Join() spill-tag preservation).
+    run_case("sts_join_lds",
+             {kS2rTidX, kIaddCbLo, kIaddCbHi, kStsR12, kStsR13, kIsetpEqP0,
+              kBraP0Skip, kNop, kNop, kLdsR58, kLdsR59, kStgR58, kExitAlways},
+             512u, 0u, true);
+
+    // 3. Local-memory STL -> LDL global pointer spill/reload.
+    run_case("stl_ldl_basic",
+             {kS2rTidX, kIaddCbLo, kIaddCbHi, kStlR12, kStlR13, kLdlR58, kLdlR59, kStgR58, kExitAlways},
+             0u, 256u, true);
+
+    // 4. BAR.SYNC must invalidate Workgroup spill tags for soundness.
+    run_case("sts_bar_invalidation",
+             {kS2rTidX, kIaddCbLo, kIaddCbHi, kStsR12, kStsR13, kBarSync, kLdsR58, kLdsR59, kStgR58, kExitAlways},
+             512u, 0u, false);
+}
+
 } // namespace
 
 int main() {
@@ -408,6 +489,7 @@ int main() {
     TestIadd3NegCarryOut();
     TestStrongGlobalAtomicsAndGenericImm32();
     TestMaxwellKilFallthroughMeasurement();
+    TestMaxwellSpilledGlobalAddressInSharedAndLocal();
     if (g_failures != 0) {
         std::fprintf(stderr, "phase1_regression_tests: %d failure(s)\n", g_failures);
         return 1;

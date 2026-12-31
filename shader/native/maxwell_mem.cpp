@@ -1311,7 +1311,8 @@ void MaxwellTranslator::ExecMemory(bool store, Storage space) {
                                   : ScratchWord(space, base, byte);
             if (Failed()) return;
             if (store) {
-                const Id word = Read(ins.D() + i).id;
+                const Value word_val = Read(ins.D() + i);
+                const Id word = word_val.id;
                 const bool guard_local = (space == Storage::Function && in_bounds != m.True);
                 const Id ltake = guard_local ? m.Fresh() : 0;
                 const Id lskip = guard_local ? m.Fresh() : 0;
@@ -1358,6 +1359,9 @@ void MaxwellTranslator::ExecMemory(bool store, Storage space) {
                     m.Emit(Op::OpBranch, lskip);
                     m.Emit(Op::OpLabel, lskip);
                 }
+                if (!global) {
+                    RecordSpillTag(SpillSpaceId(space), a.id, disp + int32_t(i * 4u), word_val, active_guard, size < 4u);
+                }
             } else {
                 Id v = m.Expr(m.U32, Op::OpLoad, ptr);
                 if (size < 4u) {
@@ -1368,7 +1372,10 @@ void MaxwellTranslator::ExecMemory(bool store, Storage space) {
                 if (space == Storage::Function && in_bounds != m.True) {
                     v = m.Select(in_bounds, v, zero);
                 }
-                results[i] = {v};
+                const uint32_t spill_src =
+                    (!global && size >= 4u) ? LookupSpillTag(SpillSpaceId(space), a.id, disp + int32_t(i * 4u))
+                                            : Value::None;
+                results[i] = {v, spill_src};
             }
         }
         if (cond) {
@@ -1417,6 +1424,7 @@ void MaxwellTranslator::ExecMemory(bool store, Storage space) {
 }
 
 void MaxwellTranslator::ExecAtom(bool work, bool cas, bool reduction) {
+    if (work) ClearSpillSpace(2u);
     const unsigned kind = work ? ins.U<28, 2>() : (reduction ? ins.U<20, 3>() : ins.U<49, 3>());
     const unsigned fn = cas ? 8u : (work ? ins.U<52, 4>() : (reduction ? ins.U<23, 3>() : ins.U<52, 4>()));
     const bool wide = work ? (kind == 2u) : (kind == 2u || kind == 5u);
