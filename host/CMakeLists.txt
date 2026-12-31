@@ -1118,7 +1118,10 @@ add_test(NAME mariachii_upstream_radar
     COMMAND python3 -B "${MARIACHII_ROOT}/tools/test_upstream_radar.py")
 set_tests_properties(mariachii_upstream_radar PROPERTIES TIMEOUT 15)
 
-add_executable(mariachii-a64-fuzz "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_fuzz.cpp")
+add_executable(mariachii-a64-fuzz
+    "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_fuzz.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_fuzz_oracle.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/a64_jit_fuzz_gen.cpp")
 target_compile_definitions(mariachii-a64-fuzz PRIVATE MARIACHII_HOST_BUILD=1)
 target_compile_options(mariachii-a64-fuzz PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -fno-rtti)
 target_link_libraries(mariachii-a64-fuzz PRIVATE mariachii_host_core)
