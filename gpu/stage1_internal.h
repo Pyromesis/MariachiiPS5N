@@ -782,4 +782,36 @@ inline bool Stage1FrontEnd::TryFastM3dAction(uint32_t m, uint32_t v) {
                      param4_gva, param4_indirect, param5_gva, param5_indirect);
 }
 
+namespace stage1_internal {
+struct VbSpan {
+    uint64_t bytes;
+    uint8_t exact = 1;
+};
+
+inline VbSpan DrawVbSpan(const DrawResources& res, const DrawPacket& pkt, uint32_t s) {
+    const auto& st = res.State();
+    const uint32_t stride = st.vb_stride[s];
+    if (!stride) return {64};
+    if (res.has_vb_limits && res.vb_limit_bytes[s]) return {res.vb_limit_bytes[s]};
+    if (st.vb_instanced_mask & (1u << s)) {
+        const uint32_t div = st.vb_divisor[s];
+        uint64_t ic = uint64_t(pkt.first_instance) + pkt.instance_count;
+        if (!div) ic = 1;
+        else if (div > 1) ic = (ic + div - 1) / div;
+        return {(ic ? ic : 1) * stride};
+    }
+    if (res.indexed) {
+        const uint64_t est = uint64_t(pkt.vertex_count ? pkt.vertex_count : 4u) * stride;
+        return {std::clamp<uint64_t>(est, 16384, 262144), 0};
+    }
+    return {pkt.vertex_count ? (uint64_t(pkt.first_vertex) + pkt.vertex_count) * stride : 0};
+}
+
+inline uint64_t DrawIbBytes(const DrawResources& res, const DrawPacket& pkt) {
+    if (res.ib_limit_bytes) return res.ib_limit_bytes;
+    const uint32_t isz = res.ib_format == 2u ? 4u : (res.ib_format == 0u ? 1u : 2u);
+    return (uint64_t(res.ib_first) + pkt.vertex_count) * isz;
+}
+} // namespace stage1_internal
+
 } // namespace mariachii::gpu

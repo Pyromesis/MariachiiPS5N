@@ -233,6 +233,7 @@ add_executable(mariachii-ps5
     gpu/stage1_front.cpp
     gpu/stage1_channel.cpp
     gpu/stage1_pass_emit.cpp
+    gpu/stage1_vb_ranges.cpp
     gpu/stage1_compute_dma.cpp
     gpu/stage1_maxwell3d.cpp
     gpu/stage1_gpfifo.cpp
