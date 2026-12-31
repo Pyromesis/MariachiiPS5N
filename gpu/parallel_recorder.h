@@ -1855,6 +1855,16 @@ private:
                          bool is_3d, int32_t pool_slot = -1);
     struct FramePassState;
     void RecordGraphicsPasses(FrameRecordState& frame, const FramePassState& graphics);
+    struct PersistentSsboEntry;
+    struct ComputeResolveState;
+    struct ComputeWorkerBatch;
+    struct ComputeBindingState;
+    struct ComputeBindingPacket;
+    inline void ApplyComputeWriter(ComputeResolveState& frame, PersistentSsboEntry& ge, uint32_t gidx, uint32_t cs_idx);
+    inline int32_t MarkComputeWrite(ComputeResolveState& frame, uint64_t gva, uint32_t cs_idx, int32_t hint_idx);
+    void ResolveComputeWorkers(ComputeResolveState& frame, ComputeWorkerBatch& batch);
+    void ResolveComputeBindings(ComputeResolveState& frame, ComputeBindingState& bindings,
+                                const ComputeBindingPacket& packet);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);

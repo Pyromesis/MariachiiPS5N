@@ -370,6 +370,8 @@ set(MARIACHII_RENDERER_SOURCES
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_tex.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_promotions.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_cs.cpp"
+    "${MARIACHII_ROOT}/gpu/parallel_recorder_compute_workers.cpp"
+    "${MARIACHII_ROOT}/gpu/parallel_recorder_compute_bindings.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
     ${MARIACHII_FRAME_SOURCES}
     "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
