@@ -432,7 +432,7 @@ void Microkernel::HandleGetInfoSvc(cpu::CpuState& state, bool log_mem) const {
     }
     uint64_t val = 0;
     switch (info_type) {
-    case 0: val = 0x3Fu; break;
+    case 0: val = allowed_core_mask_; break;
     case 1: val = 0x0FFFFFFFF0000000ull; break;
     case 2: val = kAliasBaseVa; break;
     case 3: val = kAliasRegionSize; break;

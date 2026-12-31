@@ -134,6 +134,10 @@ public:
     uint64_t ProgramId() const { return program_id_; }
     void SetIsNro(bool is_nro) { is_nro_ = is_nro; }
     void SetMainThreadPriority(int32_t prio) { main_thread_prio_ = prio; }
+    // Cores reported to the title. A title built for fewer cores sizes its per-core tables for those only.
+    void SetAllowedCores(uint64_t mask) {
+        if ((mask & 0x3Fu) != 0u) allowed_core_mask_ = mask & 0x3Fu;
+    }
     // TotalMemorySize reported to the guest (GetInfo 6; GetInfo 21 = this minus 128 MiB system part).
     static constexpr uint64_t kDefaultGuestTotalMem = 9809ull * 1024 * 1024; // Switch 2 app pool
     static constexpr uint64_t kAliasBaseVa = 0x100000000ull;
@@ -369,6 +373,7 @@ private:
     uint64_t system_resource_size_ = 0x8000000ull;
     int32_t main_thread_ideal_core_ = 0;
     uint64_t main_thread_core_mask_ = 0x1u;
+    uint64_t allowed_core_mask_ = 0x3Fu;
     pthread_t main_host_thread_{};
     bool main_host_thread_valid_ = false;
 
