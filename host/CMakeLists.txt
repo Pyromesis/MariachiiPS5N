@@ -260,6 +260,8 @@ set(MARIACHII_GUEST_MEMORY_SOURCES
     "${MARIACHII_ROOT}/memory/guest_memory_fault.cpp"
     "${MARIACHII_ROOT}/memory/guest_memory_residency.cpp"
     "${MARIACHII_ROOT}/memory/guest_memory_swap.cpp"
+    "${MARIACHII_ROOT}/memory/guest_memory_burst.cpp"
+    "${MARIACHII_ROOT}/memory/guest_memory_packer.cpp"
 )
 
 add_executable(mariachii-guest-residency guest_residency_test.cpp ${MARIACHII_GUEST_MEMORY_SOURCES})
