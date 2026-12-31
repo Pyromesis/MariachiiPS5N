@@ -477,6 +477,7 @@ set(MARIACHII_IPC_HLE_SOURCES
     "${MARIACHII_ROOT}/kernel/ipc_save_fs.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_audio.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_nvdrv.cpp"
+    "${MARIACHII_ROOT}/kernel/ipc_nvdrv_nx2.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_vi.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_video.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_fs.cpp"

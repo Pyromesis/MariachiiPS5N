@@ -144,6 +144,7 @@ add_executable(mariachii-ps5
     kernel/ipc_save_fs.cpp
     kernel/ipc_audio.cpp
     kernel/ipc_nvdrv.cpp
+    kernel/ipc_nvdrv_nx2.cpp
     kernel/ipc_vi.cpp
     kernel/ipc_video.cpp
     kernel/ipc_fs.cpp
