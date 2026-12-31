@@ -124,7 +124,7 @@ def check_source_tree(root):
     for entry in (root / UAPI).iterdir():
         if entry.is_symlink() or not entry.is_file() or entry.name not in UAPI_FILES:
             raise ValueError(f"Excluded source in distribution at {UAPI}{entry.name}")
-    paths = notices.lines.keys() | {LEDGER}
+    paths = notices.lines.keys() | {LEDGER} | TEXTURE_FILES
     for path in paths:
         file = root / path
         if file.is_symlink() or not file.is_file():
