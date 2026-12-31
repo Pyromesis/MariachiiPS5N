@@ -475,6 +475,33 @@ if [[ $MARIACHII_TESTER_BUILD == 1 ]]; then echo VerifyServerHandshake >> "$2/bi
             with self.assertRaisesRegex(ValueError, "NONFREE"):
                 check_media(root, settings, text)
 
+    def test_public_nightly_verifier(self):
+        from ci_verify_public_nightly import check_forbidden_strings, verify_public_nightly
+        from package_homebrew import TITLE
+        check_forbidden_strings(b"Nightly-ab74895 clean public payload", "eboot.bin")
+        for forbidden in (b"VerifyServerHandshake", b"ReportIncident", b"tester.ini", b"DebugServer::Start("):
+            with self.subTest(forbidden=forbidden), self.assertRaisesRegex(ValueError, "Forbidden"):
+                check_forbidden_strings(b"Nightly-ab74895 " + forbidden, "eboot.bin")
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            build_dir = base / "build/ps5-public"
+            (build_dir / "bin").mkdir(parents=True)
+            (build_dir / "CMakeCache.txt").write_text(
+                "MARIACHII_PUBLIC_BUILD:BOOL=1\nMARIACHII_TESTER_BUILD:BOOL=OFF\nMARIACHII_PGO_MODE:STRING=off\n",
+                encoding="utf-8",
+            )
+            dist_dir = base / "dist"
+            app = dist_dir / TITLE
+            app.mkdir(parents=True)
+            # Reject a build whose CMakeCache.txt enables MARIACHII_TESTER_BUILD.
+            bad_cache = build_dir / "CMakeCache.txt"
+            bad_cache.write_text(
+                "MARIACHII_PUBLIC_BUILD:BOOL=1\nMARIACHII_TESTER_BUILD:BOOL=ON\nMARIACHII_PGO_MODE:STRING=off\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "MARIACHII_TESTER_BUILD"):
+                verify_public_nightly(base, build_dir, dist_dir, "Nightly-ab74895")
+
 
 if __name__ == "__main__":
     unittest.main()

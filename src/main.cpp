@@ -548,7 +548,14 @@ int main() {
     if (has_ms) {
         platform::UpdateCachedDmStats(ms.total_bytes, ms.free_bytes, ms.largest_bytes);
     }
-    platform::Log("mariachii: Copyright (C) 2026 Mihawk (https://github.com/mihawk-99) -- PS5_Mariachii | GNU GPL-3.0-only (+ Sec. 7(b)/(c) in NOTICE.md)");
+#ifndef MARIACHII_DISPLAY_VERSION
+#define MARIACHII_DISPLAY_VERSION "dev"
+#endif
+#ifndef MARIACHII_GIT_REV
+#define MARIACHII_GIT_REV "dev"
+#endif
+    platform::Log("mariachii: %s (rev %s) | Copyright (C) 2026 Mihawk (https://github.com/mihawk-99) -- PS5_Mariachii | GNU GPL-3.0-only (+ Sec. 7(b)/(c) in NOTICE.md)",
+                  MARIACHII_DISPLAY_VERSION, MARIACHII_GIT_REV);
     platform::Log("hardware: cpu_mask=0x%llx cur_cpu=%d | dm_total=%.2f GiB dm_free=%.2f GiB largest=%.2f GiB",
                   static_cast<unsigned long long>(affinity), sceKernelGetCurrentCpu(),
                   has_ms ? static_cast<double>(ms.total_bytes) / (1024.0 * 1024.0 * 1024.0) : 0.0,

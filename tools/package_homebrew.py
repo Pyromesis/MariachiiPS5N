@@ -109,6 +109,16 @@ def display_version(version, releases=ROOT / "docs/releases"):
     return f"{name}.{steps}"
 
 
+def resolve_display_version(version, override=None, releases=ROOT / "docs/releases"):
+    if override is not None:
+        label = override.strip()
+        if label:
+            if len(label) > 40 or any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch in '"\'\\' for ch in label):
+                raise ValueError(f"Invalid display version override {override!r}")
+            return label
+    return display_version(version, releases)
+
+
 def read(root, relative):
     path = root / relative
     if path.is_symlink() or path.resolve() != root.resolve() / relative or not path.is_file():
@@ -242,7 +252,7 @@ def main():
     args = parser.parse_args()
     version = check_title(read(ROOT, SOURCES["sce_sys/param.json"]))
     if args.display_version:
-        print(display_version(version))
+        print(resolve_display_version(version, os.environ.get("MARIACHII_DISPLAY_VERSION")))
         return
     if args.title_id:
         print(TITLE)

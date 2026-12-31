@@ -122,7 +122,15 @@ if [[ "$public_build" == 1 ]]; then
         echo "Prepare the editable media libraries with tools/build-media.sh --prepare and --build." >&2
         exit 2
     fi
-    python3 -B "$root/tools/build_gpu_shaders.py" --check
+    shader_check_mode=${MARIACHII_SHADER_CHECK_MODE:-check}
+    case "$shader_check_mode" in
+        check) python3 -B "$root/tools/build_gpu_shaders.py" --check ;;
+        validate) python3 -B "$root/tools/build_gpu_shaders.py" --validate-only ;;
+        *)
+            echo "build.sh: invalid MARIACHII_SHADER_CHECK_MODE='$shader_check_mode' (expected check or validate)" >&2
+            exit 2
+            ;;
+    esac
     if [[ "$pgo_mode" == "gen" ]]; then
         echo "build.sh: MARIACHII_PUBLIC_BUILD=1 cannot be combined with PS5_PGO=gen" >&2
         exit 2
@@ -214,6 +222,7 @@ cmake -S "$root" -B "$BUILD_DIR" -G Ninja \
     -DMARIACHII_TESTER_REQUIRED_HOST="$tester_required_host" \
     -DMARIACHII_FFMPEG_PREFIX="$media_prefix" \
     -DMARIACHII_RUNTIME_PREFIX="${MARIACHII_RUNTIME_PREFIX:-}" \
+    -DMARIACHII_DISPLAY_VERSION="${MARIACHII_DISPLAY_VERSION:-}" \
     -DCMAKE_BUILD_TYPE=Release \
     "${PGO_CMAKE_ARGS[@]}"
 

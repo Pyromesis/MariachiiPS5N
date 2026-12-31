@@ -82,18 +82,25 @@ def compare(path, name, compiled, write):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
-    group.add_argument("--check", action="store_true", help="check all embedded modules (default)")
+    group.add_argument("--check", action="store_true", help="check all embedded modules byte for byte (default)")
+    group.add_argument("--validate-only", action="store_true",
+                       help="compile and spirv-val check all shaders without requiring byte-identical compiler output")
     group.add_argument("--write", choices=[row[2] for row in SHADERS], help="rebuild just this array")
     args = parser.parse_args()
     stale = []
     for source, relative, name, *recipe in SHADERS:
         if args.write and args.write != name:
             continue
-        if not compare(ROOT / relative, name, build(source, *recipe), args.write):
+        compiled = build(source, *recipe)
+        if args.validate_only:
+            continue
+        if not compare(ROOT / relative, name, compiled, args.write):
             stale.append(name)
     if stale:
         sys.exit("Different shader bytes for " + ", ".join(stale) + ". Check tool versions in gpu/shaders/README.md.")
-    if not args.write:
+    if args.validate_only:
+        print(f"All {len(SHADERS)} embedded shaders compiled and passed spirv-val.")
+    elif not args.write:
         print(f"All {len(SHADERS)} embedded shaders validated and matched byte for byte.")
 
 

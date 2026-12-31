@@ -9,7 +9,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 src="$root/sources"
 sdk_rev=88d6e41ec7ee7e76d871ff14cd78b5cc4c8e5989
-mesa_rev=25771336e69cad54f8d8a6dacdfa198fd00cf9a9
+mesa_rev=${MARIACHII_MESA_REV:-25771336e69cad54f8d8a6dacdfa198fd00cf9a9}
 vulkan="$src/PS5_Vulkan"
 mesa="$src/PS5_Mesa"
 deps="$root/build/deps"
