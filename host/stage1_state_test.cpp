@@ -2,8 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/geometry_plan.h"
-#include "gpu/parallel_recorder.h"
-#include "gpu/parallel_recorder_resolve_internal.h"
+#include "gpu/resolve_ranges.h"
 #include "gpu/mme64.h"
 #include "gpu/stage1_front.h"
 #include "gpu/tegra_regs.h"
