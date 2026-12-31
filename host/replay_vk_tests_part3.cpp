@@ -1876,6 +1876,73 @@ void RunVkSelfTestPart3(VkSelfTestCtx& ctx) {
         }
     }
 
+    // Sub-test 12b: Guest-VA alignment phase preservation for 4/8-byte aligned SSBO owners
+    // (live allocation + legacy 256-aligned RestoreStorage capture with adjacent slice & kStorageCpuPatch).
+    {
+        rec.ResetReplayState(fastmem, translate_va, nullptr);
+        constexpr uint64_t kUnalignedGva = 0x3750538ull; // % 16 == 8
+        constexpr uint64_t kSubAlignedOff = 0x0c8ull;    // kUnalignedGva + 0x0c8 == 0x3750600 (% 16 == 0)
+        constexpr uint32_t kUnalignedSz = 512u;
+        constexpr uint32_t kValSub = 0x13572468u;
+        constexpr uint32_t kValPatch = 0xCAFEBABEu;
+        std::memset(fastmem + (kUnalignedGva & ~0xFFFull), 0, 4096u);
+        std::memcpy(fastmem + kUnalignedGva + kSubAlignedOff, &kValSub, 4u);
+        const uint64_t align = std::max<uint64_t>(vk.props.limits.minStorageBufferOffsetAlignment, 16ull);
+        const uint64_t live_hva = rec.TestEnsureGwSsbo(fastmem, kUnalignedGva, kUnalignedSz,
+                                                       translate_va, nullptr, translate_span, true);
+        bool ok12b = (live_hva != 0ull) &&
+                     ((live_hva & (align - 1ull)) == (kUnalignedGva & (align - 1ull))) &&
+                     (((live_hva + kSubAlignedOff) & (align - 1ull)) == 0ull) &&
+                     rec.TestReadSsboPoolU32(live_hva + kSubAlignedOff) == kValSub;
+        if (ok12b) {
+            gpu::MframeData mf{};
+            gpu::MframeData::SsboPatch p0{};
+            p0.gpu_va = kUnalignedGva;
+            p0.flags = gpu::kStorageWritten;
+            p0.data.assign(256u, 0x33u);
+            std::memcpy(p0.data.data() + 0x0c8u, &kValSub, 4u);
+            p0.info.offset = 0x1000u; // legacy 256-aligned offset (captured_phase == 0 != 8)
+            p0.info.checksum = gpu::MframeChecksum(p0.data.data(), p0.data.size());
+            gpu::MframeData::SsboPatch p1{};
+            p1.gpu_va = 0x3760000ull; // % 16 == 0, immediately adjacent at 0x1100
+            p1.flags = gpu::kStorageWritten;
+            p1.data.assign(256u, 0x55u);
+            p1.info.offset = 0x1100u;
+            p1.info.checksum = gpu::MframeChecksum(p1.data.data(), p1.data.size());
+            gpu::MframeData::SsboPatch cp{};
+            cp.gpu_va = kUnalignedGva + 8u;
+            cp.flags = gpu::kStorageCpuPatch;
+            cp.info.offset = p0.info.offset + 8u;
+            cp.data.resize(4u);
+            std::memcpy(cp.data.data(), &kValPatch, 4u);
+            mf.ssbo_patches.push_back(std::move(p0));
+            mf.ssbo_patches.push_back(std::move(p1));
+            mf.ssbo_patches.push_back(std::move(cp));
+
+            rec.ResetReplayState(fastmem, translate_va, nullptr);
+            ok12b = rec.RestoreStorage(mf, fastmem, translate_span_ts, nullptr);
+            const size_t off0 = rec.TestGetSsboHostOff(kUnalignedGva);
+            const size_t off1 = rec.TestGetSsboHostOff(0x3760000ull);
+            ok12b = ok12b && (off0 != SIZE_MAX) && (off1 == 0x1100u) &&
+                    ((off0 & (align - 1ull)) == (kUnalignedGva & (align - 1ull))) &&
+                    (((off0 + kSubAlignedOff) & (align - 1ull)) == 0ull);
+            if (ok12b) {
+                const uint64_t r0_hva = rec.TestEnsureGwSsbo(fastmem, kUnalignedGva, 256u,
+                                                             translate_va, nullptr, translate_span, true);
+                ok12b = (r0_hva != 0ull) &&
+                        (((r0_hva + kSubAlignedOff) & (align - 1ull)) == 0ull) &&
+                        rec.TestReadSsboPoolU32(r0_hva + kSubAlignedOff) == kValSub &&
+                        rec.TestReadSsboPoolU32(r0_hva + 8u) == kValPatch;
+            }
+        }
+        if (!ok12b) {
+            std::fprintf(stderr, "vk-self-test FAIL: SSBO guest-VA alignment phase preservation\n");
+            ++errs;
+        } else {
+            std::printf("vk-self-test: SSBO guest-VA alignment phase preservation (live + legacy RestoreStorage) PASS\n");
+        }
+    }
+
     // Sub-test 13: Parallel compute pre-resolve (par_cs_run) w_ssbo cache hit + same-dispatch GW creation
     // + ephemeral copied_sz coherency (guards against ubo_ring_ vs ssbo_pool_ split-brain).
     {

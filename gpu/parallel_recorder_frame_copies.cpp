@@ -1610,7 +1610,7 @@ bool ParallelRecorder::EmitFrameCopies(FrameCopyState& copies, uint32_t pass_lim
                         size_t doff_alloc = 0;
                         uint32_t dpsz = 0;
                         const uint32_t cf32 = static_cast<uint32_t>(gpu_submit_seq_ + 1ull);
-                        if (AllocSsboSlice(gp.copy_bytes, cf32, &dcpu, &dhva, &doff_alloc, &dpsz)) {
+                        if (AllocSsboSlice(gp.copy_bytes, cf32, &dcpu, &dhva, &doff_alloc, &dpsz, false, gp.dst_va)) {
                             std::memset(dcpu, 0, gp.copy_bytes);
                             PersistentSsboEntry ne{};
                             ne.guest_va = gp.dst_va;

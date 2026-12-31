@@ -172,45 +172,103 @@ bool ParallelRecorder::RestoreStorage(const MframeData& frame,
         *span = std::min<uint64_t>(*span, 0x4000000000ull - c);
         return c;
     };
-    std::vector<RestoreRange> ranges;
+    struct RestorePlan {
+        const MframeData::SsboPatch* patch = nullptr;
+        size_t phase = 0;
+        size_t captured_base = 0;
+        size_t alloc_off = SIZE_MAX;
+        size_t bytes = 0;
+        bool exact_phase = true;
+    };
+    std::vector<RestorePlan> plans;
+    plans.reserve(frame.ssbo_patches.size());
     for (const auto& b : frame.ssbo_patches) {
         if (b.flags & kStorageCpuPatch) continue;
+        const size_t phase = SsboPhaseForGuestVa(b.gpu_va);
+        const size_t cap_phase = static_cast<size_t>(b.info.offset & 255u);
         if (!b.gpu_va || b.data.empty() ||
             (b.flags & ~(kStorageWritten | kStorageProbed | kStorageCpuNoAccess)) ||
-            b.data.size() > ssbo_pool_.Capacity() || (b.info.offset & 255u) ||
-            ssbo_entries_.size() + 1 >= kSsboCacheBuckets) {
+            b.data.size() > ssbo_pool_.Capacity() || (cap_phase != 0u && cap_phase != phase) ||
+            ssbo_entries_.size() + plans.size() + 1 >= kSsboCacheBuckets) {
             platform::Log("ssbo_pool: RestoreStorage invalid patch gva=0x%llx sz=%zu off=0x%llx flags=0x%x cap=%zu entries=%zu",
                           static_cast<unsigned long long>(b.gpu_va), b.data.size(),
                           static_cast<unsigned long long>(b.info.offset), b.flags,
-                          ssbo_pool_.Capacity(), ssbo_entries_.size());
+                          ssbo_pool_.Capacity(), ssbo_entries_.size() + plans.size());
             return false;
         }
-        const size_t bytes = (b.data.size() + 255u) & ~size_t{255};
-        const size_t off = b.info.offset;
-        if (off > ssbo_pool_.Capacity() - bytes) {
+        const size_t need = b.data.size() + phase;
+        const size_t bytes = ((need < 256u ? 256u : need) + 255u) & ~size_t{255};
+        const size_t base_off = static_cast<size_t>(b.info.offset & ~uint64_t{255});
+        if (bytes > ssbo_pool_.Capacity()) {
+            platform::Log("ssbo_pool: RestoreStorage size out of range gva=0x%llx bytes=%zu cap=%zu",
+                          static_cast<unsigned long long>(b.gpu_va), bytes, ssbo_pool_.Capacity());
+            return false;
+        }
+        plans.push_back({&b, phase, base_off, SIZE_MAX, bytes, cap_phase == phase});
+    }
+    auto release_reserved = [&]() {
+        for (const auto& pl : plans) {
+            if (pl.alloc_off != SIZE_MAX) ssbo_alloc_.Free(pl.alloc_off, pl.bytes);
+        }
+    };
+    for (auto& pl : plans) {
+        if (!pl.exact_phase) continue;
+        if (pl.captured_base > ssbo_pool_.Capacity() - pl.bytes) {
             platform::Log("ssbo_pool: RestoreStorage offset out of range gva=0x%llx off=%zu bytes=%zu cap=%zu",
-                          static_cast<unsigned long long>(b.gpu_va), off, bytes, ssbo_pool_.Capacity());
+                          static_cast<unsigned long long>(pl.patch->gpu_va), pl.captured_base, pl.bytes, ssbo_pool_.Capacity());
+            release_reserved();
             return false;
         }
-        if (!ssbo_alloc_.ReserveAt(off, bytes)) {
+        if (!ssbo_alloc_.ReserveAt(pl.captured_base, pl.bytes)) {
             platform::Log("ssbo_pool: RestoreStorage ReserveAt failed gva=0x%llx off=%zu bytes=%zu",
-                          static_cast<unsigned long long>(b.gpu_va), off, bytes);
+                          static_cast<unsigned long long>(pl.patch->gpu_va), pl.captured_base, pl.bytes);
+            release_reserved();
             return false;
         }
-        if (!ssbo_pool_.EnsureRangeCommitted(off, bytes)) {
+        pl.alloc_off = pl.captured_base;
+    }
+    for (auto& pl : plans) {
+        if (pl.exact_phase) continue;
+        if (pl.captured_base <= ssbo_pool_.Capacity() - pl.bytes &&
+            ssbo_alloc_.ReserveAt(pl.captured_base, pl.bytes)) {
+            pl.alloc_off = pl.captured_base;
+        } else {
+            uint64_t aoff = 0ull;
+            if (!ssbo_alloc_.Alloc(pl.bytes, 256u, &aoff)) {
+                platform::Log("ssbo_pool: RestoreStorage phase-aligned Alloc failed gva=0x%llx bytes=%zu",
+                              static_cast<unsigned long long>(pl.patch->gpu_va), pl.bytes);
+                release_reserved();
+                return false;
+            }
+            pl.alloc_off = static_cast<size_t>(aoff);
+        }
+    }
+    std::vector<RestoreRange> ranges;
+    for (const auto& pl : plans) {
+        const auto& b = *pl.patch;
+        const size_t base_off = pl.alloc_off;
+        const size_t bytes = pl.bytes;
+        const size_t off = base_off + pl.phase;
+        if (!ssbo_pool_.EnsureRangeCommitted(base_off, bytes)) {
             platform::Log("ssbo_pool: RestoreStorage EnsureRangeCommitted failed gva=0x%llx off=%zu bytes=%zu",
-                          static_cast<unsigned long long>(b.gpu_va), off, bytes);
+                          static_cast<unsigned long long>(b.gpu_va), base_off, bytes);
+            release_reserved();
             return false;
+        }
+        if (pl.phase > 0u) {
+            std::memset(ssbo_pool_.MappedBase() + base_off, 0, pl.phase);
         }
         uint8_t* ptr = ssbo_pool_.MappedBase() + off;
         std::memcpy(ptr, b.data.data(), b.data.size());
         if (MframeChecksum(ptr, b.data.size()) != b.info.checksum) {
             platform::Log("ssbo_pool: RestoreStorage checksum mismatch gva=0x%llx off=%zu sz=%zu",
                           static_cast<unsigned long long>(b.gpu_va), off, b.data.size());
+            release_reserved();
             return false;
         }
-        std::memset(ptr + b.data.size(), 0, bytes - b.data.size());
-        ssbo_pool_.FlushCpuRangeNoFence(off, bytes);
+        const size_t tail = bytes - pl.phase - b.data.size();
+        if (tail > 0u) std::memset(ptr + b.data.size(), 0, tail);
+        ssbo_pool_.FlushCpuRangeNoFence(base_off, bytes);
         PersistentSsboEntry e{};
         e.guest_va = b.gpu_va;
         e.host_off[0] = off;
@@ -312,9 +370,10 @@ bool ParallelRecorder::RestoreStorage(const MframeData& frame,
         const uint64_t delta = p.info.offset - owner.info.offset;
         if (!(owner.flags & kStorageWritten) || (delta & 3u) || delta > owner.data.size() ||
             owner.data.size() - delta < 4 || p.gpu_va != owner.gpu_va + delta) return false;
-        std::memcpy(ssbo_pool_.MappedBase() + p.info.offset, p.data.data(), 4);
-        ssbo_pool_.FlushCpuRangeNoFence(p.info.offset, 4u);
         auto& entry = ssbo_entries_[ref.entry_idx];
+        const size_t dst_off = entry.host_off[0] + static_cast<size_t>(delta);
+        std::memcpy(ssbo_pool_.MappedBase() + dst_off, p.data.data(), 4);
+        ssbo_pool_.FlushCpuRangeNoFence(dst_off, 4u);
         uint32_t w = 0u;
         std::memcpy(&w, p.data.data(), 4u);
         const uint32_t wi = static_cast<uint32_t>(delta >> 2);
@@ -446,7 +505,8 @@ void ParallelRecorder::ApplyReplayStorageInputs(const MframeData& frame, const u
         auto& e = ssbo_entries_[slot];
         if (!replay_input_live_[slot] || !(p.flags & kStorageWritten) ||
             !e.gpu_written || !e.host_va[0] || e.guest_va != p.gpu_va ||
-            e.cpu_no_access != bool(p.flags & kStorageCpuNoAccess) || e.size > e.pool_sz) continue;
+            e.cpu_no_access != bool(p.flags & kStorageCpuNoAccess) ||
+            e.size + (e.host_off[0] & 255u) > e.pool_sz) continue;
         const uint32_t bytes = static_cast<uint32_t>(std::min<size_t>(p.data.size(), e.size));
         if (!bytes || !ssbo_pool_.IsRangeResident(e.host_off[0], bytes)) continue;
         const uint32_t words = bytes / 4u;
@@ -512,7 +572,7 @@ bool ParallelRecorder::CaptureGpuWrittenSsbos(GpuSsboSink sink, void* user,
         if (!e.gpu_written) continue;
         if (e.guest_va < 0x100000ull || !e.size || e.size > (128u << 20) ||
             e.guest_va > UINT64_MAX - e.size || e.host_off[0] >= cap ||
-            e.size > cap - e.host_off[0] || e.size > e.pool_sz || !e.host_va[0] ||
+            e.size > cap - e.host_off[0] || e.size + (e.host_off[0] & 255u) > e.pool_sz || !e.host_va[0] ||
             e.host_va[0] != ssbo_pool_.GpuBase() + e.host_off[0] ||
             e.size > max_total_bytes - total) return false;
         owners.push_back(&e);
@@ -625,7 +685,7 @@ bool ParallelRecorder::RestoreGpuWrittenSsbosStream(GpuSsboHeaderSource next_hdr
     uint64_t previous_end = 0;
     const CheckpointStorageSpan read_span{translate_span_ts, translate_user};
     auto abort_restore = [&] {
-        for (const auto& e : ssbo_entries_) ssbo_alloc_.Free(e.host_off[0], e.pool_sz);
+        for (const auto& e : ssbo_entries_) FreeSsboSlice(e.host_off[0], e.pool_sz);
         ssbo_entries_.clear();
         return false;
     };
@@ -644,24 +704,29 @@ bool ParallelRecorder::RestoreGpuWrittenSsbosStream(GpuSsboHeaderSource next_hdr
             return abort_restore();
         }
         previous_end = hdr.guest_va + hdr.size;
-        const size_t bytes = (static_cast<size_t>(hdr.size) + 255u) & ~size_t{255};
-        size_t off = SIZE_MAX;
-        if (bytes > ssbo_pool_.Capacity() || !ssbo_alloc_.Alloc(bytes, 256u, &off) || off == SIZE_MAX) {
+        const size_t phase = SsboPhaseForGuestVa(hdr.guest_va);
+        const size_t need = static_cast<size_t>(hdr.size) + phase;
+        const size_t bytes = ((need < 256u ? 256u : need) + 255u) & ~size_t{255};
+        size_t base_off = SIZE_MAX;
+        if (bytes > ssbo_pool_.Capacity() || !ssbo_alloc_.Alloc(bytes, 256u, &base_off) || base_off == SIZE_MAX) {
             platform::Log("gpu_rec: streamed SSBO alloc failed va=0x%llx sz=%u",
                           static_cast<unsigned long long>(hdr.guest_va), hdr.size);
             return abort_restore();
         }
+        const size_t off = base_off + phase;
         auto& e = ssbo_entries_.emplace_back();
         e.host_off[0] = off;
         e.pool_sz = static_cast<uint32_t>(bytes);
-        if (off > ssbo_pool_.Capacity() - bytes || !ssbo_pool_.EnsureRangeCommitted(off, bytes))
+        if (base_off > ssbo_pool_.Capacity() - bytes || !ssbo_pool_.EnsureRangeCommitted(base_off, bytes))
             return abort_restore();
+        if (phase > 0u) std::memset(ssbo_pool_.MappedBase() + base_off, 0, phase);
         uint8_t* ptr = ssbo_pool_.MappedBase() + off;
         if (!read_bytes(user, ptr, hdr.size)) return abort_restore();
-        if (bytes > hdr.size) {
-            std::memset(ptr + hdr.size, 0, bytes - hdr.size);
+        const size_t tail = bytes - phase - hdr.size;
+        if (tail > 0u) {
+            std::memset(ptr + hdr.size, 0, tail);
         }
-        ssbo_pool_.FlushCpuRangeNoFence(off, bytes);
+        ssbo_pool_.FlushCpuRangeNoFence(base_off, bytes);
 
         e.guest_va = hdr.guest_va;
         e.host_va[0] = ssbo_pool_.GpuBase() + off;
@@ -1462,7 +1527,7 @@ void ParallelRecorder::PurgeSsboPoolForSceneTransition(const uint8_t* fastmem_ba
     pending_cpu_ssbo_patches_.clear();
     ssbo_relocs_.clear();
     for (const auto& r : retired_ssbo_slices_) {
-        ssbo_alloc_.Free(r.off, r.size);
+        FreeSsboSlice(r.off, r.size);
     }
     retired_ssbo_slices_.clear();
 
@@ -1501,10 +1566,10 @@ void ParallelRecorder::PurgeSsboPoolForSceneTransition(const uint8_t* fastmem_ba
         } else {
             const bool was_gw = e.gpu_written;
             if (e.pool_sz > 0u) {
-                ssbo_alloc_.Free(e.host_off[0], e.pool_sz);
+                FreeSsboSlice(e.host_off[0], e.pool_sz);
                 freed_bytes += e.pool_sz;
                 if (e.host_va[1] != 0) {
-                    ssbo_alloc_.Free(e.host_off[1], e.pool_sz);
+                    FreeSsboSlice(e.host_off[1], e.pool_sz);
                     freed_bytes += e.pool_sz;
                 }
             }

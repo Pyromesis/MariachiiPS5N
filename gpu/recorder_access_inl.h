@@ -237,7 +237,7 @@ inline void ParallelRecorder::ReclaimCompletedSlotMemory(uint32_t slot) {
     const uint64_t gen = slot_gen_[slot];
     if (gen == 0ull) return;
     mem_versions_.ReclaimCompletedSlot(slot, gen, [&](uint64_t off, uint32_t bytes) {
-        if (bytes > 0u) ssbo_alloc_.Free(off, bytes);
+        FreeSsboSlice(static_cast<size_t>(off), bytes);
     });
 }
 
