@@ -116,7 +116,7 @@ bool ValidateHwOpusSnapshot(const HwOpusSnapshot& op, std::string* err) {
 
 bool ValidateAudioHidSnapshot(const AudioHidSnapshot& snap, std::string* err) {
     const auto& r = snap.audren;
-    if (r.tick_credits > 4u) return SetErr(err, "Invalid AudRen tick credits");
+    if (r.tick_credits > 8u) return SetErr(err, "Invalid AudRen tick credits");
     if (!ValidSampleRate(r.sample_rate)) return SetErr(err, "Invalid AudRen sample rate");
     if (r.sample_count < 32u || r.sample_count > 2048u)
         return SetErr(err, "Invalid AudRen sample count");

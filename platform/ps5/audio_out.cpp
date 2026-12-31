@@ -503,8 +503,10 @@ void Ps5AudioOut::ThreadLoop() {
 #endif
     int16_t grain[kGrainFrames * kChannels]{};
     constexpr int kFadeFrames = 96;
+    constexpr int kUnderrunRampFrames = 32;
     int16_t previous[kChannels]{};
     unsigned old_speed = 1;
+    bool prev_underrun = false;
     while (!stop_.load(std::memory_order_acquire)) {
 #ifdef MARIACHII_HOST_BUILD
         if (!host_sink_) nanosleep(&grain_ts, nullptr);
@@ -553,6 +555,34 @@ void Ps5AudioOut::ThreadLoop() {
                     grain[2*i+c] = static_cast<int16_t>((grain[2*i+c]*i + previous[c]*(kFadeFrames-i)) / kFadeFrames);
             }
             old_speed = speed;
+            prev_underrun = false;
+        } else if (speed == 1) {
+            const bool is_underrun = (got < kGrainFrames && frames_pushed_.load(std::memory_order_relaxed) > 0);
+            if (prev_underrun && got > 0u) {
+                // Smooth fade-in after an underrun gap to avoid hard-step DC clicks.
+                const size_t ramp = std::min<size_t>(got, static_cast<size_t>(kUnderrunRampFrames));
+                for (size_t i = 0; i < ramp; ++i) {
+                    const int32_t num = static_cast<int32_t>(i + 1u);
+                    const int32_t den = static_cast<int32_t>(ramp);
+                    grain[2 * i] = static_cast<int16_t>((static_cast<int32_t>(grain[2 * i]) * num) / den);
+                    grain[2 * i + 1] = static_cast<int16_t>((static_cast<int32_t>(grain[2 * i + 1]) * num) / den);
+                }
+            }
+            if (is_underrun && got > 0u) {
+                // Smooth fade-out at the tail of a partially filled grain into silence.
+                const size_t ramp = std::min<size_t>(got, static_cast<size_t>(kUnderrunRampFrames));
+                const size_t start = got - ramp;
+                for (size_t i = 0; i < ramp; ++i) {
+                    const int32_t num = static_cast<int32_t>(ramp - 1u - i);
+                    const int32_t den = static_cast<int32_t>(ramp);
+                    const size_t idx = start + i;
+                    grain[2 * idx] = static_cast<int16_t>((static_cast<int32_t>(grain[2 * idx]) * num) / den);
+                    grain[2 * idx + 1] = static_cast<int16_t>((static_cast<int32_t>(grain[2 * idx + 1]) * num) / den);
+                }
+            }
+            prev_underrun = is_underrun;
+        } else {
+            prev_underrun = false;
         }
         if (silent) std::memset(grain, 0, sizeof(grain));
         std::memcpy(previous, grain + (kGrainFrames - 1) * kChannels, sizeof(previous));

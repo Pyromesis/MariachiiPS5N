@@ -49,6 +49,37 @@ public:
     void CaptureSnapshot(state::AudrenMixerSnapshot& out) const;
     void RestoreSnapshot(const state::AudrenMixerSnapshot& in);
 
+    struct UpdateContext {
+        uint32_t in_hdr[16]{};
+        uint32_t user_rev = 0;
+        uint32_t mem_pools = 0;
+        uint32_t voice_cnt = 0;
+        uint32_t effects = 0;
+        uint32_t sinks = 0;
+        uint64_t off_mp = 0;
+    };
+
+    // Applies guest RequestUpdate input parameters (voices, splitters, mixes, effects, sinks)
+    // without rendering audio samples yet.
+    bool ApplyUpdateInput(const uint8_t* fastmem_base, uint64_t a_addr, uint64_t a_sz,
+                          UpdateContext& out_ctx);
+
+    // Renders one 240-sample (5.000 ms @ 48 kHz) DSP tick for all started voices, propagates
+    // submixes, downmixes FinalMix to out_stereo_240[480], updates CircularBufferSinks, and
+    // increments frames_elapsed_. Safe to call autonomously between guest RequestUpdate calls.
+    bool RenderFrame(const uint8_t* fastmem_base,
+                     int16_t out_stereo_240[kFrameSamples * 2u],
+                     UpdateStats* out_stats = nullptr,
+                     uint32_t* out_sink_pre_pos = nullptr,
+                     size_t out_sink_pre_cap = 0);
+
+    // Writes UpdateDataHeader, MemoryPoolOutStatus, VoiceOutStatus, EffectOutStatus,
+    // SinkOutStatus, and RenderInfo to guest output buffer b_addr.
+    bool WriteUpdateOutput(const uint8_t* fastmem_base, uint64_t a_addr, uint64_t a_sz,
+                           uint64_t b_addr, uint64_t b_sz, const UpdateContext& ctx,
+                           const uint32_t* sink_pre_pos = nullptr,
+                           size_t sink_pre_cap = 0);
+
     // Processes one RequestUpdate(a_addr, a_sz, b_addr, b_sz) IPC call:
     // - Updates voice/channel/splitter/mix/mempool state from guest input buffer
     // - Renders 240 stereo S16LE samples at 48 kHz into out_stereo_240[480]
@@ -199,6 +230,8 @@ private:
     // Heap-allocated mix buffers: [kMaxMixes][kMaxMixBuffers][kFrameSamples]
     std::vector<float> mix_bufs_;
     uint64_t frames_elapsed_ = 0;
+    uint32_t active_voice_limit_ = 0;
+    uint32_t active_sink_limit_ = 0;
 };
 
 // Real libopus decoder pool for Switch/Switch 2 hwopus CMIF service (single-stream & multistream).

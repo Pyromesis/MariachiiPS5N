@@ -6,6 +6,7 @@
 #include "audio/audren_mixer.h"
 #include "memory/guest_memory.h"
 #include "kernel/ipc_hle_internal.h"
+#include "platform/hot_config.h"
 #include "platform/ps5/log.h"
 
 #include <algorithm>
@@ -15,6 +16,74 @@
 
 namespace mariachii::kernel {
 using namespace ipc_internal;
+
+void IpcHle::OnAudioGrainConsumed(uint32_t stereo_frames) {
+    // Autonomous 200 Hz DSP fallback: real Switch/Switch 2 hardware renders 240 samples every
+    // 5.000 ms even when a title calls RequestUpdate at 50-60 Hz or hitches during streaming/shader
+    // compiles. Wait at least 2 full grains (~10.6 ms) since the last guest RequestUpdate and
+    // trigger only when the aux ring drops below 512 frames (< 2 grains), so standard 200 Hz
+    // callers and deterministic D11 conformance probes never receive unrequested extra ticks.
+    if (!vsync_stop_.load(std::memory_order_acquire) &&
+        stereo_frames <= platform::Ps5AudioOut::kGrainFrames &&
+        audren_started_.load(std::memory_order_acquire) &&
+        audren_has_updated_.load(std::memory_order_acquire) &&
+        fastmem_base_ != nullptr) {
+        const uint32_t grains =
+            audren_grains_since_update_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        if (grains >= 2u && audio_out_.AuxBufferedFrames() < 512u &&
+            pthread_mutex_trylock(&audren_mtx_) == 0) {
+            int16_t stereo_240[audio::AudrenMixer::kFrameSamples * 2u]{};
+            for (uint32_t tick = 0u;
+                 tick < 2u &&
+                 !vsync_stop_.load(std::memory_order_acquire) &&
+                 audren_started_.load(std::memory_order_acquire) &&
+                 audren_has_updated_.load(std::memory_order_acquire) &&
+                 audio_out_.AuxBufferedFrames() < 512u;
+                 ++tick) {
+                if (!audren_mixer_->RenderFrame(fastmem_base_, stereo_240)) break;
+                if (pthread_mutex_trylock(&audsmx_mtx_) == 0) {
+                    const size_t mix_n = std::min<size_t>(audsmx_mix_cnt_, audio::AudrenMixer::kFrameSamples);
+                    for (size_t fi = 0; fi < mix_n; ++fi) {
+                        const size_t rp = (audsmx_mix_r_ + fi) & (kAudSmxMixFrames - 1u);
+                        const int32_t l = static_cast<int32_t>(stereo_240[fi * 2u]) +
+                                          static_cast<int32_t>(audsmx_mix_ring_[rp * 2u]);
+                        const int32_t r = static_cast<int32_t>(stereo_240[fi * 2u + 1u]) +
+                                          static_cast<int32_t>(audsmx_mix_ring_[rp * 2u + 1u]);
+                        stereo_240[fi * 2u] = static_cast<int16_t>(std::clamp(l, -32768, 32767));
+                        stereo_240[fi * 2u + 1u] = static_cast<int16_t>(std::clamp(r, -32768, 32767));
+                    }
+                    audsmx_mix_r_ = (audsmx_mix_r_ + mix_n) & (kAudSmxMixFrames - 1u);
+                    audsmx_mix_cnt_ -= mix_n;
+                    pthread_mutex_unlock(&audsmx_mtx_);
+                }
+                audio_out_.PushAuxStereoS16(stereo_240, audio::AudrenMixer::kFrameSamples);
+            }
+            pthread_mutex_unlock(&audren_mtx_);
+        }
+    }
+
+    if (signal_event_fn_) {
+        // Pace IAudioRenderer at exact 200 Hz (240 frames = 5.000 ms @ 48 kHz) from the
+        // real-time 256-frame hardware audio grain clock. Protect credit refill + event signal
+        // with audren_pace_mtx_ so RequestUpdate can never clear a freshly signalled tick.
+        const uint32_t sc = (audren_sample_count_ >= 160u && audren_sample_count_ <= 960u)
+                                ? audren_sample_count_ : 240u;
+        const uint32_t acc = audren_tick_acc_.fetch_add(stereo_frames, std::memory_order_acq_rel) + stereo_frames;
+        if (acc >= sc) {
+            const uint32_t ticks = acc / sc;
+            audren_tick_acc_.fetch_sub(ticks * sc, std::memory_order_acq_rel);
+            pthread_mutex_lock(&audren_pace_mtx_);
+            const uint32_t cur_cr = audren_tick_credits_.load(std::memory_order_relaxed);
+            const uint32_t next_cr = (cur_cr + ticks > 8u) ? 8u : (cur_cr + ticks);
+            audren_tick_credits_.store(next_cr, std::memory_order_release);
+            const uint32_t aev = audren_event_handle_.load(std::memory_order_acquire);
+            if (aev != 0u) signal_event_fn_(signal_event_ctx_, aev);
+            pthread_mutex_unlock(&audren_pace_mtx_);
+        }
+    }
+    PumpAudOut(stereo_frames);
+    PumpAudSmxStreams(stereo_frames);
+}
 
 void IpcHle::PumpAudOut(uint32_t stereo_frames) {
     if (stereo_frames == 0u) return;
@@ -316,7 +385,9 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
                                       tmem_h, static_cast<unsigned long long>(tmem_va),
                                       static_cast<unsigned long long>(tmem_sz));
                     }
-                    audren_started_ = false;
+                    audren_started_.store(false, std::memory_order_release);
+                    audren_has_updated_.store(false, std::memory_order_release);
+                    audren_grains_since_update_.store(0u, std::memory_order_release);
                     pthread_mutex_lock(&audren_mtx_);
                     audren_mixer_->SetStarted(false);
                     audio_out_.ClearAux();
@@ -462,7 +533,7 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
             return kResultSuccess;
         }
         if (cmd_id == 3) { // GetState: 0=Started, 1=Stopped
-            const uint32_t v[2] = {audren_started_ ? 0u : 1u, 0u};
+            const uint32_t v[2] = {audren_started_.load(std::memory_order_acquire) ? 0u : 1u, 0u};
             WriteCmifResponse(tls, kResultSuccess, 0, v, 2, is_domain);
             return kResultSuccess;
         }
@@ -510,41 +581,64 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
             }
             int16_t stereo_240[audio::AudrenMixer::kFrameSamples * 2u]{};
             audio::AudrenMixer::UpdateStats astats{};
+            const bool live_audio = audio_out_.IsRunning();
+            const size_t lat_ms = std::min<size_t>(HOT_PARAM(hle_audio_latency_ms), 1000u);
+            const size_t target_buf = std::clamp<size_t>((lat_ms * 48u) / 2u, 1440u, 2880u);
+            bool updated = false;
+            bool rendered = false;
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&audren_mtx_);
-            const bool mixed = audren_mixer_->ProcessUpdate(fastmem_base_, a_addr, a_sz, b_addr, b_sz, stereo_240, &astats);
-            if (mixed) {
-                // Blend any concurrently pumped audsmx:u output frames into the audren grain.
-                if (pthread_mutex_trylock(&audsmx_mtx_) == 0) {
-                    const size_t mix_n = std::min<size_t>(audsmx_mix_cnt_, audio::AudrenMixer::kFrameSamples);
-                    for (size_t fi = 0; fi < mix_n; ++fi) {
-                        const size_t rp = (audsmx_mix_r_ + fi) & (kAudSmxMixFrames - 1u);
-                        const int32_t l = static_cast<int32_t>(stereo_240[fi * 2u]) +
-                                          static_cast<int32_t>(audsmx_mix_ring_[rp * 2u]);
-                        const int32_t r = static_cast<int32_t>(stereo_240[fi * 2u + 1u]) +
-                                          static_cast<int32_t>(audsmx_mix_ring_[rp * 2u + 1u]);
-                        stereo_240[fi * 2u] = static_cast<int16_t>(std::clamp(l, -32768, 32767));
-                        stereo_240[fi * 2u + 1u] = static_cast<int16_t>(std::clamp(r, -32768, 32767));
+            if (fastmem_base_ != nullptr && b_addr != 0u && b_sz >= 0x40u) {
+                audio::AudrenMixer::UpdateContext uctx{};
+                if (audren_mixer_->ApplyUpdateInput(fastmem_base_, a_addr, a_sz, uctx)) {
+                    uint32_t sink_pre_pos[audio::AudrenMixer::kMaxSinks]{};
+                    const size_t buf_before = live_audio ? audio_out_.AuxBufferedFrames() : 0u;
+                    const bool do_render = !live_audio || (buf_before < target_buf);
+                    if (do_render && audren_mixer_->RenderFrame(fastmem_base_, stereo_240, &astats,
+                                                                sink_pre_pos, audio::AudrenMixer::kMaxSinks)) {
+                        rendered = true;
+                        // Blend any concurrently pumped audsmx:u output frames into the audren grain.
+                        if (pthread_mutex_trylock(&audsmx_mtx_) == 0) {
+                            const size_t mix_n = std::min<size_t>(audsmx_mix_cnt_, audio::AudrenMixer::kFrameSamples);
+                            for (size_t fi = 0; fi < mix_n; ++fi) {
+                                const size_t rp = (audsmx_mix_r_ + fi) & (kAudSmxMixFrames - 1u);
+                                const int32_t l = static_cast<int32_t>(stereo_240[fi * 2u]) +
+                                                  static_cast<int32_t>(audsmx_mix_ring_[rp * 2u]);
+                                const int32_t r = static_cast<int32_t>(stereo_240[fi * 2u + 1u]) +
+                                                  static_cast<int32_t>(audsmx_mix_ring_[rp * 2u + 1u]);
+                                stereo_240[fi * 2u] = static_cast<int16_t>(std::clamp(l, -32768, 32767));
+                                stereo_240[fi * 2u + 1u] = static_cast<int16_t>(std::clamp(r, -32768, 32767));
+                            }
+                            audsmx_mix_r_ = (audsmx_mix_r_ + mix_n) & (kAudSmxMixFrames - 1u);
+                            audsmx_mix_cnt_ -= mix_n;
+                            pthread_mutex_unlock(&audsmx_mtx_);
+                        }
+                        audio_out_.PushAuxStereoS16(stereo_240, audio::AudrenMixer::kFrameSamples);
                     }
-                    audsmx_mix_r_ = (audsmx_mix_r_ + mix_n) & (kAudSmxMixFrames - 1u);
-                    audsmx_mix_cnt_ -= mix_n;
-                    pthread_mutex_unlock(&audsmx_mtx_);
+                    updated = audren_mixer_->WriteUpdateOutput(fastmem_base_, a_addr, a_sz, b_addr, b_sz, uctx,
+                                                               rendered ? sink_pre_pos : nullptr,
+                                                               audio::AudrenMixer::kMaxSinks);
+                    astats.mem_pools = uctx.mem_pools;
+                    astats.effects = uctx.effects;
+                    astats.sinks = uctx.sinks;
+                    if (updated) {
+                        audren_has_updated_.store(true, std::memory_order_release);
+                        audren_grains_since_update_.store(0u, std::memory_order_release);
+                    }
                 }
-                audio_out_.PushAuxStereoS16(stereo_240, audio::AudrenMixer::kFrameSamples);
             }
             pthread_mutex_unlock(&audren_mtx_);
-            if (mixed) {
+            if (updated) {
                 const size_t buf_now = audio_out_.AuxBufferedFrames();
+                pthread_mutex_lock(&audren_pace_mtx_);
                 const uint32_t aev = audren_event_handle_.load(std::memory_order_acquire);
-                if (audio_out_.IsRunning()) {
-                    uint32_t rem_cr = audren_tick_credits_.load(std::memory_order_acquire);
-                    while (rem_cr > 0u) {
-                        if (audren_tick_credits_.compare_exchange_weak(rem_cr, rem_cr - 1u, std::memory_order_acq_rel)) {
-                            --rem_cr;
-                            break;
-                        }
+                if (live_audio) {
+                    uint32_t rem_cr = audren_tick_credits_.load(std::memory_order_relaxed);
+                    if (rem_cr > 0u) {
+                        --rem_cr;
+                        audren_tick_credits_.store(rem_cr, std::memory_order_release);
                     }
-                    if (rem_cr > 0u && buf_now < 960u) {
+                    if (rem_cr > 0u && buf_now < target_buf) {
                         if (aev != 0u && signal_event_fn_) signal_event_fn_(signal_event_ctx_, aev);
                     } else if (aev != 0u && clear_event_fn_) {
                         clear_event_fn_(signal_event_ctx_, aev);
@@ -552,7 +646,8 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
                 } else if (aev != 0u && signal_event_fn_) {
                     signal_event_fn_(signal_event_ctx_, aev);
                 }
-                if (astats.frames_elapsed == 1u || (astats.frames_elapsed % 1000u) == 0u) {
+                pthread_mutex_unlock(&audren_pace_mtx_);
+                if (rendered && (astats.frames_elapsed == 1u || (astats.frames_elapsed % 1000u) == 0u)) {
                     platform::Log("audren: tick #%llu voices=%u/%u(adpcm=%u pcm=%u) mp=%u eff=%u sinks=%u peak=%u | buf=%zu out=%llu underruns=%llu hwopus=%llu",
                                   static_cast<unsigned long long>(astats.frames_elapsed),
                                   astats.active_voices, astats.total_voices,
@@ -569,21 +664,25 @@ uint64_t IpcHle::HandleAudRenRequest(uint32_t session_handle, uint32_t slot, Ser
             return kResultSuccess;
         }
         if (cmd_id == 5) { // Start
-            audren_started_ = true;
-            audren_tick_acc_.store(0u, std::memory_order_release);
-            audren_tick_credits_.store(2u, std::memory_order_release);
+            audren_started_.store(true, std::memory_order_release);
+            audren_grains_since_update_.store(0u, std::memory_order_release);
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&audren_mtx_);
             audren_mixer_->SetStarted(true);
             pthread_mutex_unlock(&audren_mtx_);
-            pthread_mutex_lock(&ipc_mtx_);
+            pthread_mutex_lock(&audren_pace_mtx_);
+            audren_tick_acc_.store(0u, std::memory_order_release);
+            audren_tick_credits_.store(4u, std::memory_order_release);
             const uint32_t aev = audren_event_handle_.load(std::memory_order_acquire);
             if (aev != 0u && signal_event_fn_) signal_event_fn_(signal_event_ctx_, aev);
+            pthread_mutex_unlock(&audren_pace_mtx_);
+            pthread_mutex_lock(&ipc_mtx_);
             WriteCmifResponse(tls, kResultSuccess, 0, nullptr, 0, is_domain);
             return kResultSuccess;
         }
         if (cmd_id == 6) { // Stop
-            audren_started_ = false;
+            audren_started_.store(false, std::memory_order_release);
+            audren_grains_since_update_.store(0u, std::memory_order_release);
             pthread_mutex_unlock(&ipc_mtx_);
             pthread_mutex_lock(&audren_mtx_);
             audren_mixer_->SetStarted(false);

@@ -344,6 +344,7 @@ private:
                              uint32_t shown_size, uint32_t flags, uint32_t swap_word,
                              uint64_t request_ns);
 
+    void OnAudioGrainConsumed(uint32_t stereo_frames);
     void PumpAudSmxStreams(uint32_t stereo_frames = 256u, EventSignalFn signal = nullptr);
     void PumpAudOut(uint32_t stereo_frames);
     bool CaptureKeyboardInput(const platform::PadSample& sample, uint32_t player, uint64_t now);

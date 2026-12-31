@@ -411,6 +411,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     init_pi(&gpfifo_submit_mtx_);
     init_pi(&save_fs_mtx_);
     init_pi(&audren_mtx_);
+    init_pi(&audren_pace_mtx_);
     init_pi(&audout_mtx_);
     init_pi(&audsmx_mtx_);
     init_pi(&hwopus_mtx_);
@@ -671,7 +672,10 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
     audsmx_mix_r_ = audsmx_mix_w_ = audsmx_mix_cnt_ = 0;
     audren_event_handle_.store(0, std::memory_order_relaxed);
     audren_tick_acc_.store(0, std::memory_order_relaxed);
-    audren_started_ = false;
+    audren_tick_credits_.store(0, std::memory_order_relaxed);
+    audren_started_.store(false, std::memory_order_release);
+    audren_has_updated_.store(false, std::memory_order_release);
+    audren_grains_since_update_.store(0u, std::memory_order_release);
     for (auto& latch : remote_pad_latches_) latch = {};
     pthread_mutex_lock(&vdec_sessions_mtx_);
     vdec_sessions_.clear();
@@ -803,26 +807,7 @@ void IpcHle::Init(uint8_t* fastmem_base, platform::VideoOut* video_out,
 #endif
     audio_out_.Init(
         [](uint32_t stereo_frames, void* u) {
-            auto* self = static_cast<IpcHle*>(u);
-            if (!self->signal_event_fn_) return;
-            // Pace IAudioRenderer at exact 200 Hz (240 frames = 5.000 ms @ 48 kHz) from the
-            // real-time 256-frame hardware audio grain clock so FMV/5.1 PCM streams never run away.
-            const uint32_t sc = (self->audren_sample_count_ >= 160u && self->audren_sample_count_ <= 960u)
-                                    ? self->audren_sample_count_ : 240u;
-            const uint32_t acc = self->audren_tick_acc_.fetch_add(stereo_frames, std::memory_order_acq_rel) + stereo_frames;
-            if (acc >= sc) {
-                const uint32_t ticks = acc / sc;
-                self->audren_tick_acc_.fetch_sub(ticks * sc, std::memory_order_acq_rel);
-                uint32_t cur_cr = self->audren_tick_credits_.load(std::memory_order_relaxed);
-                while (cur_cr < 4u) {
-                    const uint32_t next_cr = (cur_cr + ticks > 4u) ? 4u : (cur_cr + ticks);
-                    if (self->audren_tick_credits_.compare_exchange_weak(cur_cr, next_cr, std::memory_order_acq_rel)) break;
-                }
-                const uint32_t aev = self->audren_event_handle_.load(std::memory_order_acquire);
-                if (aev != 0u) self->signal_event_fn_(self->signal_event_ctx_, aev);
-            }
-            self->PumpAudOut(stereo_frames);
-            self->PumpAudSmxStreams(stereo_frames);
+            static_cast<IpcHle*>(u)->OnAudioGrainConsumed(stereo_frames);
         },
         this);
 }
@@ -1269,7 +1254,9 @@ uint64_t IpcHle::CloseHandle(uint32_t handle) {
     }
     if (handles_[handle - 0x10000u] == ServiceKind::AudRen &&
         std::strcmp(handle_name_[handle - 0x10000u], "audren:s") == 0) {
-        audren_started_ = false;
+        audren_started_.store(false, std::memory_order_release);
+        audren_has_updated_.store(false, std::memory_order_release);
+        audren_grains_since_update_.store(0u, std::memory_order_release);
         const uint32_t old_ev = audren_event_handle_.exchange(0u, std::memory_order_acq_rel);
         if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
         pthread_mutex_lock(&audren_mtx_);

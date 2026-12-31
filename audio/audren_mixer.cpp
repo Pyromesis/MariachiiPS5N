@@ -687,6 +687,8 @@ void AudrenMixer::Reset() {
     mixes_[0].buffer_count = 6u;
     mixes_[0].volume = 1.0f;
     frames_elapsed_ = 0;
+    active_voice_limit_ = 0;
+    active_sink_limit_ = 0;
 }
 
 bool AudrenMixer::ValidGuestRange(uint64_t va, uint64_t sz) {
@@ -1135,42 +1137,45 @@ void AudrenMixer::RenderVoice(VoiceSlot& v, const uint8_t* fastmem_base,
     }
 }
 
-bool AudrenMixer::ProcessUpdate(const uint8_t* fastmem_base, uint64_t a_addr, uint64_t a_sz,
-                                uint64_t b_addr, uint64_t b_sz,
-                                int16_t out_stereo_240[kFrameSamples * 2u],
-                                UpdateStats* out_stats) {
-    std::memset(out_stereo_240, 0, kFrameSamples * 2u * sizeof(int16_t));
-    if (!fastmem_base || b_addr == 0 || b_sz < 0x40) return false;
+bool AudrenMixer::ApplyUpdateInput(const uint8_t* fastmem_base, uint64_t a_addr, uint64_t a_sz,
+                                   UpdateContext& ctx) {
+    ctx = UpdateContext{};
+    ctx.in_hdr[0] = 0x3f764552u;
+    if (!fastmem_base) return false;
 
-    uint32_t in_hdr[16]{};
-    in_hdr[0] = 0x3f764552u;
     const uint8_t* in_base = nullptr;
     if (a_addr != 0 && a_sz >= 0x40) {
         in_base = fastmem_base + a_addr;
-        std::memcpy(in_hdr, in_base, 0x40);
+        std::memcpy(ctx.in_hdr, in_base, 0x40);
     }
 
-    const uint32_t user_rev = DecodeUserRevision(in_hdr[0]);
-    const uint32_t mem_pools = in_hdr[2] / 0x20u;
-    const bool voice_v2 = (user_rev >= 15u) && (in_hdr[3] > 0u) && ((in_hdr[3] % 0x188u) == 0u);
+    const uint32_t* in_hdr = ctx.in_hdr;
+    ctx.user_rev = DecodeUserRevision(in_hdr[0]);
+    ctx.mem_pools = in_hdr[2] / 0x20u;
+    const bool voice_v2 = (ctx.user_rev >= 15u) && (in_hdr[3] > 0u) && ((in_hdr[3] % 0x188u) == 0u);
     const uint32_t voice_stride = voice_v2 ? 0x188u : 0x170u;
-    const uint32_t voice_cnt = in_hdr[3] / voice_stride;
+    ctx.voice_cnt = in_hdr[3] / voice_stride;
     const uint32_t ch_res_cnt = in_hdr[4] / 0x70u;
-    const uint32_t effects = in_hdr[5] / 0xC0u;
-    const uint32_t sinks = in_hdr[7] / 0x140u;
+    ctx.effects = in_hdr[5] / 0xC0u;
+    ctx.sinks = in_hdr[7] / 0x140u;
 
     // 1. Parse input buffer sections in exact Horizon AudioRenderer System::Update order:
     // Header(0x40) -> Behavior(in_hdr[1]) -> MemPools(in_hdr[2]) -> VoiceRes(in_hdr[4]) ->
     // Voices(in_hdr[3]) -> Effects(in_hdr[5]) -> Splitter(in_hdr[9]) -> Mixes(in_hdr[6]) -> Sinks(in_hdr[7])
-    const uint64_t off_mp = 0x40ull + in_hdr[1];
-    const uint64_t off_vres = off_mp + in_hdr[2];
+    ctx.off_mp = 0x40ull + in_hdr[1];
+    const uint64_t off_vres = ctx.off_mp + in_hdr[2];
     const uint64_t off_voices = off_vres + in_hdr[4];
     const uint64_t off_effects = off_voices + in_hdr[3];
     const uint64_t off_splitter = off_effects + in_hdr[5];
     const uint64_t off_mixes = off_splitter + in_hdr[9];
     const uint64_t off_sinks = off_mixes + in_hdr[6];
+    const uint32_t voice_cnt = ctx.voice_cnt;
+    const uint32_t effects = ctx.effects;
+    const uint32_t sinks = ctx.sinks;
     if (effects_.size() < kMaxEffects) effects_.resize(kMaxEffects);
     if (sinks_.size() < kMaxSinks) sinks_.resize(kMaxSinks);
+    active_voice_limit_ = std::min(voice_cnt, kMaxVoices);
+    active_sink_limit_ = std::min(sinks, kMaxSinks);
 
     if (in_base != nullptr) {
         // 1a. VoiceChannelResources (0x70 bytes each)
@@ -1467,6 +1472,16 @@ bool AudrenMixer::ProcessUpdate(const uint8_t* fastmem_base, uint64_t a_addr, ui
             }
         }
     }
+    return true;
+}
+
+bool AudrenMixer::RenderFrame(const uint8_t* fastmem_base,
+                              int16_t out_stereo_240[kFrameSamples * 2u],
+                              UpdateStats* out_stats,
+                              uint32_t* out_sink_pre_pos,
+                              size_t out_sink_pre_cap) {
+    std::memset(out_stereo_240, 0, kFrameSamples * 2u * sizeof(int16_t));
+    if (!fastmem_base) return false;
 
     // 2. Render & mix all Started voices into mix_bufs_
     std::fill(mix_bufs_.begin(), mix_bufs_.end(), 0.0f);
@@ -1475,7 +1490,7 @@ bool AudrenMixer::ProcessUpdate(const uint8_t* fastmem_base, uint64_t a_addr, ui
     };
 
     UpdateStats stats{};
-    stats.total_voices = std::min(voice_cnt, kMaxVoices);
+    stats.total_voices = std::min(active_voice_limit_, kMaxVoices);
     float voice_ch_buf[6][kFrameSamples];
 
     for (uint32_t i = 0; i < stats.total_voices; ++i) {
@@ -1642,6 +1657,78 @@ bool AudrenMixer::ProcessUpdate(const uint8_t* fastmem_base, uint64_t a_addr, ui
         if (ar > peak) peak = ar;
     }
 
+    // 4b. Advance CircularBufferSinks and write mixed PCM into guest ring buffers
+    const uint32_t ns_render = std::min(active_sink_limit_, kMaxSinks);
+    for (uint32_t i = 0; i < ns_render; ++i) {
+        auto& sk = sinks_[i];
+        if (out_sink_pre_pos != nullptr && i < out_sink_pre_cap) {
+            out_sink_pre_pos[i] = sk.last_pos2;
+        }
+        if (sk.type == 2u && sk.in_use && started_ && sk.size > 0u && sk.input_count > 0u) {
+            const uint32_t ch_cnt = std::min<uint32_t>(sk.input_count, 6u);
+            const uint32_t n_samp = std::min<uint32_t>(sk.sample_count ? sk.sample_count : kFrameSamples, kFrameSamples);
+            const uint32_t pos_before = sk.current_pos;
+            uint32_t write_pos = pos_before;
+            const bool addr_ok = ValidGuestRange(sk.address, sk.size);
+            uint8_t* ring_base = addr_ok ? (const_cast<uint8_t*>(fastmem_base) + sk.address) : nullptr;
+            for (uint32_t c = 0; c < ch_cnt; ++c) {
+                const int8_t bidx = sk.inputs[c];
+                const float* src = (bidx >= 0 && static_cast<uint32_t>(bidx) < kMaxMixBuffers)
+                                       ? mix_ptr(0, static_cast<uint32_t>(bidx))
+                                       : nullptr;
+                if (ring_base != nullptr) {
+                    int16_t ch_pcm[kFrameSamples]{};
+                    if (src != nullptr) {
+                        for (uint32_t s = 0; s < n_samp; ++s) {
+                            const double val = std::isfinite(src[s])
+                                                   ? (static_cast<double>(src[s]) * static_cast<double>(fvol))
+                                                   : 0.0;
+                            const int32_t iv = static_cast<int32_t>(std::floor(val + 0.5));
+                            ch_pcm[s] = static_cast<int16_t>(std::clamp(iv, -32768, 32767));
+                        }
+                    }
+                    const uint32_t bytes = n_samp * static_cast<uint32_t>(sizeof(int16_t));
+                    if (bytes <= sk.size - write_pos) {
+                        std::memcpy(ring_base + write_pos, ch_pcm, bytes);
+                    } else {
+                        const uint32_t first = sk.size - write_pos;
+                        std::memcpy(ring_base + write_pos, ch_pcm, first);
+                        std::memcpy(ring_base, reinterpret_cast<const uint8_t*>(ch_pcm) + first,
+                                    std::min(bytes - first, sk.size));
+                    }
+                }
+                write_pos = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(write_pos) +
+                     static_cast<uint64_t>(n_samp) * sizeof(int16_t)) %
+                    sk.size);
+            }
+            sk.last_pos2 = sk.last_pos;
+            sk.last_pos = pos_before;
+            sk.current_pos = write_pos;
+        }
+    }
+
+    ++frames_elapsed_;
+    stats.peak_abs_s16 = peak;
+    stats.sinks = ns_render;
+    stats.frames_elapsed = frames_elapsed_;
+    if (out_stats) *out_stats = stats;
+    return true;
+}
+
+bool AudrenMixer::WriteUpdateOutput(const uint8_t* fastmem_base, uint64_t a_addr, uint64_t a_sz,
+                                    uint64_t b_addr, uint64_t b_sz, const UpdateContext& ctx,
+                                    const uint32_t* sink_pre_pos, size_t sink_pre_cap) {
+    if (!fastmem_base || b_addr == 0 || b_sz < 0x40) return false;
+    const uint8_t* in_base = (a_addr != 0 && a_sz >= 0x40) ? (fastmem_base + a_addr) : nullptr;
+    const uint32_t* in_hdr = ctx.in_hdr;
+    const uint32_t user_rev = ctx.user_rev;
+    const uint32_t mem_pools = ctx.mem_pools;
+    const uint32_t voice_cnt = ctx.voice_cnt;
+    const uint32_t effects = ctx.effects;
+    const uint32_t sinks = ctx.sinks;
+    const uint64_t off_mp = ctx.off_mp;
+
     // 5. Write output buffer in exact Horizon AudioRenderer System::Update order:
     // Header(0x40) -> MemPools(mp*0x10) -> Voices(v*0x10) -> Effects -> Sinks -> Perf -> Behavior(0xB0) -> RenderInfo(0x10)
     uint8_t* out_base = const_cast<uint8_t*>(fastmem_base) + b_addr;
@@ -1717,71 +1804,43 @@ bool AudrenMixer::ProcessUpdate(const uint8_t* fastmem_base, uint64_t a_addr, ui
         }
     }
 
-    // SinkOutStatus (0x20 bytes each; CircularBufferSink writes mixed PCM to guest ring & advances writeOffset)
+    // SinkOutStatus (0x20 bytes each)
     const uint64_t out_s_off = out_e_off + hdr[5];
     if (sinks > 0u && out_s_off + hdr[7] <= b_sz) {
         const uint32_t ns = std::min(sinks, kMaxSinks);
         for (uint32_t i = 0; i < ns; ++i) {
-            auto& sk = sinks_[i];
+            const auto& sk = sinks_[i];
             if (sk.type == 2u && sk.in_use) {
                 uint8_t* sp_out = out_base + out_s_off + static_cast<size_t>(i) * 0x20u;
-                std::memcpy(sp_out + 0x00, &sk.last_pos2, 4);
-                if (started_ && sk.size > 0u && sk.input_count > 0u) {
-                    const uint32_t ch_cnt = std::min<uint32_t>(sk.input_count, 6u);
-                    const uint32_t n_samp = std::min<uint32_t>(sk.sample_count ? sk.sample_count : kFrameSamples, kFrameSamples);
-                    const uint32_t pos_before = sk.current_pos;
-                    uint32_t write_pos = pos_before;
-                    const bool addr_ok = ValidGuestRange(sk.address, sk.size);
-                    uint8_t* ring_base = addr_ok ? (const_cast<uint8_t*>(fastmem_base) + sk.address) : nullptr;
-                    for (uint32_t c = 0; c < ch_cnt; ++c) {
-                        const int8_t bidx = sk.inputs[c];
-                        const float* src = (bidx >= 0 && static_cast<uint32_t>(bidx) < kMaxMixBuffers)
-                                               ? mix_ptr(0, static_cast<uint32_t>(bidx))
-                                               : nullptr;
-                        if (ring_base != nullptr) {
-                            int16_t ch_pcm[kFrameSamples]{};
-                            if (src != nullptr) {
-                                for (uint32_t s = 0; s < n_samp; ++s) {
-                                    const double val = std::isfinite(src[s])
-                                                           ? (static_cast<double>(src[s]) * static_cast<double>(fvol))
-                                                           : 0.0;
-                                    const int32_t iv = static_cast<int32_t>(std::floor(val + 0.5));
-                                    ch_pcm[s] = static_cast<int16_t>(std::clamp(iv, -32768, 32767));
-                                }
-                            }
-                            const uint32_t bytes = n_samp * static_cast<uint32_t>(sizeof(int16_t));
-                            if (bytes <= sk.size - write_pos) {
-                                std::memcpy(ring_base + write_pos, ch_pcm, bytes);
-                            } else {
-                                const uint32_t first = sk.size - write_pos;
-                                std::memcpy(ring_base + write_pos, ch_pcm, first);
-                                std::memcpy(ring_base, reinterpret_cast<const uint8_t*>(ch_pcm) + first,
-                                            std::min(bytes - first, sk.size));
-                            }
-                        }
-                        write_pos = static_cast<uint32_t>(
-                            (static_cast<uint64_t>(write_pos) +
-                             static_cast<uint64_t>(n_samp) * sizeof(int16_t)) %
-                            sk.size);
-                    }
-                    sk.last_pos2 = sk.last_pos;
-                    sk.last_pos = pos_before;
-                    sk.current_pos = write_pos;
-                }
+                const uint32_t reported = (sink_pre_pos != nullptr && i < sink_pre_cap)
+                                              ? sink_pre_pos[i]
+                                              : sk.last_pos2;
+                std::memcpy(sp_out + 0x00, &reported, 4);
             }
         }
     }
 
-    ++frames_elapsed_;
     if (hdr[10] >= 0x10u && hdr[15] <= b_sz && hdr[15] >= 0x50u) {
         std::memcpy(out_base + hdr[15] - 0x10u, &frames_elapsed_, 8);
     }
+    return true;
+}
 
-    stats.peak_abs_s16 = peak;
-    stats.mem_pools = mem_pools;
-    stats.effects = effects;
-    stats.sinks = sinks;
-    stats.frames_elapsed = frames_elapsed_;
+bool AudrenMixer::ProcessUpdate(const uint8_t* fastmem_base, uint64_t a_addr, uint64_t a_sz,
+                                uint64_t b_addr, uint64_t b_sz,
+                                int16_t out_stereo_240[kFrameSamples * 2u],
+                                UpdateStats* out_stats) {
+    std::memset(out_stereo_240, 0, kFrameSamples * 2u * sizeof(int16_t));
+    if (!fastmem_base || b_addr == 0 || b_sz < 0x40) return false;
+    UpdateContext ctx{};
+    if (!ApplyUpdateInput(fastmem_base, a_addr, a_sz, ctx)) return false;
+    uint32_t sink_pre_pos[kMaxSinks]{};
+    UpdateStats stats{};
+    if (!RenderFrame(fastmem_base, out_stereo_240, &stats, sink_pre_pos, kMaxSinks)) return false;
+    if (!WriteUpdateOutput(fastmem_base, a_addr, a_sz, b_addr, b_sz, ctx, sink_pre_pos, kMaxSinks)) return false;
+    stats.mem_pools = ctx.mem_pools;
+    stats.effects = ctx.effects;
+    stats.sinks = ctx.sinks;
     if (out_stats) *out_stats = stats;
     return true;
 }
@@ -2289,6 +2348,10 @@ void AudrenMixer::RestoreSnapshot(const state::AudrenMixerSnapshot& in) {
         sk.current_pos = r.current_pos;
         sk.last_pos = r.last_pos;
         sk.last_pos2 = r.last_pos2;
+        if (sk.in_use) active_sink_limit_ = static_cast<uint32_t>(i + 1u);
+    }
+    for (size_t i = 0; i < nv; ++i) {
+        if (voices_[i].in_use) active_voice_limit_ = static_cast<uint32_t>(i + 1u);
     }
 }
 

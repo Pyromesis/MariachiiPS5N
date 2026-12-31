@@ -948,6 +948,105 @@ void TestAdversarialAudioEdgeCases() {
     }
 }
 
+void TestAutonomousDspAndPacing() {
+    using mariachii::audio::AudrenMixer;
+    // 1. Compare 4 synchronous ProcessUpdate ticks against 1 ApplyUpdateInput +
+    //    4 RenderFrame ticks (simulating a 50-60 Hz caller with 3 autonomous 200 Hz
+    //    DSP ticks between RequestUpdate IPC calls) + WriteUpdateOutput.
+    UpdateLayoutV1 sync_u(1, 1, 1);
+    UpdateLayoutV1 auto_u(1, 1, 1);
+    sync_u.rev = MakeRev(5u);
+    auto_u.rev = MakeRev(5u);
+    sync_u.WriteHeaders();
+    auto_u.WriteHeaders();
+    sync_u.SetupCircularSink(0, 30720u, true);
+    auto_u.SetupCircularSink(0, 30720u, true);
+
+    std::vector<int16_t> tone(960u, 0);
+    for (size_t i = 0; i < tone.size(); ++i) {
+        tone[i] = static_cast<int16_t>(std::sin(2.0 * 3.14159265358979 * 440.0 * static_cast<double>(i) / 48000.0) * 16000.0);
+    }
+    std::memcpy(sync_u.mem.data() + sync_u.pcm_addr, tone.data(), tone.size() * sizeof(int16_t));
+    std::memcpy(auto_u.mem.data() + auto_u.pcm_addr, tone.data(), tone.size() * sizeof(int16_t));
+
+    auto init_voice = [](UpdateLayoutV1& u) {
+        uint8_t* vp = u.VoicePtr(0);
+        vp[0x08] = 1; // is_new
+        vp[0x09] = 1; // in_use
+        vp[0x0A] = 0; // Started
+        vp[0x0B] = 2; // PcmInt16
+        WriteU32(vp + 0x0C, 48000u);
+        WriteU32(vp + 0x18, 1u);
+        WriteF32(vp + 0x1C, 1.0f);
+        WriteF32(vp + 0x20, 1.0f);
+        WriteU16(vp + 0x40, 0u);
+        WriteS32(vp + 0x58, 0);
+        WriteS32(vp + 0x5C, -1);
+        WriteU32(vp + 0x140, 0u);
+        vp[0x15E] = 0u;
+        uint8_t* wp = vp + 0x60;
+        WriteU64(wp + 0x00, u.pcm_addr);
+        WriteU64(wp + 0x08, 1920ull);
+        WriteS32(wp + 0x10, 0);
+        WriteS32(wp + 0x14, 960);
+        wp[0x1A] = 0;
+    };
+    init_voice(sync_u);
+    init_voice(auto_u);
+
+    AudrenMixer sync_mixer;
+    AudrenMixer auto_mixer;
+    sync_mixer.SetStarted(true);
+    auto_mixer.SetStarted(true);
+
+    std::vector<int16_t> sync_pcm(4u * AudrenMixer::kFrameSamples * 2u, 0);
+    std::vector<int16_t> auto_pcm(4u * AudrenMixer::kFrameSamples * 2u, 0);
+    for (uint32_t t = 0; t < 4u; ++t) {
+        if (t == 1u) {
+            sync_u.VoicePtr(0)[0x08] = 0;
+            sync_u.VoicePtr(0)[0x60 + 0x1A] = 1;
+        }
+        Check(sync_mixer.ProcessUpdate(sync_u.mem.data(), sync_u.a_addr, sync_u.InSize(),
+                                       sync_u.b_addr, sync_u.OutSize(),
+                                       sync_pcm.data() + t * AudrenMixer::kFrameSamples * 2u),
+              "sync ProcessUpdate succeeds");
+    }
+
+    AudrenMixer::UpdateContext ctx{};
+    Check(auto_mixer.ApplyUpdateInput(auto_u.mem.data(), auto_u.a_addr, auto_u.InSize(), ctx),
+          "ApplyUpdateInput succeeds");
+    uint32_t sink_pre[AudrenMixer::kMaxSinks]{};
+    for (uint32_t t = 0; t < 4u; ++t) {
+        Check(auto_mixer.RenderFrame(auto_u.mem.data(),
+                                     auto_pcm.data() + t * AudrenMixer::kFrameSamples * 2u,
+                                     nullptr, sink_pre, AudrenMixer::kMaxSinks),
+              "autonomous RenderFrame succeeds");
+    }
+    Check(auto_mixer.WriteUpdateOutput(auto_u.mem.data(), auto_u.a_addr, auto_u.InSize(),
+                                       auto_u.b_addr, auto_u.OutSize(), ctx,
+                                       sink_pre, AudrenMixer::kMaxSinks),
+          "WriteUpdateOutput after autonomous ticks succeeds");
+
+    Check(sync_pcm == auto_pcm, "autonomous 200 Hz RenderFrame output is bit-exact with sync ProcessUpdate");
+    Check(auto_u.OutVoicePlayed(0) == 960ull && auto_u.OutVoiceConsumed(0) == 1u,
+          "autonomous RenderFrame advances VoiceOutStatus played_sample_count and wave_buffers_consumed");
+    Check(auto_u.OutSinkOffset(0) == sync_u.OutSinkOffset(0),
+          "autonomous RenderFrame preserves CircularBufferSink reported offset");
+
+    // 2. Over-rate update (WriteUpdateOutput without RenderFrame) must not advance frames_elapsed
+    //    or drop voice progress.
+    auto_u.VoicePtr(0)[0x08] = 0;
+    auto_u.VoicePtr(0)[0x60 + 0x1A] = 1;
+    Check(auto_mixer.ApplyUpdateInput(auto_u.mem.data(), auto_u.a_addr, auto_u.InSize(), ctx),
+          "over-rate ApplyUpdateInput succeeds");
+    Check(auto_mixer.WriteUpdateOutput(auto_u.mem.data(), auto_u.a_addr, auto_u.InSize(),
+                                       auto_u.b_addr, auto_u.OutSize(), ctx),
+          "over-rate WriteUpdateOutput without RenderFrame succeeds");
+    const uint32_t out_total = ReadU32(auto_u.mem.data() + auto_u.b_addr + 0x3Cu);
+    const uint64_t elapsed = ReadU64(auto_u.mem.data() + auto_u.b_addr + out_total - 0x10u);
+    Check(elapsed == 4ull, "over-rate RequestUpdate skips extra RenderFrame and keeps frames_elapsed == 4");
+}
+
 } // namespace
 
 int main() {
@@ -958,6 +1057,7 @@ int main() {
     TestHwOpusPoolValidation();
     TestPs5AudioOutRingAndClamping();
     TestAdversarialAudioEdgeCases();
+    TestAutonomousDspAndPacing();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "audren_oracle_test: %d failure(s)\n", g_failures);

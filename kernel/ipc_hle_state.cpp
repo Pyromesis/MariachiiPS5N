@@ -1198,7 +1198,7 @@ bool IpcHle::CaptureAudioHidSnapshot(state::AudioHidSnapshot& out, std::string* 
     out = {};
 
     pthread_mutex_lock(&audren_mtx_);
-    out.audren.started = audren_started_;
+    out.audren.started = audren_started_.load(std::memory_order_acquire);
     out.audren.sample_rate = std::clamp(audren_sample_rate_, 8000u, 192000u);
     out.audren.sample_count = std::clamp(audren_sample_count_, 32u, 2048u);
     out.audren.mix_buffer_count = std::clamp(audren_mix_buffer_count_, 1u, 256u);
@@ -1334,7 +1334,9 @@ bool IpcHle::RestoreAudioHidSnapshot(const state::AudioHidSnapshot& snap, std::s
     if (!opus_ok) return SetErr(err, "Failed to restore HwOpus decoder history");
 
     pthread_mutex_lock(&audren_mtx_);
-    audren_started_ = snap.audren.started;
+    audren_started_.store(snap.audren.started, std::memory_order_release);
+    audren_has_updated_.store(snap.audren.started, std::memory_order_release);
+    audren_grains_since_update_.store(0u, std::memory_order_release);
     audren_sample_rate_ = snap.audren.sample_rate;
     audren_sample_count_ = snap.audren.sample_count;
     audren_mix_buffer_count_ = snap.audren.mix_buffer_count;

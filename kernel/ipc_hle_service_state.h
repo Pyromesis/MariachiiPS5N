@@ -490,7 +490,9 @@ struct IpcHleServiceState {
     std::atomic<uint32_t> audren_event_handle_{0};
     std::atomic<uint32_t> audren_tick_acc_{0};
     std::atomic<uint32_t> audren_tick_credits_{0};
-    bool audren_started_ = false;
+    std::atomic<bool> audren_started_{false};
+    std::atomic<bool> audren_has_updated_{false};
+    std::atomic<uint32_t> audren_grains_since_update_{0};
     uint32_t audren_sample_rate_ = 48000u;
     uint32_t audren_sample_count_ = 240u;
     uint32_t audren_mix_buffer_count_ = 24u;
@@ -616,6 +618,7 @@ struct IpcHleServiceState {
     pthread_mutex_t save_fs_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     std::unordered_set<std::string> save_dirs_initialized_;
     pthread_mutex_t audren_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t audren_pace_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t hwopus_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t hid_mtx_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t bsd_mtx_ = PTHREAD_MUTEX_INITIALIZER;
