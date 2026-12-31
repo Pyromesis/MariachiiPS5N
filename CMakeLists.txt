@@ -136,7 +136,11 @@ add_executable(mariachii-ps5
     cpu/a64_jit.cpp
     cpu/a64_jit_int.cpp
     cpu/a64_jit_mem_atomic.cpp
-    cpu/a64_jit_fp_simd.cpp
+    cpu/a64_jit_fp_scalar.cpp
+    cpu/a64_jit_simd_fp.cpp
+    cpu/a64_jit_simd_int.cpp
+    cpu/a64_jit_simd_shift.cpp
+    cpu/a64_jit_simd_ldst.cpp
     cpu/a64_jit_tier2.cpp
     kernel/ipc_hle.cpp
     kernel/ipc_hid.cpp

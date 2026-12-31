@@ -95,6 +95,10 @@ void EmitPairwiseLong(CodegenCtx& cx, uint32_t rd, uint32_t rn, uint32_t sz,
                       bool is_u, bool accumulate, bool q);
 void EmitTableLookup(CodegenCtx& cx, uint32_t rd, uint32_t rn, uint32_t rm,
                      uint32_t len, bool keep, bool q);
+void EmitQdMulH16(CodegenCtx& cx, bool is_round, bool is_q, uint32_t rd);
+extern "C" void MariachiiSimdNarrowWiden(CpuState* st, uint32_t insn);
+void MariachiiSimd2RegMiscInt(CpuState* st, uint32_t insn);
+void MariachiiSimd3Diff(CpuState* st, uint32_t insn);
 
 constexpr int32_t kOffX(uint32_t rn) { return static_cast<int32_t>(offsetof(CpuState, x) + rn * 8) - kJitStateBias; }
 static_assert(kOffX(4) >= -128 && kOffX(30) <= 127);
@@ -1548,3 +1552,54 @@ struct InsnEmitCtx {
 
 } // namespace a64_jit_internal
 } // namespace mariachii::cpu
+
+#define MARIACHII_UNPACK_INSN_EMIT_CTX(ictx) \
+    auto& cx = ictx.cx; \
+    auto& e = ictx.e; \
+    auto& slice = ictx.slice; \
+    const auto* guest_code = ictx.guest_code; \
+    const size_t count = ictx.count; \
+    size_t& idx = ictx.idx; \
+    const uint64_t entry_pc = ictx.entry_pc; \
+    const uint64_t pc = ictx.pc; \
+    const uint32_t insn = ictx.insn; \
+    const bool is_tier2 = ictx.is_tier2; \
+    const bool exact_fp = ictx.exact_fp; \
+    const bool region_reads_fpsr_after_fpcr = ictx.region_reads_fpsr_after_fpcr; \
+    int32_t& active_scope_idx = ictx.active_scope_idx; \
+    bool& terminal = ictx.terminal; \
+    const uint8_t track_dirty = ictx.track_dirty; \
+    const uint8_t* is_branch_target = ictx.is_branch_target; \
+    auto& cold_stubs = ictx.cold_stubs; \
+    auto& fixups = ictx.fixups; \
+    auto& local_patches = ictx.local_patches; \
+    auto* tier1_sites_ptr = ictx.tier1_sites_ptr; \
+    auto& branch_gpr = ictx.branch_gpr; \
+    auto& has_branch_gpr = ictx.has_branch_gpr; \
+    const bool use_leaves = ictx.use_leaves; \
+    size_t& leaf_length = ictx.leaf_length; \
+    unsigned& spliced = ictx.spliced; \
+    auto emit_dirty_for_insn = [&](size_t ii, Reg addr_r, int32_t disp, uint32_t span, uint32_t rn_reg) { \
+        ictx.emit_dirty_fn(ictx.lambda_env, ii, addr_r, disp, span, rn_reg); \
+    }; \
+    auto emit_read_watch = [&](Reg addr_r, int32_t disp, uint32_t rn_reg) { \
+        ictx.emit_rw_fn(ictx.lambda_env, addr_r, disp, rn_reg); \
+    }; \
+    auto are_flags_dead_at_target = [&](int64_t tidx, uint64_t target_pc) -> bool { \
+        return ictx.flags_dead_fn(ictx.lambda_env, tidx, target_pc); \
+    }; \
+    auto emit_cond_branch = [&](Cc cc, int64_t rel_insns, int64_t tidx, uint64_t target_pc) { \
+        ictx.cond_br_fn(ictx.lambda_env, cc, rel_insns, tidx, target_pc); \
+    }; \
+    auto emit_safepoint_reg = [&]() { ictx.safepoint_reg_fn(ictx.lambda_env); }; \
+    auto emit_branch_target = [&](size_t cur_idx, int64_t rel_insns, uint64_t target_pc, bool is_call = false) { \
+        ictx.branch_tgt_fn(ictx.lambda_env, cur_idx, rel_insns, target_pc, is_call); \
+    }; \
+    (void)cx; (void)e; (void)slice; (void)guest_code; (void)count; (void)idx; \
+    (void)entry_pc; (void)pc; (void)insn; (void)is_tier2; (void)exact_fp; \
+    (void)region_reads_fpsr_after_fpcr; (void)active_scope_idx; (void)terminal; \
+    (void)track_dirty; (void)is_branch_target; (void)cold_stubs; (void)fixups; \
+    (void)local_patches; (void)tier1_sites_ptr; (void)branch_gpr; (void)has_branch_gpr; \
+    (void)use_leaves; (void)leaf_length; (void)spliced; (void)emit_dirty_for_insn; \
+    (void)emit_read_watch; (void)are_flags_dead_at_target; (void)emit_cond_branch; \
+    (void)emit_safepoint_reg; (void)emit_branch_target;

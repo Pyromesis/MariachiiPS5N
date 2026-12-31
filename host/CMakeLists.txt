@@ -75,7 +75,11 @@ set(MARIACHII_A64_JIT_SOURCES
     "${MARIACHII_ROOT}/cpu/a64_jit.cpp"
     "${MARIACHII_ROOT}/cpu/a64_jit_int.cpp"
     "${MARIACHII_ROOT}/cpu/a64_jit_mem_atomic.cpp"
-    "${MARIACHII_ROOT}/cpu/a64_jit_fp_simd.cpp"
+    "${MARIACHII_ROOT}/cpu/a64_jit_fp_scalar.cpp"
+    "${MARIACHII_ROOT}/cpu/a64_jit_simd_fp.cpp"
+    "${MARIACHII_ROOT}/cpu/a64_jit_simd_int.cpp"
+    "${MARIACHII_ROOT}/cpu/a64_jit_simd_shift.cpp"
+    "${MARIACHII_ROOT}/cpu/a64_jit_simd_ldst.cpp"
     "${MARIACHII_ROOT}/cpu/a64_jit_tier2.cpp"
 )
 
