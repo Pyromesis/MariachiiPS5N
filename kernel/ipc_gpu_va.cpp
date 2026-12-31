@@ -3,7 +3,7 @@
 
 #include "kernel/ipc_gpu_va.h"
 
-#include "gpu/parallel_recorder.h"
+#include "gpu/memory_version.h"
 #include "kernel/ipc_hle.h"
 #include "kernel/ipc_hle_internal.h"
 #include "platform/ps5/log.h"

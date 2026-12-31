@@ -4,7 +4,7 @@
 #include "gpu/stage1_internal.h"
 #include "cpu/cpu_state.h"
 #include "gpu/debug_server.h"
-#include "gpu/parallel_recorder.h"
+#include "gpu/frame_limits.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_loader.h"
@@ -2214,8 +2214,8 @@ m3d_action_fast:
                 ScaledZetaDims(zw, zh);
                 const uint32_t zd_raw = regs_[kM3dZetaDepth];
                 const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-                pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
-                pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
+                pb.zeta_width = static_cast<uint16_t>(zw <= frame_limits::kMaxRtDimW ? zw : frame_limits::kMaxRtDimW);
+                pb.zeta_height = static_cast<uint16_t>(zh <= frame_limits::kMaxRtDimH ? zh : frame_limits::kMaxRtDimH);
                 pb.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
                 pb.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
                 if (pb.rt_va == 0 && pb.zeta_va != 0 && zw >= 16u && zh >= 16u) {
@@ -2395,8 +2395,8 @@ m3d_action_fast:
                     pb.zeta_fmt = static_cast<uint8_t>(regs_[kM3dZetaFormat] & 0xFFu);
                     uint32_t zw = 0u, zh = 0u;
                     ScaledZetaDims(zw, zh);
-                    pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
-                    pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
+                    pb.zeta_width = static_cast<uint16_t>(zw <= frame_limits::kMaxRtDimW ? zw : frame_limits::kMaxRtDimW);
+                    pb.zeta_height = static_cast<uint16_t>(zh <= frame_limits::kMaxRtDimH ? zh : frame_limits::kMaxRtDimH);
                     pb.zeta_layers = eff_z_layers_u16;
                     pb.zeta_layer = eff_z_layer_u16;
                     if (z_clr_other_layer) {
@@ -2427,8 +2427,8 @@ m3d_action_fast:
                 pb.zeta_fmt = static_cast<uint8_t>(regs_[kM3dZetaFormat] & 0xFFu);
                 uint32_t zw = 0u, zh = 0u;
                 ScaledZetaDims(zw, zh);
-                pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
-                pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
+                pb.zeta_width = static_cast<uint16_t>(zw <= frame_limits::kMaxRtDimW ? zw : frame_limits::kMaxRtDimW);
+                pb.zeta_height = static_cast<uint16_t>(zh <= frame_limits::kMaxRtDimH ? zh : frame_limits::kMaxRtDimH);
                 pb.zeta_layers = (eff_clr_z || eff_clr_s)
                                      ? eff_z_layers_u16
                                      : static_cast<uint16_t>(zlayers_clr <= 8u ? zlayers_clr : 8u);

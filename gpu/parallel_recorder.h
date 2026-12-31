@@ -11,6 +11,7 @@
 #include "gpu/debug_server.h"
 #include "gpu/capture_reads.h"
 #include "gpu/draw_packet.h"
+#include "gpu/frame_limits.h"
 #include "gpu/image_registry.h"
 #include "gpu/image_history.h"
 #include "gpu/memory_version.h"
@@ -192,16 +193,16 @@ class ParallelRecorder {
 public:
     static constexpr uint32_t kMaxWorkers = 4;
     static constexpr uint32_t kFramesInFlight = 2;
-    static constexpr uint32_t kMaxPassesPerFrame = 4096;
+    static constexpr uint32_t kMaxPassesPerFrame = frame_limits::kMaxPassesPerFrame;
     static constexpr uint32_t kMaxSecChunksPerFrame = 4352;
     static constexpr uint32_t kMaxSecCbsPerWorker = kMaxSecChunksPerFrame;
     static constexpr uint32_t kSecCbAllocBatch = 16;
-    static constexpr uint32_t kRtWidth = 1920;
-    static constexpr uint32_t kRtHeight = 1080;
+    static constexpr uint32_t kRtWidth = frame_limits::kRtWidth;
+    static constexpr uint32_t kRtHeight = frame_limits::kRtHeight;
     static constexpr uint32_t kDefaultRtDimW = 2560;
     static constexpr uint32_t kDefaultRtDimH = 1440;
-    static constexpr uint32_t kMaxRtDimW = 16384;
-    static constexpr uint32_t kMaxRtDimH = 16384;
+    static constexpr uint32_t kMaxRtDimW = frame_limits::kMaxRtDimW;
+    static constexpr uint32_t kMaxRtDimH = frame_limits::kMaxRtDimH;
     static constexpr uint32_t kBindlessTicSlots = 65536u;
     static constexpr uint32_t kBindlessTscSlots = 4096u;
 

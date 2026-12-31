@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "gpu/parallel_recorder.h"
 #include "kernel/microkernel.h"
 #include "state/audio_state.h"
 #include "state/gpu_state.h"

@@ -4,7 +4,7 @@
 #include "gpu/stage1_internal.h"
 #include "cpu/cpu_state.h"
 #include "gpu/debug_server.h"
-#include "gpu/parallel_recorder.h"
+#include "gpu/frame_limits.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_loader.h"
@@ -1179,13 +1179,13 @@ void Stage1FrontEnd::UpdateActiveRt() {
             ScaledZetaDims(zw, zh);
             const uint32_t zd_raw = regs_[kM3dZetaDepth];
             const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-            passes_.back().zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
-            passes_.back().zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
+            passes_.back().zeta_width = static_cast<uint16_t>(zw <= frame_limits::kMaxRtDimW ? zw : frame_limits::kMaxRtDimW);
+            passes_.back().zeta_height = static_cast<uint16_t>(zh <= frame_limits::kMaxRtDimH ? zh : frame_limits::kMaxRtDimH);
             passes_.back().zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
             passes_.back().zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
             if (rtw >= 1u && rth >= 1u) {
-                passes_.back().width = (rtw <= ParallelRecorder::kMaxRtDimW) ? rtw : ParallelRecorder::kMaxRtDimW;
-                passes_.back().height = (rth <= ParallelRecorder::kMaxRtDimH) ? rth : ParallelRecorder::kMaxRtDimH;
+                passes_.back().width = (rtw <= frame_limits::kMaxRtDimW) ? rtw : frame_limits::kMaxRtDimW;
+                passes_.back().height = (rth <= frame_limits::kMaxRtDimH) ? rth : frame_limits::kMaxRtDimH;
             } else if (rt_va == 0 && eff_zeta != 0 && zw >= 16u && zh >= 16u) {
                 passes_.back().width = passes_.back().zeta_width;
                 passes_.back().height = passes_.back().zeta_height;
@@ -1204,8 +1204,8 @@ void Stage1FrontEnd::UpdateActiveRt() {
         passes_.back().rt_srgb_mask = srgb_mask;
         passes_.back().rt0_fmt = rf0;
         if (rtw >= 1u && rth >= 1u) {
-            const uint32_t nw = (rtw <= ParallelRecorder::kMaxRtDimW) ? rtw : ParallelRecorder::kMaxRtDimW;
-            const uint32_t nh = (rth <= ParallelRecorder::kMaxRtDimH) ? rth : ParallelRecorder::kMaxRtDimH;
+            const uint32_t nw = (rtw <= frame_limits::kMaxRtDimW) ? rtw : frame_limits::kMaxRtDimW;
+            const uint32_t nh = (rth <= frame_limits::kMaxRtDimH) ? rth : frame_limits::kMaxRtDimH;
             passes_.back().width = nw;
             passes_.back().height = nh;
         }
@@ -1214,13 +1214,13 @@ void Stage1FrontEnd::UpdateActiveRt() {
 
 void Stage1FrontEnd::StartNewPass(bool clear_color, bool clear_depth) {
     InvalidateSubseqFold();
-    if (passes_.size() >= ParallelRecorder::kMaxPassesPerFrame) {
+    if (passes_.size() >= frame_limits::kMaxPassesPerFrame) {
         if (!pass_cap_warned_) {
             pass_cap_warned_ = true;
             platform::Log("stage1: WARNING hit kMaxPassesPerFrame=%u on frame=%llu; subsequent passes merged into pass %u",
-                          ParallelRecorder::kMaxPassesPerFrame,
+                          frame_limits::kMaxPassesPerFrame,
                           static_cast<unsigned long long>(stage1_frame_seq_),
-                          ParallelRecorder::kMaxPassesPerFrame - 1u);
+                          frame_limits::kMaxPassesPerFrame - 1u);
         }
         return;
     }
@@ -1234,8 +1234,8 @@ void Stage1FrontEnd::StartNewPass(bool clear_color, bool clear_depth) {
     std::memcpy(pb.rt_vas, vas, sizeof(vas));
     const uint64_t active_rt = vas[0];
     if (rtw >= 1u && rth >= 1u) {
-        pb.width = (rtw <= ParallelRecorder::kMaxRtDimW) ? rtw : ParallelRecorder::kMaxRtDimW;
-        pb.height = (rth <= ParallelRecorder::kMaxRtDimH) ? rth : ParallelRecorder::kMaxRtDimH;
+        pb.width = (rtw <= frame_limits::kMaxRtDimW) ? rtw : frame_limits::kMaxRtDimW;
+        pb.height = (rth <= frame_limits::kMaxRtDimH) ? rth : frame_limits::kMaxRtDimH;
     } else {
         float sx = 0.0f, sy = 0.0f;
         std::memcpy(&sx, &regs_[kM3dViewportScaleX], 4);
@@ -1244,8 +1244,8 @@ void Stage1FrontEnd::StartNewPass(bool clear_color, bool clear_depth) {
         if (sy < 0.0f) sy = -sy;
         const uint32_t vw = static_cast<uint32_t>(sx * 2.0f + 0.5f);
         const uint32_t vh = static_cast<uint32_t>(sy * 2.0f + 0.5f);
-        pb.width = (vw >= 16u && vw <= ParallelRecorder::kMaxRtDimW) ? vw : ParallelRecorder::kRtWidth;
-        pb.height = (vh >= 16u && vh <= ParallelRecorder::kMaxRtDimH) ? vh : ParallelRecorder::kRtHeight;
+        pb.width = (vw >= 16u && vw <= frame_limits::kMaxRtDimW) ? vw : frame_limits::kRtWidth;
+        pb.height = (vh >= 16u && vh <= frame_limits::kMaxRtDimH) ? vh : frame_limits::kRtHeight;
     }
     pb.rt_va = (active_rt != 0) ? active_rt : current_rt_va_;
     if (pb.rt_vas[0] == 0 && pb.rt_va != 0) pb.rt_vas[0] = pb.rt_va;
@@ -1297,8 +1297,8 @@ void Stage1FrontEnd::StartNewPass(bool clear_color, bool clear_depth) {
     ScaledZetaDims(zw, zh);
     const uint32_t zd_raw = regs_[kM3dZetaDepth];
     const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-    pb.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
-    pb.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
+    pb.zeta_width = static_cast<uint16_t>(zw <= frame_limits::kMaxRtDimW ? zw : frame_limits::kMaxRtDimW);
+    pb.zeta_height = static_cast<uint16_t>(zh <= frame_limits::kMaxRtDimH ? zh : frame_limits::kMaxRtDimH);
     pb.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
     pb.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
     if (pb.rt_va == 0 && pb.zeta_va != 0 && zw >= 16u && zh >= 16u) {
@@ -2152,8 +2152,8 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             cur.rt_srgb_mask = srgb_mask;
         }
         if (rtw >= 1u && rth >= 1u) {
-            cur.width = (rtw <= ParallelRecorder::kMaxRtDimW) ? rtw : ParallelRecorder::kMaxRtDimW;
-            cur.height = (rth <= ParallelRecorder::kMaxRtDimH) ? rth : ParallelRecorder::kMaxRtDimH;
+            cur.width = (rtw <= frame_limits::kMaxRtDimW) ? rtw : frame_limits::kMaxRtDimW;
+            cur.height = (rth <= frame_limits::kMaxRtDimH) ? rth : frame_limits::kMaxRtDimH;
         } else {
             float sx = 0.0f, sy = 0.0f;
             std::memcpy(&sx, &regs_[kM3dViewportScaleX], 4);
@@ -2162,8 +2162,8 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             if (sy < 0.0f) sy = -sy;
             const uint32_t vw = static_cast<uint32_t>(sx * 2.0f + 0.5f);
             const uint32_t vh = static_cast<uint32_t>(sy * 2.0f + 0.5f);
-            if (vw >= 16u && vw <= ParallelRecorder::kMaxRtDimW) cur.width = vw;
-            if (vh >= 16u && vh <= ParallelRecorder::kMaxRtDimH) cur.height = vh;
+            if (vw >= 16u && vw <= frame_limits::kMaxRtDimW) cur.width = vw;
+            if (vh >= 16u && vh <= frame_limits::kMaxRtDimH) cur.height = vh;
         }
         if (current_zeta_va_ != 0 && ((regs_[tegra::kM3dZetaEnable] & 1u) != 0)) {
             cur.zeta_va = current_zeta_va_;
@@ -2172,8 +2172,8 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
             ScaledZetaDims(zw, zh);
             const uint32_t zd_raw = regs_[kM3dZetaDepth];
             const uint32_t zlayers = ((zd_raw >> 16) & 1u) ? 1u : ((zd_raw & 0xFFFFu) > 0u ? (zd_raw & 0xFFFFu) : 1u);
-            cur.zeta_width = static_cast<uint16_t>(zw <= ParallelRecorder::kMaxRtDimW ? zw : ParallelRecorder::kMaxRtDimW);
-            cur.zeta_height = static_cast<uint16_t>(zh <= ParallelRecorder::kMaxRtDimH ? zh : ParallelRecorder::kMaxRtDimH);
+            cur.zeta_width = static_cast<uint16_t>(zw <= frame_limits::kMaxRtDimW ? zw : frame_limits::kMaxRtDimW);
+            cur.zeta_height = static_cast<uint16_t>(zh <= frame_limits::kMaxRtDimH ? zh : frame_limits::kMaxRtDimH);
             cur.zeta_layers = static_cast<uint16_t>(zlayers <= 8u ? zlayers : 8u);
             cur.zeta_layer = static_cast<uint16_t>(regs_[kM3dZetaLayerOffset] & 0xFFFFu);
             if (cur.rt_va == 0 && zw >= 16u && zh >= 16u) {

@@ -4,7 +4,6 @@
 #include "gpu/stage1_internal.h"
 #include "cpu/cpu_state.h"
 #include "gpu/debug_server.h"
-#include "gpu/parallel_recorder.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_loader.h"

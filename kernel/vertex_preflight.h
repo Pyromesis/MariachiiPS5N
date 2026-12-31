@@ -3,6 +3,7 @@
 #pragma once
 
 #include "gpu/constant_plan.h"
+#include "gpu/frame_limits.h"
 #include "gpu/geometry_residency.h"
 #include "gpu/index_bounds.h"
 #include "gpu/stage1_front.h"
@@ -10,11 +11,7 @@
 
 #include <atomic>
 
-#ifdef MARIACHII_HOST_BUILD
-#include "gpu/parallel_recorder.h"
-#else
 namespace mariachii::gpu { class ParallelRecorder; }
-#endif
 
 namespace mariachii::kernel {
 
@@ -92,8 +89,8 @@ struct VertexPreflight {
     };
 #ifdef MARIACHII_HOST_BUILD
     // Late passes need the same attachment formats in preflight and recording.
-    PassFmtCache formats[gpu::ParallelRecorder::kMaxPassesPerFrame]{};
-    bool matching[gpu::ParallelRecorder::kMaxPassesPerFrame]{};
+    PassFmtCache formats[gpu::frame_limits::kMaxPassesPerFrame]{};
+    bool matching[gpu::frame_limits::kMaxPassesPerFrame]{};
 #else
     PassFmtCache formats[512]{};
     bool matching[512]{};

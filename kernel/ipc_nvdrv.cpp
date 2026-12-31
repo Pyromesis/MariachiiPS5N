@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_nvdrv.h"
+#include "gpu/tegra_swizzle.h"
+#include "gpu/parallel_recorder.h"
 #include "kernel/ipc_hle.h"
 #include "kernel/ipc_hle_internal.h"
 #include "kernel/ipc_gpu_va.h"

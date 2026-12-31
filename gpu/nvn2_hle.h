@@ -4,7 +4,6 @@
 #pragma once
 
 #include "gpu/draw_packet.h"
-#include "gpu/parallel_recorder.h"
 #include "gpu/ubo_ring.h"
 
 #include <cstdint>

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/microkernel.h"
+#include "gpu/parallel_recorder.h"
 #include "kernel/clock_domains.h"
 #include "platform/sigaltstack_guard.h"
 #include "kernel/cpu_trace.h"

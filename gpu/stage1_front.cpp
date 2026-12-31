@@ -4,7 +4,7 @@
 #include "gpu/stage1_internal.h"
 #include "cpu/cpu_state.h"
 #include "gpu/debug_server.h"
-#include "gpu/parallel_recorder.h"
+#include "gpu/frame_limits.h"
 #include "gpu/tegra_regs.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_loader.h"
@@ -2975,7 +2975,7 @@ void Stage1FrontEnd::RestoreMaxwell3DShadowRegs(const uint32_t* shadow_regs, siz
 }
 
 void Stage1FrontEnd::ReserveFrame() {
-    passes_.reserve(ParallelRecorder::kMaxPassesPerFrame);
+    passes_.reserve(frame_limits::kMaxPassesPerFrame);
     draws_.reserve(kDrawCapacity);
     draw_resources_.reserve(kDrawCapacity);
     draw_arenas_.Reserve();
@@ -3395,7 +3395,7 @@ void Stage1FrontEnd::ExchangeFrame(FrameArena& frame) {
         shader_cache_invalidated_ = false;
     }
     if (draws_.capacity() < kDrawCapacity || draw_resources_.capacity() < kDrawCapacity ||
-        passes_.capacity() < ParallelRecorder::kMaxPassesPerFrame ||
+        passes_.capacity() < frame_limits::kMaxPassesPerFrame ||
         computes_.capacity() < 2048u || gpu_copies_.capacity() < 1024u ||
         inline_copy_data_.capacity() < 512u * 1024u || active_vb_ranges_.capacity() < 32768u ||
         draw_arenas_.cbuf_chunks.empty()) ReserveFrame();

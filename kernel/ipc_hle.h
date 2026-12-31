@@ -4,7 +4,7 @@
 #pragma once
 
 #include "audio/audren_mixer.h"
-#include "gpu/parallel_recorder.h"
+#include "gpu/debug_server.h"
 #include "gpu/geometry_plan.h"
 #include "gpu/stage1_front.h"
 #include "kernel/ipc_hid.h"
@@ -35,6 +35,13 @@
 #include <vector>
 #include <pthread.h>
 #include <utility>
+
+namespace mariachii::gpu {
+struct GpuMapMeta;
+class ParallelRecorder;
+}
+
+namespace mariachii::ui { class PerfOverlay; }
 
 namespace mariachii::cpu {
 class A64Jit;
@@ -1501,11 +1508,7 @@ private:
     uint32_t ActiveSyncMode() const {
         return dbg_state_ != nullptr ? dbg_state_->flag_sync_mode.load(std::memory_order_relaxed) : 1u;
     }
-    bool MidRbOccSatisfied(uint32_t slot, bool has_dma) const {
-        (void)has_dma;
-        return recorder_ == nullptr || !recorder_->HasPendingOccQueries(slot) ||
-               recorder_->SlotOccReadyAtMidRb(slot);
-    }
+    inline bool MidRbOccSatisfied(uint32_t slot, bool has_dma) const;
     uint64_t ResolveNativeImageGpuVa(uint32_t image_id) const;
     void MirrorSyncptValue(uint32_t id, uint32_t val);
     void PollSyncptMemory(bool force_ack, int32_t changed_id = -1, uint32_t* locked_notify = nullptr);

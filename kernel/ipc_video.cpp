@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_video.h"
+#include "gpu/tegra_swizzle.h"
 #include "kernel/ipc_hle.h"
 #include "kernel/ipc_hle_internal.h"
 #include "platform/ps5/log.h"

@@ -3,7 +3,6 @@
 
 #include "src/live_state_backend.h"
 
-#include "gpu/parallel_recorder.h"
 #include "gpu/stage1_front.h"
 #include "kernel/ipc_hle.h"
 #include "kernel/microkernel.h"

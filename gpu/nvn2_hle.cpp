@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/nvn2_hle.h"
+#include "gpu/frame_limits.h"
 #include "platform/ps5/log.h"
 
 namespace mariachii::gpu {
@@ -9,7 +10,7 @@ namespace mariachii::gpu {
 void Nvn2HleRecorder::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
     ubo_ring_ = ubo_ring;
     desc_stride_ = desc_stride > 0 ? desc_stride : 16;
-    passes_.reserve(ParallelRecorder::kMaxPassesPerFrame);
+    passes_.reserve(frame_limits::kMaxPassesPerFrame);
     draws_.reserve(16384);
 }
 
@@ -29,13 +30,13 @@ void Nvn2HleRecorder::BeginFrame() {
 }
 
 void Nvn2HleRecorder::CmdSetRenderTargets(uint32_t width, uint32_t height, bool clear_color) {
-    if (passes_.size() >= ParallelRecorder::kMaxPassesPerFrame) return;
+    if (passes_.size() >= frame_limits::kMaxPassesPerFrame) return;
     PassBatch pb{};
     pb.pass_index = static_cast<uint32_t>(passes_.size());
     pb.first_draw = static_cast<uint32_t>(draws_.size());
     pb.draw_count = 0;
-    pb.width = width > 0 ? width : ParallelRecorder::kRtWidth;
-    pb.height = height > 0 ? height : ParallelRecorder::kRtHeight;
+    pb.width = width > 0 ? width : frame_limits::kRtWidth;
+    pb.height = height > 0 ? height : frame_limits::kRtHeight;
     pb.clear_on_load = clear_color;
     passes_.push_back(pb);
 }
@@ -56,7 +57,7 @@ void Nvn2HleRecorder::CmdBindUniformBuffer(const void* data, size_t bytes) {
 
 void Nvn2HleRecorder::CmdDrawArrays(uint32_t vertex_count, uint32_t instance_count) {
     if (draws_.size() >= 16384) return;
-    if (passes_.empty()) CmdSetRenderTargets(ParallelRecorder::kRtWidth, ParallelRecorder::kRtHeight, true);
+    if (passes_.empty()) CmdSetRenderTargets(frame_limits::kRtWidth, frame_limits::kRtHeight, true);
     PassBatch& cur = passes_.back();
     DrawPacket pkt{};
     pkt.pass_index = cur.pass_index;

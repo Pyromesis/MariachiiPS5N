@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle.h"
+#include "kernel/ipc_gpu_submit.h"
 #include "cpu/a64_jit.h"
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"

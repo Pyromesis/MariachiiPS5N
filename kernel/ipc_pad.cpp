@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "kernel/ipc_hle.h"
+#include "gpu/parallel_recorder.h"
 #include "kernel/microkernel.h"
 #include "ui/config.h"
 #include "platform/ps5/log.h"
