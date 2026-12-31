@@ -1821,6 +1821,11 @@ private:
     inline void FlushTextureUpload(bool& cb_open);
     void PreSyncDrawResources(ResolveFrameState& frame);
     void ResolveSerialBindings(ResolveFrameState& frame);
+    void RelocateDrawBindings(ResolveFrameState& frame);
+    void ResolveDrawBuffers(ResolveFrameState& frame);
+    void PrepareDrawReadbacks(ResolveFrameState& frame);
+    void CompleteDrawSnapshot(ResolveFrameState& frame, uint64_t t_snap, uint64_t t_after_wake,
+                              GuestSnapDoneFn on_post_snap_drain, GuestSnapDoneFn on_post_drain_ready);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);

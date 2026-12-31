@@ -358,6 +358,8 @@ set(MARIACHII_RENDERER_SOURCES
     "${MARIACHII_ROOT}/gpu/parallel_recorder_rt.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_ssbo.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve.cpp"
+    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_buffers.cpp"
+    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_completion.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_presync.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_tex.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_promotions.cpp"

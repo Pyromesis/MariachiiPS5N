@@ -178,6 +178,8 @@ add_executable(mariachii-ps5
     gpu/image_registry.cpp
     gpu/parallel_recorder_ssbo.cpp
     gpu/parallel_recorder_resolve.cpp
+    gpu/parallel_recorder_resolve_buffers.cpp
+    gpu/parallel_recorder_resolve_completion.cpp
     gpu/parallel_recorder_resolve_presync.cpp
     gpu/parallel_recorder_resolve_tex.cpp
     gpu/parallel_recorder_promotions.cpp

@@ -114,7 +114,19 @@ struct ParallelRecorder::ResolveFrameState {
     uint32_t pre_draw_gw_add_epoch = 0;
     uint64_t gw_gen_pre_par = 0;
 
+    size_t moved = 0;
+    bool need_serial_vb_ib_alias = false;
+
     struct Measurements {
+        uint64_t t_reloc_xfb{};
+        uint64_t t_reloc_ssbo{};
+        uint64_t t_reloc{};
+        uint64_t t_indirect{};
+        uint64_t t_fill{};
+        uint64_t t_prep_real_end{};
+        uint64_t t_tex0{};
+        uint64_t t_rt_reap{};
+        uint64_t t_rt_alloc{};
         uint64_t t_rt_dep{};
         uint64_t t_evicted{};
         uint64_t const_join_ns{};
