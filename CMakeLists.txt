@@ -159,6 +159,8 @@ add_executable(mariachii-ps5
     kernel/ipc_hle_gpu.cpp
     kernel/vertex_preflight.cpp
     kernel/microkernel.cpp
+    kernel/microkernel_sync.cpp
+    kernel/microkernel_debug.cpp
     kernel/guest_pause.cpp
     loader/nro_loader.cpp
     loader/nso_loader.cpp

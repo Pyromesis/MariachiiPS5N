@@ -462,6 +462,12 @@ set_tests_properties(mariachii_vk_framegen PROPERTIES WORKING_DIRECTORY "${MARIA
 
 # 5. Target (C): Headless Switch 2 (.nro) End-to-End A64Jit + Microkernel + IpcHle + Vulkan Runner
 # Share the heavy runtime objects between mariachii-run-nro and mariachii-boot-trace (Layer 6A).
+set(MARIACHII_MICROKERNEL_SOURCES
+    "${MARIACHII_ROOT}/kernel/microkernel.cpp"
+    "${MARIACHII_ROOT}/kernel/microkernel_sync.cpp"
+    "${MARIACHII_ROOT}/kernel/microkernel_debug.cpp"
+)
+
 set(MARIACHII_IPC_HLE_SOURCES
     "${MARIACHII_ROOT}/kernel/ipc_hle.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hid.cpp"
@@ -484,7 +490,7 @@ add_library(mariachii_nro_runtime STATIC
     "${MARIACHII_ROOT}/ui/quick_store.cpp"
     "${MARIACHII_ROOT}/ui/save_store.cpp"
     ${MARIACHII_GUEST_MEMORY_SOURCES}
-    "${MARIACHII_ROOT}/kernel/microkernel.cpp"
+    ${MARIACHII_MICROKERNEL_SOURCES}
     "${MARIACHII_ROOT}/kernel/guest_pause.cpp"
     ${MARIACHII_IPC_HLE_SOURCES}
     "${MARIACHII_ROOT}/kernel/pad_features.cpp"
@@ -1126,7 +1132,7 @@ set_tests_properties(mariachii_loader_compat PROPERTIES TIMEOUT 15)
 add_executable(mariachii-hle-compat-test
     "${CMAKE_CURRENT_SOURCE_DIR}/hle_compat_test.cpp"
     ${MARIACHII_GUEST_MEMORY_SOURCES}
-    "${MARIACHII_ROOT}/kernel/microkernel.cpp"
+    ${MARIACHII_MICROKERNEL_SOURCES}
     "${MARIACHII_ROOT}/kernel/guest_pause.cpp"
     ${MARIACHII_IPC_HLE_SOURCES}
     "${MARIACHII_ROOT}/kernel/pad_features.cpp"
@@ -1168,7 +1174,7 @@ set(MARIACHII_SESSION_SOURCES
     "${MARIACHII_ROOT}/ui/save_store.cpp"
     "${MARIACHII_ROOT}/ui/quick_store.cpp"
     ${MARIACHII_GUEST_MEMORY_SOURCES}
-    "${MARIACHII_ROOT}/kernel/microkernel.cpp"
+    ${MARIACHII_MICROKERNEL_SOURCES}
     "${MARIACHII_ROOT}/kernel/guest_pause.cpp"
     ${MARIACHII_IPC_HLE_SOURCES}
     "${MARIACHII_ROOT}/kernel/pad_features.cpp"
