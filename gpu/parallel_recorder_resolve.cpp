@@ -354,7 +354,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
     bool cb_open = false;
     auto ensure_cb = [&] { EnsureTextureUpload(cb_open); };
     last_any_matched_rt_ = false;
-    tex_cache_.ResetStagingForSlot(cur_slot_);
+    tex_cache_.ResetStagingForSlot(upload_slots_[cur_slot_]);
 
     // Assign each distinct offscreen RT VA in this frame to its own slot in rt_pool_[0..kMaxRtSlots-2]
     // Slot (kMaxRtSlots - 1) is reserved as an overflow scratch RT so offscreen passes NEVER clobber swapchain!

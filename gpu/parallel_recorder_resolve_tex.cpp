@@ -26,7 +26,7 @@ void ParallelRecorder::ResolveSerialBindings(ResolveFrameState& frame) {
     auto& [passes, draws, draw_res, computes] = frame.packets;
     auto& cb_open = frame.cb_open;
     auto ensure_cb = [&] { EnsureTextureUpload(cb_open); };
-    auto flush_cb = [&] { FlushTextureUpload(cb_open); };
+    auto flush_cb = [&](bool allow_overlap = false) { FlushTextureUpload(cb_open, allow_overlap); };
     const size_t n = frame.n;
     const uint64_t cur_rt_frame = frame.cur_rt_frame;
     const bool used_parallel_tex = frame.used_parallel_tex;
@@ -1512,7 +1512,7 @@ void ParallelRecorder::ResolveSerialBindings(ResolveFrameState& frame) {
                 tws, res_max_mip, static_cast<size_t>(tex_contig), maxwell_gob,
                 {fastmem_base, translate_span, user, capture_reads_});
             if (up == nullptr && staging_full && cb_open) {
-                flush_cb();
+                flush_cb(/*allow_overlap=*/true);
                 ensure_cb();
                 up = tex_cache_.UploadFromTic(
                     upload_cb_, tex_gva, fastmem_base + tex_cpu,
@@ -1567,6 +1567,7 @@ void ParallelRecorder::ResolveSerialBindings(ResolveFrameState& frame) {
             }
         }
     }
+    WaitTextureUploadOverflow();
     const uint64_t t_tex_ser = TexProfNowNs();
     frame.stats.serial_draws = serial_draws;
     frame.stats.view_draws = view_draws;

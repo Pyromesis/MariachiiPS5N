@@ -44,8 +44,8 @@ void ParallelRecorder::BeginFrameSlot(uint32_t slot, uint32_t ubo_slot) {
     cur_slot_ = slot % kFramesInFlight;
     primary_pool_ = primary_pools_[cur_slot_];
     primary_cb_ = primary_cbs_[cur_slot_];
-    upload_pool_ = upload_pools_[cur_slot_];
-    upload_cb_ = upload_cbs_[cur_slot_];
+    upload_overflow_pending_ = false;
+    BindUploadSlot();
     has_pending_upload_cb_ = false;
     query_pool_ = query_pools_[cur_slot_];
     occ_query_pool_ = occ_query_pools_[cur_slot_];

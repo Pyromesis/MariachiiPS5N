@@ -638,7 +638,8 @@ private:
     bool PromoteMipTexture(const ResolveSurface& surface);
     bool PromoteCubeTexture(const ResolveSurface& surface);
     struct ResolveFrameState;
-    inline void FlushTextureUpload(bool& cb_open);
+    inline void WaitTextureUploadOverflow();
+    inline void FlushTextureUpload(bool& cb_open, bool allow_overlap = false);
     void PreSyncDrawResources(ResolveFrameState& frame);
     void ResolveSerialBindings(ResolveFrameState& frame);
     void RelocateDrawBindings(ResolveFrameState& frame);
