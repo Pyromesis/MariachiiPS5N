@@ -345,7 +345,9 @@ set(MARIACHII_STAGE1_SOURCES
     "${MARIACHII_ROOT}/gpu/stage1_gpfifo.cpp"
 )
 
-add_executable(mariachii-replay
+# These four programs use the same host renderer ABI and optimization level.
+# Keep standalone tests with different options and the tester ABI independent.
+set(MARIACHII_RENDERER_SOURCES
     "${MARIACHII_ROOT}/gpu/vk_context.cpp"
     "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
     "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
@@ -360,6 +362,15 @@ add_executable(mariachii-replay
     "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
     ${MARIACHII_FRAME_SOURCES}
     "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
+)
+add_library(mariachii_host_renderer OBJECT ${MARIACHII_RENDERER_SOURCES})
+target_include_directories(mariachii_host_renderer PRIVATE ${LIBPNG_INCLUDE_DIRS})
+target_compile_definitions(mariachii_host_renderer PRIVATE MARIACHII_HOST_BUILD=1)
+target_compile_options(mariachii_host_renderer PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(mariachii_host_renderer PRIVATE mariachii_host_core vulkan ${LIBPNG_LIBRARIES} SPIRV-Tools)
+
+add_executable(mariachii-replay
+    $<TARGET_OBJECTS:mariachii_host_renderer>
     "${CMAKE_CURRENT_SOURCE_DIR}/mariachii_replay.cpp"
 )
 target_include_directories(mariachii-replay PRIVATE ${LIBPNG_INCLUDE_DIRS})
@@ -437,20 +448,7 @@ add_library(mariachii_nro_runtime STATIC
     "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
-    "${MARIACHII_ROOT}/gpu/vk_context.cpp"
-    "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
-    "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
-    ${MARIACHII_STAGE1_SOURCES}
-    "${MARIACHII_ROOT}/gpu/lxtrace_stream.cpp"
-    "${MARIACHII_ROOT}/gpu/debug_server.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_init.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_rt.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_ssbo.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_cs.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
-    ${MARIACHII_FRAME_SOURCES}
-    "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
+    $<TARGET_OBJECTS:mariachii_host_renderer>
 )
 target_include_directories(mariachii_nro_runtime PUBLIC ${LIBPNG_INCLUDE_DIRS})
 target_compile_definitions(mariachii_nro_runtime PUBLIC MARIACHII_HOST_BUILD=1)
@@ -1092,20 +1090,7 @@ add_executable(mariachii-hle-compat-test
     "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
-    "${MARIACHII_ROOT}/gpu/vk_context.cpp"
-    "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
-    "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
-    ${MARIACHII_STAGE1_SOURCES}
-    "${MARIACHII_ROOT}/gpu/lxtrace_stream.cpp"
-    "${MARIACHII_ROOT}/gpu/debug_server.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_init.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_rt.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_ssbo.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_cs.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
-    ${MARIACHII_FRAME_SOURCES}
-    "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
+    $<TARGET_OBJECTS:mariachii_host_renderer>
 )
 target_include_directories(mariachii-hle-compat-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
 target_compile_definitions(mariachii-hle-compat-test PRIVATE MARIACHII_HOST_BUILD=1)
@@ -1119,7 +1104,7 @@ endif()
 add_test(NAME mariachii_hle_compat COMMAND mariachii-hle-compat-test)
 set_tests_properties(mariachii_hle_compat PROPERTIES TIMEOUT 15)
 
-add_executable(mariachii-live-state-test
+set(MARIACHII_SESSION_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/live_state_backend_test.cpp"
     "${MARIACHII_ROOT}/src/live_state_backend.cpp"
     "${MARIACHII_ROOT}/src/quick_session.cpp"
@@ -1147,20 +1132,10 @@ add_executable(mariachii-live-state-test
     "${MARIACHII_ROOT}/ui/jardin_keyboard.cpp"
     "${MARIACHII_ROOT}/kernel/ipc_hle_gpu.cpp"
     "${MARIACHII_ROOT}/kernel/vertex_preflight.cpp"
-    "${MARIACHII_ROOT}/gpu/vk_context.cpp"
-    "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
-    "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
-    ${MARIACHII_STAGE1_SOURCES}
-    "${MARIACHII_ROOT}/gpu/lxtrace_stream.cpp"
-    "${MARIACHII_ROOT}/gpu/debug_server.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_init.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_rt.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_ssbo.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_resolve_cs.cpp"
-    "${MARIACHII_ROOT}/gpu/parallel_recorder_draws.cpp"
-    ${MARIACHII_FRAME_SOURCES}
-    "${MARIACHII_ROOT}/shader/pipeline_cache.cpp"
+)
+add_executable(mariachii-live-state-test
+    ${MARIACHII_SESSION_SOURCES}
+    $<TARGET_OBJECTS:mariachii_host_renderer>
 )
 target_include_directories(mariachii-live-state-test PRIVATE "${STB_INC}" ${LIBPNG_INCLUDE_DIRS})
 target_compile_definitions(mariachii-live-state-test PRIVATE MARIACHII_HOST_BUILD=1)
@@ -1190,8 +1165,9 @@ set_tests_properties(mariachii_sol_session PROPERTIES
 
 # Optional end-to-end reports. The whole ticker, input and native UI need a
 # consistent tester ABI. Only build this second copy for the loopback sweep.
-get_target_property(sol_session_sources mariachii-live-state-test SOURCES)
-add_executable(mariachii-sol-tester-session EXCLUDE_FROM_ALL ${sol_session_sources}
+add_executable(mariachii-sol-tester-session EXCLUDE_FROM_ALL
+    ${MARIACHII_SESSION_SOURCES}
+    ${MARIACHII_RENDERER_SOURCES}
     "${CMAKE_CURRENT_SOURCE_DIR}/sol_report_flow.cpp"
     "${MARIACHII_ROOT}/src/report_capture.cpp"
     "${MARIACHII_ROOT}/platform/ps5/audio_out.cpp"
