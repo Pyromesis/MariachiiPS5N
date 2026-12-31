@@ -960,12 +960,8 @@ void Microkernel::ReleaseFastmemRangeLocked(uint64_t va, size_t size) {
 
 void Microkernel::ReleaseFastmemRange(uint64_t va, size_t size) {
     if (!tracked_unit_vas_ || va == 0 || size == 0 || va + size < va) return;
-    const uint64_t kU = memory::kUnitSize;
-    const uint64_t start_u = (va + kU - 1) & ~(kU - 1);
-    const uint64_t end_u = (va + size) & ~(kU - 1);
-    if (end_u > start_u) {
-        ipc_.OnCpuMemoryUnmap(start_u, end_u - start_u);
-    }
+    // Exact range, not whole units: a 64 KiB unit freed in 4 KiB pieces is released with the last piece.
+    ipc_.OnCpuMemoryUnmap(va, size);
     pthread_mutex_lock(&mem_mtx_);
     ReleaseFastmemRangeLocked(va, size);
     pthread_mutex_unlock(&mem_mtx_);

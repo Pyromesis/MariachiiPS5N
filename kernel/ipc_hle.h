@@ -276,6 +276,8 @@ public:
     void LogServiceCounts() const;
     double LastGpuRecordMs() const { return last_gpu_rec_ms_; }
     double LastGpuBusyMs() const { return last_gpu_busy_ms_; }
+    // Forgets every GPU mapping of the byte range before the caller releases it. No frame that could
+    // still read the range is running when this returns.
     void OnCpuMemoryUnmap(uint64_t cpu_va, uint64_t size);
     bool QuiesceGpuForStateSave(std::string* err = nullptr);
     bool CaptureIpcSnapshot(state::IpcSnapshot& out, std::string* err = nullptr);
@@ -314,6 +316,7 @@ public:
 #endif
 
 private:
+    friend struct GpuUnmapTest;
 
     bool DisplayGrantReadyLocked() const;
     void OnGuestPresent();

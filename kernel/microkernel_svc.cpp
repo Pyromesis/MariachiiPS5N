@@ -785,12 +785,8 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         }
         const bool should_release = true;
         if (should_release) {
-            const uint64_t kU = memory::kUnitSize;
-            const uint64_t start_u = (dst + kU - 1) & ~(kU - 1);
-            const uint64_t end_u = (dst + sz) & ~(kU - 1);
-            if (end_u > start_u) {
-                ipc_.OnCpuMemoryUnmap(start_u, end_u - start_u);
-            }
+            // Exact range, not whole units: a 64 KiB unit freed in 4 KiB pieces is released with the last piece.
+            ipc_.OnCpuMemoryUnmap(dst, sz);
         }
         // Keep the region removal and fastmem release under the same mem_mtx_ acquisition so no concurrent
         // svcMapMemory can reuse dst while its old PTEs/pins are still being torn down.
@@ -2060,12 +2056,8 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
         const uint64_t addr = state.x[0];
         const size_t sz = static_cast<size_t>(state.x[1]);
         if (addr != 0 && sz > 0 && addr + sz > addr && addr + sz <= memory::kFastmemSize) {
-            const uint64_t kU = memory::kUnitSize;
-            const uint64_t start_u = (addr + kU - 1) & ~(kU - 1);
-            const uint64_t end_u = (addr + sz) & ~(kU - 1);
-            if (end_u > start_u) {
-                ipc_.OnCpuMemoryUnmap(start_u, end_u - start_u);
-            }
+            // Exact range, not whole units: a 64 KiB unit freed in 4 KiB pieces is released with the last piece.
+            ipc_.OnCpuMemoryUnmap(addr, sz);
             pthread_mutex_lock(&mem_mtx_);
             const size_t before_u = lazy_phys_mapped_units_;
             const bool removed_reg = RemoveMemoryRegionsOfTypeInRangeLocked(addr, sz, 5);

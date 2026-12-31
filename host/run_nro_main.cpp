@@ -133,6 +133,7 @@ int RunKeyboardSelfTest();
 int RunLocalContentSelfTest();
 int RunGameLanguageSelfTest();
 int RunBatchCIpcSelfTest();
+int RunGpuUnmapSelfTest();
 
 int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--core-sched-self-test") == 0) {
@@ -152,6 +153,9 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::strcmp(argv[1], "--batch-c-ipc-self-test") == 0) {
         return RunBatchCIpcSelfTest();
+    }
+    if (argc >= 2 && std::strcmp(argv[1], "--gpu-unmap-self-test") == 0) {
+        return RunGpuUnmapSelfTest();
     }
     if (argc < 2) {
         std::fprintf(stderr,

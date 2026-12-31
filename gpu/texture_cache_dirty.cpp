@@ -236,8 +236,9 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
             uint8_t* res;
             uint64_t* hashes;
             std::atomic<uint32_t>* next_v;
+            uint64_t tlb_epoch;
         } vctx{this, verify_list_.data(), n_verify, fastmem_base, translate_span_ts, trans_user,
-               verify_res_.data(), verify_hashes_.data(), &next_v};
+               verify_res_.data(), verify_hashes_.data(), &next_v, tlb_epoch};
         parallel_for(
             n_verify,
             [](uint32_t /*begin*/, uint32_t /*end*/, uint32_t wid, void* u) {
@@ -255,7 +256,9 @@ bool TextureCache::MarkCpuDirtyEntries(uint64_t tlb_epoch,
                     const size_t total = e.hash_bytes;
                     StreamHash64 sh{};
                     bool any_mapped = false;
-                    if (e.cached_contig >= total &&
+                    // Entries that were already pending skipped the scan above, so their cached address can
+                    // predate an unmap or remap. Reading it then faults or hashes someone else's memory.
+                    if (c->tlb_epoch != 0ull && e.cached_tlb_epoch == c->tlb_epoch && e.cached_contig >= total &&
                         e.cached_cpu_va >= 0x100000ull && e.cached_cpu_va < 0x4000000000ull) {
                         sh.Update(c->fastmem + e.cached_cpu_va, total);
                         any_mapped = true;

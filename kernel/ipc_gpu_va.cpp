@@ -645,6 +645,9 @@ void IpcHle::OnCpuMemoryUnmap(uint64_t cpu_va, uint64_t size) {
         gpu_tlb_epoch_.fetch_add(1, std::memory_order_release);
     }
     pthread_mutex_unlock(&ipc_mtx_);
+    // Another guest thread may have started a frame between the drain and the tombstones; it can hold
+    // old translations, so wait for it before the caller releases the memory.
+    if (!tombs.empty()) DrainGpuThread();
 }
 
 uint64_t IpcHle::TranslateGpuVaMapped(uint64_t gpu_va) const {
