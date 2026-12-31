@@ -354,6 +354,13 @@ set(MARIACHII_RENDERER_SOURCES
     "${MARIACHII_ROOT}/gpu/vk_context.cpp"
     "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
     "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_history.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_astc.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_upload.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_sparse.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_volume.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_dirty.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_sampler.cpp"
     ${MARIACHII_STAGE1_SOURCES}
     "${MARIACHII_ROOT}/gpu/lxtrace_stream.cpp"
     "${MARIACHII_ROOT}/gpu/debug_server.cpp"
@@ -416,6 +423,13 @@ add_executable(mariachii-sparse-volume-test
     "${MARIACHII_ROOT}/gpu/vk_context.cpp"
     "${MARIACHII_ROOT}/gpu/ubo_ring.cpp"
     "${MARIACHII_ROOT}/gpu/texture_cache.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_history.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_astc.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_upload.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_sparse.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_volume.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_dirty.cpp"
+    "${MARIACHII_ROOT}/gpu/texture_cache_sampler.cpp"
 )
 target_compile_definitions(mariachii-sparse-volume-test PRIVATE MARIACHII_HOST_BUILD=1)
 target_compile_options(mariachii-sparse-volume-test PRIVATE -O2 -Wall -Wextra -Werror -Wno-unused-parameter)

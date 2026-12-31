@@ -171,6 +171,13 @@ add_executable(mariachii-ps5
     gpu/mme64_jit.cpp
     gpu/tegra_swizzle.cpp
     gpu/texture_cache.cpp
+    gpu/texture_cache_history.cpp
+    gpu/texture_cache_astc.cpp
+    gpu/texture_cache_upload.cpp
+    gpu/texture_cache_sparse.cpp
+    gpu/texture_cache_volume.cpp
+    gpu/texture_cache_dirty.cpp
+    gpu/texture_cache_sampler.cpp
     gpu/texture_codec.cpp
     gpu/nvn2_hle.cpp
     gpu/parallel_recorder_init.cpp
