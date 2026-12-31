@@ -4,6 +4,8 @@
 #pragma once
 
 #include "gpu/parallel_recorder_resolve_internal.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_surfaces_inl.h"
 #include "platform/ps5/log.h"
 
 namespace mariachii::gpu {

@@ -4,6 +4,7 @@
 #include "gpu/parallel_recorder_resolve_internal.h"
 #include "gpu/parallel_recorder_compute_state.h"
 #include "gpu/parallel_recorder_upload.h"
+#include "gpu/recorder_buffers_inl.h"
 #include "shader/descriptor_plan.h"
 #include "gpu/attachment_plan.h"
 #include "gpu/depth_reservation.h"

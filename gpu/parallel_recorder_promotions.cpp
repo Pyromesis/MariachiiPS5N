@@ -3,6 +3,7 @@
 
 #include "gpu/parallel_recorder_resolve_state.h"
 #include "gpu/parallel_recorder_resolve_internal.h"
+#include "gpu/recorder_surfaces_inl.h"
 #include "gpu/attachment_plan.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_loader.h"

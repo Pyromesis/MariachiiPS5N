@@ -4,6 +4,7 @@
 #include "kernel/frame_timeline.h"
 #include "gpu/attachment_plan.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/recorder_surfaces_inl.h"
 #include "shader/descriptor_plan.h"
 #include "gpu/constant_plan.h"
 #include "platform/hot_config.h"

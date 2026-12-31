@@ -358,6 +358,7 @@ set(MARIACHII_RENDERER_SOURCES
     "${MARIACHII_ROOT}/gpu/lxtrace_stream.cpp"
     "${MARIACHII_ROOT}/gpu/debug_server.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_init.cpp"
+    "${MARIACHII_ROOT}/gpu/parallel_recorder_invalidation.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_present.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_pipeline_compile.cpp"
     "${MARIACHII_ROOT}/gpu/parallel_recorder_bindless.cpp"

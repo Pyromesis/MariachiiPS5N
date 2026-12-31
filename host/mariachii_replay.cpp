@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include "gpu/parallel_recorder.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/recorder_surfaces_inl.h"
 #include "gpu/stage1_front.h"
 #include "gpu/tegra_swizzle.h"
 #include "gpu/test_shaders.h"

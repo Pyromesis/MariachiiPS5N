@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/parallel_recorder_frame_record.h"
+#include "gpu/recorder_surfaces_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "gpu/attachment.hpp"
 #include "gpu/mframe.h"
 #include "platform/ps5/log.h"

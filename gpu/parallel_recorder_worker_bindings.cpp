@@ -3,6 +3,9 @@
 
 #include "gpu/attachment_plan.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_surfaces_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "shader/descriptor_plan.h"
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"

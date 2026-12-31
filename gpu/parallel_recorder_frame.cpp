@@ -10,6 +10,8 @@
 #include "gpu/mesh_budget.h"
 #endif
 #include "gpu/parallel_recorder_frame_record.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "gpu/large_pass_split.h"
 #include "gpu/tegra_swizzle.h"
 #include "platform/hot_config.h"

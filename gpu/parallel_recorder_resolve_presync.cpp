@@ -3,6 +3,8 @@
 
 #include "gpu/parallel_recorder_resolve_internal.h"
 #include "gpu/parallel_recorder_resolve_state.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_surfaces_inl.h"
 #include "shader/descriptor_plan.h"
 #include "gpu/geometry_plan.h"
 #include "kernel/deadline_sched.h"

@@ -8,6 +8,8 @@
 #include "platform/hot_config.h"
 #include "platform/hot_loader.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "gpu/geometry_plan.h"
 #include "platform/sigaltstack_guard.h"
 #include "gpu/compile_order.h"

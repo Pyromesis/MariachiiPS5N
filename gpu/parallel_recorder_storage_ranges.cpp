@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "gpu/tegra_swizzle.h"
 #include "gpu/mframe.h"
 #include "gpu/binding_source.h"

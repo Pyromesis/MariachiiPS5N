@@ -3,6 +3,8 @@
 
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/parallel_recorder_rt_internal.h"
+#include "gpu/recorder_surfaces_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "gpu/attachment.hpp"
 #include "gpu/attachment_plan.h"
 #include "gpu/depth_reservation.h"

@@ -39,6 +39,8 @@
 #include "gpu/pending_views.h"
 #include "gpu/parallel_recorder_internal.h"
 #include "gpu/parallel_recorder_resolve_internal.h"
+#include "gpu/recorder_buffers_inl.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "video/nx2_vdec.h"
 #include "gpu/sync_classifier.h"
 #include "gpu/tegra_regs.h"

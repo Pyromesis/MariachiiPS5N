@@ -5,6 +5,7 @@
 #include "kernel/cpu_trace.h"
 #include "kernel/deadline_sched.h"
 #include "gpu/parallel_recorder_internal.h"
+#include "gpu/recorder_jobs_inl.h"
 #include "platform/sigaltstack_guard.h"
 #include "gpu/constant_plan.h"
 #include "platform/hot_config.h"

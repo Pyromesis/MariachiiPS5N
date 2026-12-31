@@ -174,6 +174,7 @@ add_executable(mariachii-ps5
     gpu/texture_codec.cpp
     gpu/nvn2_hle.cpp
     gpu/parallel_recorder_init.cpp
+    gpu/parallel_recorder_invalidation.cpp
     gpu/parallel_recorder_present.cpp
     gpu/parallel_recorder_pipeline_compile.cpp
     gpu/parallel_recorder_bindless.cpp
