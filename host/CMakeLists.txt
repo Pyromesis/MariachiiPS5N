@@ -391,6 +391,7 @@ target_compile_options(mariachii_host_renderer PRIVATE -O2 -Wall -Wextra -Wno-un
 target_link_libraries(mariachii_host_renderer PRIVATE mariachii_host_core vulkan ${LIBPNG_LIBRARIES} SPIRV-Tools)
 
 add_executable(mariachii-replay
+    recorder_test_support.cpp
     $<TARGET_OBJECTS:mariachii_host_renderer>
     "${CMAKE_CURRENT_SOURCE_DIR}/mariachii_replay.cpp"
 )
