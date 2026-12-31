@@ -127,6 +127,7 @@ add_executable(mariachii-ps5
     memory/guest_memory.cpp
     memory/guest_memory_fault.cpp
     memory/guest_memory_residency.cpp
+    memory/guest_memory_swap.cpp
     memory/page_codec.cpp
     cpu/jit_memory.cpp
     cpu/x64_emitter.cpp
