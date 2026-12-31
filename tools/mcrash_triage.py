@@ -97,6 +97,16 @@ CODE_WIN_KINDS = {
     3: "BLK_PC",
     4: "BT_CALLER_0",
     5: "BT_CALLER_1",
+    6: "BT_CALLER_2",
+    7: "BT_CALLER_3",
+    8: "BT_CALLER_4",
+    9: "BT_CALLER_5",
+    10: "BT_CALLER_6",
+    11: "BT_CALLER_7",
+    12: "BT_CALLER_8",
+    13: "BT_CALLER_9",
+    14: "BT_CALLER_10",
+    15: "BT_CALLER_11",
 }
 
 HORIZON_SVCS = {

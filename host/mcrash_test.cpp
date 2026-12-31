@@ -532,6 +532,77 @@ int EmitAndVerifyHostSignal(const char* out_path, bool keep_file) {
     return 0;
 }
 
+int EmitAndVerifyDeepAbortCallers(const char* out_path) {
+    constexpr size_t kArenaSize = 0x08300000u;
+    uint8_t* arena = static_cast<uint8_t*>(
+        ::mmap(nullptr, kArenaSize, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    CHECK(arena != MAP_FAILED);
+    auto map_rw = [&](uint64_t va, size_t len) -> bool {
+        return ::mprotect(arena + va, len, PROT_READ | PROT_WRITE) == 0;
+    };
+    constexpr uint64_t kSdkBase = 0x08100000ull;
+    constexpr uint64_t kStackBase = 0x08200000ull;
+    CHECK(map_rw(kSdkBase, 0x10000u));
+    CHECK(map_rw(kStackBase, 0x4000u));
+
+    const uint32_t nop = 0xD503201Fu;
+    for (uint64_t off = 0; off < 0x10000u; off += 4u) {
+        std::memcpy(arena + kSdkBase + off, &nop, 4u);
+    }
+
+    // Build a 6-frame chain where depth 1..3 are clustered abort thunks (+0x200, +0x220, +0x240)
+    // and depth 4..5 are distant real callers (+0x3000, +0x5000). Deduplication must keep the
+    // clustered thunks in one BT_CALLER_0 window and still capture both distant callers.
+    const uint64_t lrs[6] = {
+        kSdkBase + 0x100ull,
+        kSdkBase + 0x200ull,
+        kSdkBase + 0x220ull,
+        kSdkBase + 0x240ull,
+        kSdkBase + 0x3000ull,
+        kSdkBase + 0x5000ull,
+    };
+    const uint64_t sp_va = kStackBase + 0x200ull;
+    for (int i = 0; i < 6; ++i) {
+        const uint64_t fp = sp_va + static_cast<uint64_t>(i) * 0x40ull;
+        const uint64_t next_fp = (i + 1 < 6) ? (sp_va + static_cast<uint64_t>(i + 1) * 0x40ull) : 0ull;
+        std::memcpy(arena + fp, &next_fp, 8u);
+        std::memcpy(arena + fp + 8u, &lrs[i], 8u);
+    }
+
+    SetOutputPath(out_path);
+    BeginSession(0x0100ABCD00004000ull, arena, kArenaSize, "Host-deep-bt");
+    RegisterModule("sdk", kSdkBase, 0x10000u, 0u, 0x10000u, 0u, 0u);
+    mariachii::cpu::CpuState st{};
+    st.core_id = 0u;
+    st.fastmem_base = arena;
+    st.pc = kSdkBase + 0x080ull;
+    st.sp = sp_va;
+    st.x[29] = sp_va;
+    st.x[30] = lrs[0];
+    CHECK(CaptureCpuFault(FaultKind::FatalSvcBreak, st, 0x30001u) > sizeof(McrashFileHeader));
+
+    ParsedBundle pb{};
+    CHECK(ReadAndParse(out_path, pb));
+    bool saw_thunk0 = false, saw_thunk_dup = false, saw_caller4 = false, saw_caller5 = false;
+    for (const auto& w : pb.code_wins) {
+        if (w.kind >= 4u) {
+            if (w.focus_va == lrs[1]) saw_thunk0 = true;
+            if (w.focus_va == lrs[2] || w.focus_va == lrs[3]) saw_thunk_dup = true;
+            if (w.focus_va == lrs[4]) saw_caller4 = true;
+            if (w.focus_va == lrs[5]) saw_caller5 = true;
+        }
+    }
+    CHECK(saw_thunk0);
+    CHECK(!saw_thunk_dup);
+    CHECK(saw_caller4);
+    CHECK(saw_caller5);
+
+    std::filesystem::remove(out_path);
+    EndSession();
+    ::munmap(arena, kArenaSize);
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -548,8 +619,12 @@ int main(int argc, char** argv) {
     char host_path[128]{};
     std::snprintf(host_path, sizeof(host_path), "/tmp/mariachii_mcrash_host_%d.mcrash", static_cast<int>(::getpid()));
     rc = EmitAndVerifyHostSignal(host_path, false);
+    if (rc != 0) return rc;
+    char deep_path[128]{};
+    std::snprintf(deep_path, sizeof(deep_path), "/tmp/mariachii_mcrash_deep_%d.mcrash", static_cast<int>(::getpid()));
+    rc = EmitAndVerifyDeepAbortCallers(deep_path);
     if (rc == 0) {
-        std::printf("mcrash_test: PASS (256-SVC wraparound, 64-notable sticky IPC, 64-PC ring, signal-safe pinned regs + HOST/HBT6)\n");
+        std::printf("mcrash_test: PASS (256-SVC wraparound, 64-notable sticky IPC, 64-PC ring, deep BT caller windows, signal-safe pinned regs + HOST/HBT6)\n");
     }
     return rc;
 }

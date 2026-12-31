@@ -584,9 +584,10 @@ size_t BuildAndFlushBundle(const McrashFileHeader& base_hdr, const McrashRegs& r
         ++section_count;
     }
 
-    // 3. CODE (PC, BlkPc if different, LR, Callee if LR-4 is BL, plus BT callers on FatalSvcBreak)
+    // 3. CODE (PC, BlkPc if different, LR, Callee if LR-4 is BL, plus BT callers on FatalSvcBreak/UnmappedGva)
     {
-        McrashCodeWindow wins[6]{};
+        constexpr uint32_t kMaxCodeWins = 16u;
+        McrashCodeWindow wins[kMaxCodeWins]{};
         uint32_t wc = 0u;
         FillCodeWindow(wins[wc], 0u, fbase, fsize, regs.pc, 64ull);
         if (wins[wc].valid_mask != 0ull) ++wc;
@@ -621,7 +622,7 @@ size_t BuildAndFlushBundle(const McrashFileHeader& base_hdr, const McrashRegs& r
              hdr.fault_kind == static_cast<uint32_t>(FaultKind::UnmappedGva)) && fbase != nullptr) {
             uint64_t fp = regs.x[29];
             uint32_t added = 0u;
-            for (uint32_t depth = 0u; depth < 8u && added < 2u && wc < 6u; ++depth) {
+            for (uint32_t depth = 0u; depth < 20u && added < 12u && wc < kMaxCodeWins; ++depth) {
                 if (fp < 0x100000ull || fp >= fsize - 16ull || (fp & 7ull) != 0ull) break;
                 if (!CanReadGuestRange(fbase, fsize, fp, 16u)) break;
                 uint64_t pair[2]{};
@@ -630,11 +631,17 @@ size_t BuildAndFlushBundle(const McrashFileHeader& base_hdr, const McrashRegs& r
                 const uint64_t ret_lr = pair[1] & 0x000000FFFFFFFFFFull;
                 if (depth >= 1u && ret_lr >= 0x08000000ull && ret_lr < 0x100000000ull &&
                     (ret_lr & 3ull) == 0ull && ret_lr != regs.pc && ret_lr != lr) {
-                    bool dup = false;
+                    bool covered = false;
                     for (uint32_t k = 0u; k < wc; ++k) {
-                        if (wins[k].focus_va == ret_lr) { dup = true; break; }
+                        const uint64_t w_end = wins[k].base_va + static_cast<uint64_t>(wins[k].word_count) * 4ull;
+                        if (wins[k].focus_va == ret_lr ||
+                            (wins[k].kind >= 4u && ret_lr >= wins[k].base_va + 16ull &&
+                             w_end >= 16ull && ret_lr + 16ull <= w_end)) {
+                            covered = true;
+                            break;
+                        }
                     }
-                    if (!dup) {
+                    if (!covered) {
                         FillCodeWindow(wins[wc], 4u + added, fbase, fsize, ret_lr, 160ull);
                         if (wins[wc].valid_mask != 0ull) { ++wc; ++added; }
                     }
