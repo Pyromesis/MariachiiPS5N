@@ -177,6 +177,7 @@ add_executable(mariachii-ps5
     loader/zbic_decompress.cpp
     loader/npdm.cpp
     loader/nup_archive.cpp
+    loader/nup_archive_stream.cpp
     loader/zstd_seek.cpp
     loader/multi_nso_loader.cpp
     loader/pfs0_romfs.cpp

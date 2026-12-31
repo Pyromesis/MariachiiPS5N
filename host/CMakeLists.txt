@@ -113,6 +113,7 @@ add_library(mariachii_host_core STATIC
     "${MARIACHII_ROOT}/loader/zbic_decompress.cpp"
     "${MARIACHII_ROOT}/loader/pfs0_romfs.cpp"
     "${MARIACHII_ROOT}/loader/nup_archive.cpp"
+    "${MARIACHII_ROOT}/loader/nup_archive_stream.cpp"
     "${MARIACHII_ROOT}/loader/zstd_seek.cpp"
     "${MARIACHII_ROOT}/loader/virtual_romfs.cpp"
     "${MARIACHII_ROOT}/loader/system_archive.cpp"
