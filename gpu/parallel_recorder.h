@@ -1817,6 +1817,10 @@ private:
     bool PromoteArrayTexture(const ResolveSurface& surface);
     bool PromoteMipTexture(const ResolveSurface& surface);
     bool PromoteCubeTexture(const ResolveSurface& surface);
+    struct ResolveFrameState;
+    inline void FlushTextureUpload(bool& cb_open);
+    void PreSyncDrawResources(ResolveFrameState& frame);
+    void ResolveSerialBindings(ResolveFrameState& frame);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);
