@@ -1822,7 +1822,7 @@ uint32_t TextureCache::PurgeForSceneTransition() {
     return evicted;
 }
 
-bool TextureCache::Init(VkContext* ctx, size_t staging_bytes) {
+bool TextureCache::Init(VkContext* ctx, size_t staging_bytes, VkPipelineCache pipeline_cache) {
     ctx_ = ctx;
     entries_.clear();
     entries_.reserve(kMaxTextures);
@@ -1867,7 +1867,7 @@ bool TextureCache::Init(VkContext* ctx, size_t staging_bytes) {
         return false;
     }
     staging_.SetQuietFull(true);
-    if (InitGpuAstc()) {
+    if (InitGpuAstc(pipeline_cache)) {
         platform::Log("tex_cache: GPU compute ASTC decoder + BC3 encoder ready (%ux%u batched atlas, %uMiB DEVICE_LOCAL BC3, stride=%zu)",
                       kAstcAtlasW, kAstcAtlasH, kBc3ScratchBytes >> 20, astc_dset_stride_);
     } else {

@@ -12,7 +12,7 @@
 
 namespace mariachii::gpu {
 
-bool TextureCache::InitGpuAstc() {
+bool TextureCache::InitGpuAstc(VkPipelineCache pipeline_cache) {
     if (!ctx_ || !ctx_->device || !ctx_->CreateComputePipelines || !ctx_->CmdDispatch ||
         !ctx_->CmdPushConstants || !ctx_->CmdBindDescriptorBuffersEXT ||
         !ctx_->CmdSetDescriptorBufferOffsetsEXT || !ctx_->GetDescriptorEXT ||
@@ -69,7 +69,7 @@ bool TextureCache::InitGpuAstc() {
         cpci.stage.module = sm;
         cpci.stage.pName = "main";
         cpci.layout = astc_pl_;
-        const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &astc_pipe_);
+        const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, pipeline_cache, 1, &cpci, nullptr, &astc_pipe_);
         ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
         if (vr != VK_SUCCESS || astc_pipe_ == VK_NULL_HANDLE) {
             ShutdownGpuAstc(); return false;
@@ -114,7 +114,7 @@ bool TextureCache::InitGpuAstc() {
         cpci.stage.module = sm;
         cpci.stage.pName = "main";
         cpci.layout = bc3_pl_;
-        const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, VK_NULL_HANDLE, 1, &cpci, nullptr, &bc3_pipe_);
+        const VkResult vr = ctx_->CreateComputePipelines(ctx_->device, pipeline_cache, 1, &cpci, nullptr, &bc3_pipe_);
         ctx_->DestroyShaderModule(ctx_->device, sm, nullptr);
         if (vr != VK_SUCCESS || bc3_pipe_ == VK_NULL_HANDLE) {
             ShutdownGpuAstc(); return false;

@@ -1291,3 +1291,9 @@ set_tests_properties(mariachii_sol_video PROPERTIES TIMEOUT 40 SKIP_RETURN_CODE 
 # The validation layer can report an invalid operation even when Vulkan returns success.
 get_property(host_tests DIRECTORY PROPERTY TESTS)
 set_property(TEST ${host_tests} APPEND PROPERTY FAIL_REGULAR_EXPRESSION "Validation Error:|Validation Warning:|VUID-")
+
+# The kernel workload exercises both HLE paths at the default logging level.
+if(TEST mariachii_nro_kernel_jit_torture)
+    set_property(TEST mariachii_nro_kernel_jit_torture APPEND PROPERTY FAIL_REGULAR_EXPRESSION
+        [[ipc: \[CMIF|kernel\[core [0-9]+\]: SVC ]])
+endif()

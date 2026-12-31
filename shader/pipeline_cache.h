@@ -116,6 +116,7 @@ public:
     }
     void AdvanceRetireEpoch(uint64_t completed_epoch);
     void Shutdown();
+    VkPipelineCache DriverCache() const { return vk_pipe_cache_; }
 
     const CompiledPipeline* GetOrCompile(const Sm86Insn* vs_sass, size_t vs_count,
                                          const Sm86Insn* fs_sass, size_t fs_count);

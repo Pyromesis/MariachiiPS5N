@@ -594,7 +594,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
     };
 #endif
     const uint64_t n = core_stats_[state.core_id & 7u].svc_total.fetch_add(1, std::memory_order_relaxed);
-    if (state.core_id != 0 && n < 256) {
+    if (state.core_id != 0 && n < 256 && HOT_PARAM(hle_log_level) >= hot::kHleTraceLevel) {
         platform::Log("kernel[core %u]: SVC 0x%02x at pc=0x%llx | x0=0x%llx x1=0x%llx x2=0x%llx x3=0x%llx",
                       state.core_id, state.svc_num, static_cast<unsigned long long>(state.pc),
                       static_cast<unsigned long long>(state.x[0]), static_cast<unsigned long long>(state.x[1]),
