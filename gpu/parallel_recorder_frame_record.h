@@ -140,4 +140,82 @@ inline void ParallelRecorder::InitializeFrameRt(RtSlot& rt, bool opaque) {
     rt.layout = clear.newLayout;
 }
 
+// The lookup is also used by the final pixel probe after pass recording.
+struct ParallelRecorder::FramePassState {
+    struct RtIndex {
+        ParallelRecorder& recorder;
+        bool allow_rt_pool;
+        bool swap_in_rt_pool;
+        const int16_t (&rt_ht_head)[512];
+        const int16_t (&rt_ht_next)[kMaxRtSlots];
+
+        int Find(uint64_t rva, uint32_t w, uint32_t h, VkFormat want_fmt = VK_FORMAT_UNDEFINED,
+                 bool prefer_largest = false, uint8_t want_samples = 1u) const {
+            if (!allow_rt_pool || (!swap_in_rt_pool && rva == recorder.swapchain_rt_va_)) return -1;
+            if (rva == 0) return static_cast<int>(kMaxRtSlots - 1u);
+            const uint8_t eff_samples = (want_samples == 2u || want_samples == 4u || want_samples == 8u) ? want_samples : 1u;
+            uint32_t nw = w == 0u ? kRtWidth : (w > kMaxRtDimW ? kMaxRtDimW : w);
+            uint32_t nh = h == 0u ? kRtHeight : (h > kMaxRtDimH ? kMaxRtDimH : h);
+            int size_fallback = -1;
+            int fallback = -1;
+            bool best_rendered = false;
+            bool best_covers = false;
+            bool best_active = false;
+            uint64_t best_render_frame = 0;
+            uint64_t best_area = 0;
+            const bool check_covers = (prefer_largest && w >= 16u && h >= 16u);
+            const uint32_t b = static_cast<uint32_t>(((rva >> 12) ^ (rva >> 21)) & 511u);
+            for (int16_t hs = rt_ht_head[b]; hs >= 0; hs = rt_ht_next[hs]) {
+                const uint32_t s = static_cast<uint32_t>(hs);
+                if (recorder.rt_pool_[s].rt_va == rva) {
+                    const bool fmt_ok = RtVkFmtCompatible(recorder.rt_pool_[s].vk_fmt, recorder.rt_pool_[s].is_srgb, want_fmt);
+                    const bool samp_ok = (recorder.rt_pool_[s].samples == eff_samples);
+                    if (!prefer_largest && recorder.rt_pool_[s].width == nw && recorder.rt_pool_[s].height == nh && samp_ok) {
+                        if (fmt_ok) return static_cast<int>(s);
+                        if (size_fallback < 0) size_fallback = static_cast<int>(s);
+                    }
+                    const bool is_rendered = recorder.rt_pool_[s].ever_rendered &&
+                                             recorder.rt_pool_[s].layout != VK_IMAGE_LAYOUT_UNDEFINED;
+                    const bool covers_want = check_covers && (recorder.rt_pool_[s].width >= nw && recorder.rt_pool_[s].height >= nh);
+                    const bool is_active = recorder.rt_pool_[s].used_this_frame;
+                    const uint64_t rframe = recorder.rt_pool_[s].last_render_frame;
+                    const uint64_t area = static_cast<uint64_t>(recorder.rt_pool_[s].width) * recorder.rt_pool_[s].height;
+                    const bool better_largest =
+                        (is_rendered != best_rendered)
+                            ? is_rendered
+                            : ((covers_want != best_covers)
+                                   ? covers_want
+                                   : ((is_active != best_active)
+                                          ? is_active
+                                          : ((rframe != best_render_frame) ? (rframe > best_render_frame) : (area > best_area))));
+                    if (fallback < 0 || (prefer_largest && better_largest)) {
+                        fallback = static_cast<int>(s);
+                        best_rendered = is_rendered;
+                        best_covers = covers_want;
+                        best_active = is_active;
+                        best_render_frame = rframe;
+                        best_area = area;
+                    }
+                }
+            }
+            if (size_fallback >= 0) return size_fallback;
+            return (fallback >= 0) ? fallback : static_cast<int>(kMaxRtSlots - 1u);
+        }
+    };
+
+    const RtIndex& index;
+    uint32_t num_passes;
+    const int& s_dump_flag;
+    bool is_bruneton_frame;
+    bool any_mesh_frame;
+    uint32_t rec_bg_workers;
+    bool& w0_pool_ok;
+    uint32_t& w0_local_cb;
+    const DrawResources* w0_res_base;
+    VkImageView target_view;
+    std::vector<PassPixelProbe>& pass_probes;
+    size_t kProbeBufBase;
+    bool do_pass_probes;
+};
+
 } // namespace mariachii::gpu

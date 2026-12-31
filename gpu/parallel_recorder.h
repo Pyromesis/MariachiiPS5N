@@ -1853,6 +1853,8 @@ private:
                          uint32_t w, uint32_t h, uint32_t d,
                          uint32_t mip, uint32_t layer, uint32_t total_mips, uint32_t total_layers,
                          bool is_3d, int32_t pool_slot = -1);
+    struct FramePassState;
+    void RecordGraphicsPasses(FrameRecordState& frame, const FramePassState& graphics);
     void FlushPendingUpload();
     void RestoreUnsubmittedLayouts(const struct FrameLayoutSnapshot& snap);
     FrameTimings FinalizeAndSubmitFrame(struct FrameSubmitState& st);
