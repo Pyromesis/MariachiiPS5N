@@ -1,9 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 // SPDX-License-Identifier: GPL-3.0-only
+// TQ1 colour fit (2026-12-29) — Principal-axis covariance, 2/3-point low-contrast candidate, and iterative
+// least-squares endpoint refinement (adapted from Longshot Oberon, GPL-3.0-or-later).
 
 #version 450
 
-// Convert the decoded atlas to BC3. One lane owns a 4x4 tile. Coordinates
+// Convert the decoded atlas to BC1/BC3. One lane owns a 4x4 tile. Coordinates
 // at the right and bottom edges replicate the last *valid* texel in the mip.
 layout(local_size_x=8, local_size_y=8) in;
 layout(rgba8, set=0, binding=0) uniform readonly image2D atlas;
@@ -18,80 +20,250 @@ layout(push_constant) uniform Encode {
     uint tiles;
 } job;
 
-uint pack565(ivec3 color) {
-    uvec3 q = (uvec3(color) * uvec3(31,63,31) + 127u) / 255u;
-    return (q.x << 11) | (q.y << 5) | q.z;
+vec3 px[16];
+
+vec3 Steps(vec3 e) {
+    return floor(clamp(e, 0.0, 255.0) * vec3(31.0, 63.0, 31.0) / 255.0 + 0.5);
 }
 
-ivec3 unpack565(uint bits) {
-    ivec3 q = ivec3(bits >> 11, (bits >> 5) & 63u, bits & 31u);
-    return (q << ivec3(3,2,3)) | (q >> ivec3(2,4,2));
+vec3 Widen(vec3 s) {
+    return s * vec3(8.0, 4.0, 8.0) + floor(s * vec3(0.25, 1.0 / 16.0, 0.25));
 }
 
-int inner(ivec3 a, ivec3 b) {
-    ivec3 products = a*b;
-    return products.x + products.y + products.z;
+struct Fit {
+    vec3 s0;
+    vec3 s1;
+    uint places;
+    float error;
+};
+
+Fit Place(vec3 s0, vec3 s1) {
+    Fit f;
+    f.s0 = s0;
+    f.s1 = s1;
+    f.places = 0u;
+    f.error = 0.0;
+    const vec3 a = Widen(s0);
+    const vec3 d = Widen(s1) - a;
+    const float l = dot(d, d);
+    const vec3 along = d * (l > 0.0 ? 3.0 / l : 0.0);
+    const vec3 third = d / 3.0;
+    for (int i = 0; i < 16; ++i) {
+        const vec3 r = px[i] - a;
+        const float k = clamp(floor(dot(r, along) + 0.5), 0.0, 3.0);
+        const vec3 e = r - third * k;
+        f.error += dot(e, e);
+        f.places |= uint(k) << (2 * i);
+    }
+    return f;
+}
+
+uvec2 EncodeColor4() {
+    vec3 mean = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
+        mean += px[i];
+    }
+    mean /= 16.0;
+
+    // Principal axis of the block's RGB covariance via 4 power-iteration steps.
+    vec3 diagonal = vec3(0.0);
+    vec3 other = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
+        const vec3 d = px[i] - mean;
+        diagonal += d * d;
+        other += d * d.gbr;
+    }
+    const vec3 r0 = vec3(diagonal.r, other.r, other.b);
+    const vec3 r1 = vec3(other.r, diagonal.g, other.g);
+    const vec3 r2 = vec3(other.b, other.g, diagonal.b);
+    vec3 axis = diagonal.g >= diagonal.r && diagonal.g >= diagonal.b ? r1 :
+                diagonal.r >= diagonal.b ? r0 : r2;
+    for (int i = 0; i < 4; ++i) {
+        const vec3 n = vec3(dot(r0, axis), dot(r1, axis), dot(r2, axis));
+        const float m = max(abs(n.r), max(abs(n.g), abs(n.b)));
+        if (m > 1e-6) axis = n / m;
+    }
+
+    // Low-contrast candidate whose 2/3 interpolation point best matches the mean.
+    Fit best;
+    {
+        const vec3 top = vec3(31.0, 63.0, 31.0);
+        const vec3 at = mean * top / 255.0;
+        const vec3 below = floor(at);
+        const vec3 third = floor((at - below) * 3.0 + 0.5);
+        const vec3 s0 = min(below + vec3(greaterThanEqual(third, vec3(2.0))), top);
+        const vec3 s1 = min(below + vec3(equal(third, vec3(1.0))) + vec3(equal(third, vec3(3.0))), top);
+        best = Place(s0, s1);
+    }
+
+    const float l = dot(axis, axis);
+    if (l > 1e-9) {
+        float t0 = 1e30;
+        float t1 = -1e30;
+        for (int i = 0; i < 16; ++i) {
+            const float t = dot(px[i] - mean, axis) / l;
+            t0 = min(t0, t);
+            t1 = max(t1, t);
+        }
+        Fit now = Place(Steps(mean + axis * t1), Steps(mean + axis * t0));
+        for (int r = 0; r < 3; ++r) {
+            const bool closer = now.error < best.error;
+            if (closer) best = now;
+            if (r > 0 && !closer) break;
+            float aa = 0.0;
+            float ab = 0.0;
+            float bb = 0.0;
+            vec3 ax = vec3(0.0);
+            vec3 bx = vec3(0.0);
+            for (int i = 0; i < 16; ++i) {
+                const float b = float((now.places >> (2 * i)) & 3u) / 3.0;
+                const float a = 1.0 - b;
+                aa += a * a;
+                ab += a * b;
+                bb += b * b;
+                ax += a * px[i];
+                bx += b * px[i];
+            }
+            const float det = aa * bb - ab * ab;
+            if (abs(det) < 1e-4) break;
+            now = Place(Steps((bb * ax - ab * bx) / det), Steps((aa * bx - ab * ax) / det));
+        }
+        if (now.error < best.error) best = now;
+    }
+
+    const uvec3 u0 = uvec3(best.s0);
+    const uvec3 u1 = uvec3(best.s1);
+    uint q0 = (u0.r << 11) | (u0.g << 5) | u0.b;
+    uint q1 = (u1.r << 11) | (u1.g << 5) | u1.b;
+    if (q0 == q1) {
+        return uvec2(q0 | (q1 << 16), 0u);
+    }
+    uint p = best.places;
+    if (q0 < q1) {
+        const uint tmp = q0;
+        q0 = q1;
+        q1 = tmp;
+        p = ~p;
+    }
+    const uint lo = p & 0x55555555u;
+    const uint hi = (p >> 1) & 0x55555555u;
+    return uvec2(q0 | (q1 << 16), ((lo ^ hi) << 1) | hi);
+}
+
+uvec2 EncodePunchThrough(in uint alphas[16]) {
+    vec3 lo = vec3(255.0);
+    vec3 hi = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
+        if (alphas[i] < 128u) continue;
+        lo = min(lo, px[i]);
+        hi = max(hi, px[i]);
+    }
+    if (lo.r > hi.r) {
+        return uvec2(0u, 0xFFFFFFFFu);
+    }
+    const vec3 inset = (hi - lo) * (1.0 / 16.0);
+    lo = clamp(lo + inset, 0.0, 255.0);
+    hi = clamp(hi - inset, 0.0, 255.0);
+    const vec3 center = (lo + hi) * 0.5;
+    const vec3 extent = hi - lo;
+    const int major = extent.g >= extent.r && extent.g >= extent.b ? 1 : (extent.r >= extent.b ? 0 : 2);
+    vec3 cov = vec3(0.0);
+    for (int i = 0; i < 16; ++i) {
+        if (alphas[i] < 128u) continue;
+        const vec3 d = px[i] - center;
+        cov += d * d[major];
+    }
+    vec3 e0 = hi;
+    vec3 e1 = lo;
+    if (cov.r < 0.0) { e0.r = lo.r; e1.r = hi.r; }
+    if (cov.g < 0.0) { e0.g = lo.g; e1.g = hi.g; }
+    if (cov.b < 0.0) { e0.b = lo.b; e1.b = hi.b; }
+    const uvec3 u0 = uvec3(Steps(e0));
+    const uvec3 u1 = uvec3(Steps(e1));
+    uint q0 = (u0.r << 11) | (u0.g << 5) | u0.b;
+    uint q1 = (u1.r << 11) | (u1.g << 5) | u1.b;
+    if (q0 > q1) {
+        const uint tmp = q0;
+        q0 = q1;
+        q1 = tmp;
+    }
+    vec3 pal[3];
+    pal[0] = Widen(vec3((q0 >> 11) & 31u, (q0 >> 5) & 63u, q0 & 31u));
+    pal[1] = Widen(vec3((q1 >> 11) & 31u, (q1 >> 5) & 63u, q1 & 31u));
+    pal[2] = (pal[0] + pal[1]) * 0.5;
+    uint indices = 0u;
+    for (int i = 0; i < 16; ++i) {
+        uint best = 0u;
+        if (alphas[i] < 128u) {
+            best = 3u;
+        } else {
+            vec3 d0 = px[i] - pal[0];
+            float best_d = dot(d0, d0);
+            for (uint p = 1u; p < 3u; ++p) {
+                vec3 dp = px[i] - pal[p];
+                float dist = dot(dp, dp);
+                if (dist < best_d) {
+                    best_d = dist;
+                    best = p;
+                }
+            }
+        }
+        indices |= best << (2 * i);
+    }
+    return uvec2(q0 | (q1 << 16), indices);
 }
 
 void main() {
     uvec3 id = gl_GlobalInvocationID;
     if (any(greaterThanEqual(id.xy, job.blocks))) return;
-    uvec2 tile = uvec2(id.z % job.tiles, id.z / job.tiles);
-    uvec2 base = job.origin + tile*job.pitch;
-    ivec4 lo = ivec4(255), hi = ivec4(0);
-    ivec3 sum = ivec3(0), moments = ivec3(0);
-    uint pixels[16];
-    for (uint i=0u; i<16u; ++i) {
-        uvec2 p = id.xy*4u + uvec2(i & 3u, i >> 2);
-        vec4 texel = imageLoad(atlas, ivec2(base + min(p, job.extent-1u)));
+    uint gcols = max(job.tiles, 1u);
+    uvec2 tile = uvec2(id.z % gcols, id.z / gcols);
+    uvec2 base = job.origin + tile * job.pitch;
+    uint lo_a = 255u;
+    uint hi_a = 0u;
+    bool any_transparent = false;
+    uint alphas[16];
+    for (uint i = 0u; i < 16u; ++i) {
+        uvec2 p = id.xy * 4u + uvec2(i & 3u, i >> 2);
+        vec4 texel = imageLoad(atlas, ivec2(base + min(p, job.extent - 1u)));
         uint value = packUnorm4x8(texel);
-        ivec4 c = ivec4((uvec4(value) >> uvec4(0,8,16,24)) & 255u);
-        lo = min(lo, c);
-        hi = max(hi, c);
-        sum += c.xyz;
-        moments += c.xyz*c.yzx;
-        pixels[i] = value;
+        uvec4 c = (uvec4(value) >> uvec4(0u, 8u, 16u, 24u)) & 255u;
+        px[i] = vec3(c.xyz);
+        alphas[i] = c.w;
+        lo_a = min(lo_a, c.w);
+        hi_a = max(hi_a, c.w);
+        if (c.w < 128u) any_transparent = true;
     }
 
-    // Anchor on the widest channel, then orient the other two by covariance.
-    ivec3 span = hi.xyz - lo.xyz;
-    ivec3 cov = 16*moments - sum*sum.yzx;
-    ivec3 axis = span.x >= max(span.y,span.z) ? ivec3(0,cov.x,cov.z) :
-                 span.y >= span.z ? ivec3(cov.x,0,cov.y) : ivec3(cov.z,cov.y,0);
-    bvec3 flip = lessThan(axis, ivec3(0));
-    uint a = pack565(mix(hi.xyz,lo.xyz,flip));
-    uint b = pack565(mix(lo.xyz,hi.xyz,flip));
-    uint c0 = max(a, b), c1 = min(a, b);
-    ivec3 high = unpack565(c0), direction = high - unpack565(c1);
-    int length2 = inner(direction, direction);
-    uint alphaRange = uint(hi.w-lo.w);
-    uint colorIndex = 0u;
-    uvec2 alpha = uvec2(uint(hi.w | (lo.w << 8)), 0u);
-    for (uint i=0u; i<16u; ++i) {
-        uint value = pixels[i];
-        ivec3 color = ivec3((uvec3(value) >> uvec3(0,8,16)) & 255u);
-        int distance6 = 6*inner(high-color, direction);
-        uint code = distance6 <= length2 ? 0u : distance6 <= 3*length2 ? 2u :
-                    distance6 <= 5*length2 ? 3u : 1u;
-        colorIndex |= code << (2u*i);
-
-        uint step7 = ((uint(hi.w) - (value >> 24))*7u + (alphaRange >> 1)) / max(alphaRange,1u);
-        uint index = step7 == 0u ? 0u : step7 == 7u ? 1u : step7+1u;
-        uint at = 16u + 3u*i;
-        if (at < 32u) {
-            alpha.x |= index << at;
-            if (at > 29u) alpha.y |= index >> (32u-at);
-        } else {
-            alpha.y |= index << (at-32u);
-        }
-    }
-    uint n = (id.z*job.blocks.y + id.y)*job.blocks.x + id.x;
-    uint outIndex = job.offset8*2u + (job.alpha != 0u ? 4u : 2u)*n;
+    uint n = (id.z * job.blocks.y + id.y) * job.blocks.x + id.x;
+    uint outIndex = job.offset8 * 2u + (job.alpha != 0u ? 4u : 2u) * n;
     if (job.alpha != 0u) {
+        uint alphaRange = hi_a - lo_a;
+        uvec2 alpha = uvec2(hi_a | (lo_a << 8), 0u);
+        for (uint i = 0u; i < 16u; ++i) {
+            uint step7 = ((hi_a - alphas[i]) * 7u + (alphaRange >> 1)) / max(alphaRange, 1u);
+            uint index = step7 == 0u ? 0u : step7 == 7u ? 1u : step7 + 1u;
+            uint at = 16u + 3u * i;
+            if (at < 32u) {
+                alpha.x |= index << at;
+                if (at > 29u) alpha.y |= index >> (32u - at);
+            } else {
+                alpha.y |= index << (at - 32u);
+            }
+        }
         words[outIndex] = alpha.x;
-        words[outIndex+1u] = alpha.y;
+        words[outIndex + 1u] = alpha.y;
         outIndex += 2u;
+        uvec2 col = EncodeColor4();
+        words[outIndex] = col.x;
+        words[outIndex + 1u] = col.y;
+    } else if (any_transparent) {
+        uvec2 col = EncodePunchThrough(alphas);
+        words[outIndex] = col.x;
+        words[outIndex + 1u] = col.y;
+    } else {
+        uvec2 col = EncodeColor4();
+        words[outIndex] = col.x;
+        words[outIndex + 1u] = col.y;
     }
-    words[outIndex] = c0 | (c1 << 16);
-    words[outIndex+1u] = colorIndex;
 }
