@@ -2722,6 +2722,8 @@ uint32_t ParallelRecorder::ResolveSwitch2Pipeline(const uint8_t* fastmem_base,
                 }
             }
         }
+    }
+    if (dr != nullptr) {
         env_ctx.is_maxwell_sass = dr->is_maxwell_sass;
         if (dr->is_maxwell_sass) {
             env_ctx.tex_cb_slot = (dr->tex_cb_slot != 0u && dr->tex_cb_slot < 18u) ? dr->tex_cb_slot : 2u;
