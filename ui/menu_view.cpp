@@ -1019,6 +1019,11 @@ void MenuPainter::SettingsPanel() {
         row(9, words.offline, Muted, "", c.offline);
         row(10, words.clear_art, Grid);
         row(11, words.clear_shader, Sparkle);
+        row(12, "Resolution", Display, MariachiiConfig::DisplayResolutionName(c.display_resolution));
+        row(13, "Anisotropic filtering", Sparkle, MariachiiConfig::AnisotropyName(c.anisotropy_mode));
+        row(14, "Texture cache", Grid, std::to_string(c.tex_cache_mib) + " MiB");
+        row(15, "Shader disk cache", List, "", c.shader_disk_cache);
+        row(16, "Shader prewarm", Sparkle, "", c.pipeline_prewarm);
         Scroller(x + w - 24, y + 123, visible * 79 - 11, first, visible, m.RowCount());
     } else if (m.page_ == Page::Controls) {
         row(0, words.explore, Pad, ModelName(m.view_.model));

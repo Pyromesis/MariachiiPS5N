@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright 2026 Mihawk <https://github.com/mihawk-99>
 # SPDX-License-Identifier: GPL-3.0-only
-name: PS5 Alpha 1.4 Release Build
+name: PS5 Alpha 1.5 Release Build
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build-release:
-    name: Build & Verify PS5 Alpha 1.4 Release Pair
+    name: Build & Verify PS5 Alpha 1.5 Release Pair
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
@@ -68,7 +68,7 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: MariachiiPS5N-01.000.005
+          name: MariachiiPS5N-01.000.006
           path: |
             dist/release/PPSA99021.zip
             dist/release/Mariachii-Source.tar.gz

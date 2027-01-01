@@ -273,7 +273,7 @@ int Menu::RowCount() const {
         case Page::Overlay: return 6;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
-        case Page::Display: return 12;
+        case Page::Display: return 17;
         case Page::Controls: return 6;
         case Page::Sort: return 4;
         case Page::Decision: return 2;
@@ -346,6 +346,15 @@ void Menu::ChangeOption(int step) {
                 sound_ = cfg_.offline ? MenuSound::Enable : MenuSound::Disable;
             else Notify("Couldn't save settings");
         }
+        if (row_ == 12) cfg_.display_resolution = cycle(cfg_.display_resolution, static_cast<int>(MariachiiConfig::kDisplayResolutionCount));
+        if (row_ == 13) cfg_.anisotropy_mode = cycle(cfg_.anisotropy_mode, 4);
+        if (row_ == 14) {
+            const uint32_t idx = cycle(MariachiiConfig::TexCachePresetIndex(cfg_.tex_cache_mib),
+                                       static_cast<int>(MariachiiConfig::kTexCachePresetCount));
+            cfg_.tex_cache_mib = MariachiiConfig::kTexCachePresets[idx];
+        }
+        if (row_ == 15) toggle(cfg_.shader_disk_cache);
+        if (row_ == 16) toggle(cfg_.pipeline_prewarm);
         if (row_ == 4 || row_ == 5) {
             artwork_key_.clear();
             scene_ = outgoing_ = {};

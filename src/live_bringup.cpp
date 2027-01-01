@@ -428,7 +428,12 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
 
     // Apply the active profile once, before any guest language query. NUPs
     // supply their selected version's language mask when mounted below.
-    if (ui_cfg) kernel->Ipc().SetSystemLanguage(ui_cfg->game_language);
+    if (ui_cfg) {
+        kernel->Ipc().SetSystemLanguage(ui_cfg->game_language);
+        uint32_t disp_w = 1920u, disp_h = 1080u;
+        ui::MariachiiConfig::DisplayResolutionSize(ui_cfg->display_resolution, disp_w, disp_h);
+        kernel->Ipc().SetDisplayResolution(disp_w, disp_h);
+    }
     if (is_nro) kernel->Ipc().SetSupportedLanguages(loaded_nro.meta.supported_languages);
     else if (!is_nup) kernel->Ipc().SetSupportedLanguages(loader::ControlTitles::ExefsLanguages(exefs_dir));
 

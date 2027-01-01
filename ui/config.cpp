@@ -44,6 +44,7 @@ bool MariachiiConfig::Load(const char* path) {
     download_events = true;
     downloads_explained = false;
     game_language = 0;
+    display_resolution = 0;
     pipeline_prewarm = true;
     overlay_theme = OverlayTheme::Jardin;
     overlay_size_pct = kMinOverlaySize;
@@ -107,6 +108,8 @@ bool MariachiiConfig::Load(const char* path) {
             fast_compute_compile = (v == "1");
         } else if (k == "anisotropy_mode") {
             anisotropy_mode = std::min(ParseU32(v, 0), 3u);
+        } else if (k == "display_resolution") {
+            display_resolution = std::min(ParseU32(v, 0), kDisplayResolutionCount - 1u);
         } else if (k == "shader_disk_cache") {
             shader_disk_cache = (ParseU32(v, 1) != 0);
         } else if (k == "pipeline_prewarm") {
@@ -238,6 +241,7 @@ bool MariachiiConfig::Save(const char* path) const {
     std::fprintf(fp, "tex_cache_mib=%u\n", tex_cache_mib);
     std::fprintf(fp, "fast_compute_compile=%u\n", fast_compute_compile ? 1u : 0u);
     std::fprintf(fp, "anisotropy_mode=%u\n", anisotropy_mode);
+    std::fprintf(fp, "display_resolution=%u\n", std::min(display_resolution, kDisplayResolutionCount - 1u));
     std::fprintf(fp, "shader_disk_cache=%u\n", shader_disk_cache ? 1u : 0u);
     std::fprintf(fp, "pipeline_prewarm=%u\n", pipeline_prewarm ? 1u : 0u);
     std::fprintf(fp, "\n[System]\n");
