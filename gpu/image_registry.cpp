@@ -161,6 +161,21 @@ bool SurfaceFmtCompatible(VkFormat slot_fmt, bool slot_is_srgb, VkFormat want_fm
     if (slot_fmt == want_fmt) return true;
     if (slot_is_srgb && tegra::SrgbToUnormAlias(slot_fmt) == want_fmt) return true;
     if (tegra::IsVkFormatSrgb(want_fmt) && tegra::SrgbToUnormAlias(want_fmt) == slot_fmt) return true;
+    if (!for_storage) {
+        // Tegra TIC encodes BGRA8/A2R10G10B10 via RGBA8/A2B10G10R10 format enums plus R<->B
+        // component swizzle (already normalized by NormalizeTicSwizzleForFormat).
+        const bool slot_rgba_bgra =
+            (slot_fmt == VK_FORMAT_R8G8B8A8_UNORM || slot_fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+             slot_fmt == VK_FORMAT_B8G8R8A8_UNORM || slot_fmt == VK_FORMAT_B8G8R8A8_SRGB);
+        const bool want_rgba_bgra =
+            (want_fmt == VK_FORMAT_R8G8B8A8_UNORM || want_fmt == VK_FORMAT_R8G8B8A8_SRGB ||
+             want_fmt == VK_FORMAT_B8G8R8A8_UNORM || want_fmt == VK_FORMAT_B8G8R8A8_SRGB);
+        if (slot_rgba_bgra && want_rgba_bgra) return true;
+        if ((slot_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32 && want_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) ||
+            (slot_fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && want_fmt == VK_FORMAT_A2R10G10B10_UNORM_PACK32)) {
+            return true;
+        }
+    }
     return false;
 }
 

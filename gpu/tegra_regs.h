@@ -362,6 +362,17 @@ inline void UnpackRtBlend(uint32_t packed, VkPipelineColorBlendAttachmentState& 
     }
 }
 
+// Maxwell3D DepthFormat (kM3dZetaFormat, reg 0x3FA):
+// 0x0A = Z32_FLOAT, 0x13 = Z16_UNORM, 0x15 = X8Z24_UNORM,
+// 0x18 = V8Z24_UNORM, 0x1E = Z32_FLOAT_X16V8X8_UINT have no stencil plane.
+// On Maxwell/Ampere hardware, stencil test and stencil writes are disabled
+// whenever the active depth format has no stencil component.
+// Unknown/legacy 0x00 conservatively retains stencil support.
+inline constexpr bool ZetaFormatHasStencil(uint8_t zeta_fmt) {
+    return zeta_fmt != 0x0Au && zeta_fmt != 0x13u && zeta_fmt != 0x15u &&
+           zeta_fmt != 0x18u && zeta_fmt != 0x1Eu;
+}
+
 // Compact 32-bit packed stencil + extra rasterizer pipeline state:
 // bit 0: stencil_enable
 // bits 1..12:  front {fail:3, zfail:3, zpass:3, func:3}

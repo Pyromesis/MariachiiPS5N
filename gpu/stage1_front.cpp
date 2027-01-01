@@ -314,6 +314,12 @@ void Stage1FrontEnd::Init(DeviceBumpBuffer* ubo_ring, size_t desc_stride) {
     }
     reg_dirty_bits_[kM3dRtControl] |= kDirtyRt;
     reg_dirty_bits_[kM3dAntiAliasSamplesMode] |= kDirtyRt;
+    reg_dirty_bits_[kM3dZetaAddrHi] |= kDirtyRt;
+    reg_dirty_bits_[kM3dZetaFormat] |= kDirtyRt | kDirtyStencil;
+    reg_dirty_bits_[kM3dZetaTileMode] |= kDirtyRt;
+    reg_dirty_bits_[kM3dZetaWidth] |= kDirtyRt;
+    reg_dirty_bits_[kM3dZetaHeight] |= kDirtyRt;
+    reg_dirty_bits_[kM3dZetaDepth] |= kDirtyRt;
     for (uint32_t m = kM3dViewportScaleX; m <= kM3dViewportSwizzle; ++m) reg_dirty_bits_[m] |= kDirtyVp;
     reg_dirty_bits_[kM3dWindowOrigin] |= kDirtyVp | kDirtySc | kDirtyRaster;
     reg_dirty_bits_[kM3dSurfaceClipX] |= kDirtyVp;
@@ -5533,7 +5539,10 @@ void Stage1FrontEnd::EmitDrawPacket(uint32_t vertex_count, uint32_t instance_cou
 
         if ((dirty & kDirtyStencil) != 0u) {
             const bool zeta_en = (regs_[tegra::kM3dZetaEnable] & 1u) != 0;
-            const bool stencil_en = zeta_en && ((regs_[tegra::kM3dStencilEnable] & 1u) != 0);
+            const bool zeta_has_stencil =
+                tegra::ZetaFormatHasStencil(static_cast<uint8_t>(regs_[kM3dZetaFormat] & 0xFFu));
+            const bool stencil_en =
+                zeta_en && zeta_has_stencil && ((regs_[tegra::kM3dStencilEnable] & 1u) != 0);
             const bool stencil_two = (regs_[tegra::kM3dStencilTwoSideEnable] & 1u) != 0;
             const uint32_t geom_clip = (regs_[tegra::kM3dViewportClipControl] >> 11) & 7u;
             const bool depth_clamp_en = (geom_clip != 1u && geom_clip != 3u && geom_clip != 5u);
