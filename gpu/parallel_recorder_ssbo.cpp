@@ -131,20 +131,107 @@ void ParallelRecorder::CollectBindings(const std::vector<DrawPacket>& draws,
 bool ParallelRecorder::RestoreStorage(const MframeData& frame) {
     if (!ssbo_entries_.empty() || !ssbo_pool_.MappedBase()) return false;
     const uint32_t current = static_cast<uint32_t>(gpu_submit_seq_ + 1u);
-    std::vector<const MframeData::SsboPatch*> ranges;
+    struct RestorePlan {
+        const MframeData::SsboPatch* patch = nullptr;
+        size_t phase = 0;
+        size_t captured_base = 0;
+        size_t alloc_off = SIZE_MAX;
+        size_t bytes = 0;
+        bool exact_phase = true;
+    };
+    std::vector<RestorePlan> plans;
+    plans.reserve(frame.ssbo_patches.size());
     for (const auto& b : frame.ssbo_patches) {
         if (b.flags & kStorageCpuPatch) continue;
+        const size_t phase = SsboPhaseForGuestVa(b.gpu_va);
+        const size_t cap_phase = static_cast<size_t>(b.info.offset & 255u);
         if (!b.gpu_va || b.data.empty() || (b.flags & ~(kStorageWritten | kStorageProbed)) ||
-            b.data.size() > ssbo_pool_.Capacity() || (b.info.offset & 255u) ||
-            ssbo_entries_.size() + 1 >= kSsboCacheBuckets) return false;
-        const size_t bytes = (b.data.size() + 255u) & ~size_t{255};
-        const size_t off = b.info.offset;
-        if (off > ssbo_pool_.Capacity() - bytes || !ssbo_alloc_.ReserveAt(off, bytes) ||
-            !ssbo_pool_.EnsureRangeCommitted(off, bytes)) return false;
+            b.data.size() > ssbo_pool_.Capacity() || (cap_phase != 0u && cap_phase != phase) ||
+            ssbo_entries_.size() + plans.size() + 1 >= kSsboCacheBuckets) {
+            platform::Log("ssbo_pool: RestoreStorage invalid patch gva=0x%llx sz=%zu off=0x%llx flags=0x%x cap=%zu entries=%zu",
+                          static_cast<unsigned long long>(b.gpu_va), b.data.size(),
+                          static_cast<unsigned long long>(b.info.offset), b.flags,
+                          ssbo_pool_.Capacity(), ssbo_entries_.size() + plans.size());
+            return false;
+        }
+        const size_t need = b.data.size() + phase;
+        const size_t bytes = ((need < 256u ? 256u : need) + 255u) & ~size_t{255};
+        const size_t base_off = static_cast<size_t>(b.info.offset & ~uint64_t{255});
+        if (bytes > ssbo_pool_.Capacity()) {
+            platform::Log("ssbo_pool: RestoreStorage size out of range gva=0x%llx bytes=%zu cap=%zu",
+                          static_cast<unsigned long long>(b.gpu_va), bytes, ssbo_pool_.Capacity());
+            return false;
+        }
+        plans.push_back({&b, phase, base_off, SIZE_MAX, bytes, cap_phase == phase});
+    }
+    auto release_reserved = [&]() {
+        for (const auto& pl : plans) {
+            if (pl.alloc_off != SIZE_MAX) ssbo_alloc_.Free(pl.alloc_off, pl.bytes);
+        }
+    };
+    for (auto& pl : plans) {
+        if (!pl.exact_phase) continue;
+        if (pl.captured_base > ssbo_pool_.Capacity() - pl.bytes) {
+            platform::Log("ssbo_pool: RestoreStorage offset out of range gva=0x%llx off=%zu bytes=%zu cap=%zu",
+                          static_cast<unsigned long long>(pl.patch->gpu_va), pl.captured_base, pl.bytes, ssbo_pool_.Capacity());
+            release_reserved();
+            return false;
+        }
+        if (!ssbo_alloc_.ReserveAt(pl.captured_base, pl.bytes)) {
+            platform::Log("ssbo_pool: RestoreStorage ReserveAt failed gva=0x%llx off=%zu bytes=%zu",
+                          static_cast<unsigned long long>(pl.patch->gpu_va), pl.captured_base, pl.bytes);
+            release_reserved();
+            return false;
+        }
+        pl.alloc_off = pl.captured_base;
+    }
+    for (auto& pl : plans) {
+        if (pl.exact_phase) continue;
+        if (pl.captured_base <= ssbo_pool_.Capacity() - pl.bytes &&
+            ssbo_alloc_.ReserveAt(pl.captured_base, pl.bytes)) {
+            pl.alloc_off = pl.captured_base;
+        } else {
+            uint64_t aoff = 0ull;
+            if (!ssbo_alloc_.Alloc(pl.bytes, 256u, &aoff)) {
+                platform::Log("ssbo_pool: RestoreStorage phase-aligned Alloc failed gva=0x%llx bytes=%zu",
+                              static_cast<unsigned long long>(pl.patch->gpu_va), pl.bytes);
+                release_reserved();
+                return false;
+            }
+            pl.alloc_off = static_cast<size_t>(aoff);
+        }
+    }
+    struct RestoreRangeRef {
+        uint32_t entry_idx = 0;
+        const MframeData::SsboPatch* patch = nullptr;
+    };
+    std::vector<RestoreRangeRef> ranges;
+    ranges.reserve(plans.size());
+    for (const auto& pl : plans) {
+        const auto& b = *pl.patch;
+        const size_t base_off = pl.alloc_off;
+        const size_t bytes = pl.bytes;
+        const size_t off = base_off + pl.phase;
+        if (!ssbo_pool_.EnsureRangeCommitted(base_off, bytes)) {
+            platform::Log("ssbo_pool: RestoreStorage EnsureRangeCommitted failed gva=0x%llx off=%zu bytes=%zu",
+                          static_cast<unsigned long long>(b.gpu_va), base_off, bytes);
+            release_reserved();
+            return false;
+        }
+        if (pl.phase > 0u) {
+            std::memset(ssbo_pool_.MappedBase() + base_off, 0, pl.phase);
+        }
         uint8_t* ptr = ssbo_pool_.MappedBase() + off;
         std::memcpy(ptr, b.data.data(), b.data.size());
-        if (MframeChecksum(ptr, b.data.size()) != b.info.checksum) return false;
-        std::memset(ptr + b.data.size(), 0, bytes - b.data.size());
+        if (MframeChecksum(ptr, b.data.size()) != b.info.checksum) {
+            platform::Log("ssbo_pool: RestoreStorage checksum mismatch gva=0x%llx off=%zu sz=%zu",
+                          static_cast<unsigned long long>(b.gpu_va), off, b.data.size());
+            release_reserved();
+            return false;
+        }
+        const size_t tail = bytes - pl.phase - b.data.size();
+        if (tail > 0u) std::memset(ptr + b.data.size(), 0, tail);
+        ssbo_pool_.FlushCpuRangeNoFence(base_off, bytes);
         PersistentSsboEntry e{};
         e.guest_va = b.gpu_va;
         e.host_off[0] = off;
@@ -165,21 +252,26 @@ bool ParallelRecorder::RestoreStorage(const MframeData& frame) {
             if (bytes >= 4u * 1024u * 1024u) large_ro_ssbo_indices_.push_back(index);
         }
         ssbo_entries_.push_back(std::move(e));
-        ranges.push_back(&b);
+        ranges.push_back({index, &b});
     }
-    std::sort(ranges.begin(), ranges.end(), [](auto* a, auto* b) { return a->info.offset < b->info.offset; });
+    std::sort(ranges.begin(), ranges.end(),
+              [](const RestoreRangeRef& a, const RestoreRangeRef& b) { return a.patch->info.offset < b.patch->info.offset; });
     // A guest page may alias several live views. Address the intended one by pool
     // offset. CPU address translation cannot represent GPU-only tail padding.
     for (const auto& p : frame.ssbo_patches) {
         if (!(p.flags & kStorageCpuPatch)) continue;
         auto it = std::upper_bound(ranges.begin(), ranges.end(), p.info.offset,
-            [](uint64_t off, const auto* v) { return off < v->info.offset; });
+            [](uint64_t off, const RestoreRangeRef& v) { return off < v.patch->info.offset; });
         if (it == ranges.begin() || p.flags != kStorageCpuPatch || p.data.size() != 4) return false;
-        const auto& owner = **--it;
+        const auto& ref = *--it;
+        const auto& owner = *ref.patch;
         const uint64_t delta = p.info.offset - owner.info.offset;
         if (!(owner.flags & kStorageWritten) || (delta & 3u) || delta > owner.data.size() ||
             owner.data.size() - delta < 4 || p.gpu_va != owner.gpu_va + delta) return false;
-        std::memcpy(ssbo_pool_.MappedBase() + p.info.offset, p.data.data(), 4);
+        auto& entry = ssbo_entries_[ref.entry_idx];
+        const size_t dst_off = entry.host_off[0] + static_cast<size_t>(delta);
+        std::memcpy(ssbo_pool_.MappedBase() + dst_off, p.data.data(), 4);
+        ssbo_pool_.FlushCpuRangeNoFence(dst_off, 4u);
     }
     RebuildSsboHash();
     ssbo_pool_.FlushWritten();
@@ -1793,8 +1885,10 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
     // Isolated <=512 KiB relocating growths while prev_slot is in flight allocate a fresh slice,
     // populate [old_sz, new_sz) from guest RAM, retire old_off on cur_frame, and defer copying
     // [0, old_sz) from old_off -> new_off to CommitStagedSsboDeltas() after post-wake drain.
+    const uint32_t usable_pool_sz =
+        (e0.pool_sz > (e0.host_off[0] & 255u)) ? (e0.pool_sz - static_cast<uint32_t>(e0.host_off[0] & 255u)) : 0u;
     const bool in_place =
-        isolated && !e0.host_va[1] && new_sz <= e0.pool_sz && !already_deferred &&
+        isolated && !e0.host_va[1] && new_sz <= usable_pool_sz && !already_deferred &&
         (!prev_slot_active || !prev_slot_may_touch || !e0.shadow_words.empty() || e0.cpu_no_access || was_large0) &&
         (!prev_slot_active || (e0.size & 63u) == 0u || (!now_large0 && word_aligned_sizes));
     const bool defer_reloc =
@@ -1830,7 +1924,7 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
         nhva0 = e0.host_va[0];
         ncpu0 = ssbo_pool_.MappedBase() + noff0;
         npsz = e0.pool_sz;
-    } else if (!AllocSsboSlice(new_sz, cur_frame, &ncpu0, &nhva0, &noff0, &npsz, /*top_down=*/false)) {
+    } else if (!AllocSsboSlice(new_sz, cur_frame, &ncpu0, &nhva0, &noff0, &npsz, /*top_down=*/false, e0.guest_va)) {
         return false;
     }
 
@@ -2160,12 +2254,16 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
     auto refresh_ro_entry = [&](PersistentSsboEntry& e, size_t /*idx*/) {
         const uint32_t cur_s = (e.host_va[e.active_slot] != 0) ? e.active_slot : 0u;
         if (e.host_va[1] == 0 && e.size < 2u * 1024u * 1024u && e.pool_sz > 0u) {
+            const size_t phase = SsboPhaseForGuestVa(e.guest_va);
             uint64_t off1 = 0;
             if (ssbo_alloc_.Alloc(e.pool_sz, 256u, &off1)) {
                 if (ssbo_pool_.EnsureRangeCommitted(static_cast<size_t>(off1), e.pool_sz)) {
-                    e.host_va[1] = ssbo_pool_.GpuBase() + off1;
-                    e.host_off[1] = static_cast<size_t>(off1);
-                    std::memcpy(ssbo_pool_.MappedBase() + off1, ssbo_pool_.MappedBase() + e.host_off[0], e.size);
+                    const size_t data_off1 = static_cast<size_t>(off1) + phase;
+                    if (phase > 0u) std::memset(ssbo_pool_.MappedBase() + off1, 0, phase);
+                    e.host_va[1] = ssbo_pool_.GpuBase() + data_off1;
+                    e.host_off[1] = data_off1;
+                    std::memcpy(ssbo_pool_.MappedBase() + data_off1, ssbo_pool_.MappedBase() + e.host_off[0], e.size);
+                    ssbo_pool_.FlushCpuRange(static_cast<size_t>(off1), phase + e.size);
                     e.last_upload_frame[1] = e.last_upload_frame[0];
                 } else {
                     ssbo_alloc_.Free(off1, e.pool_sz);
@@ -2197,20 +2295,25 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
             if (likely_dirty) {
                 const BackingKey bkey{check_cpu, static_cast<uint32_t>(cur_tlb_epoch_), e.size,
                                       translate_span != nullptr && check_contig < e.size};
+                const size_t phase = SsboPhaseForGuestVa(e.guest_va);
+                const size_t cur_base_off = e.host_off[cur_s] & ~size_t{255};
                 const uint32_t vidx = mem_versions_.RegisterOrUpdate(
-                    e.guest_va, e.size, bkey, e.host_off[cur_s], e.pool_sz, VisibilityClass::GpuOnly);
+                    e.guest_va, e.size, bkey, cur_base_off, e.pool_sz, VisibilityClass::GpuOnly);
                 uint64_t cow_off = 0ull;
                 if (vidx != UINT32_MAX && ssbo_alloc_.Alloc(e.pool_sz, 256u, &cow_off)) {
                     if (ssbo_pool_.EnsureRangeCommitted(static_cast<size_t>(cow_off), e.pool_sz) &&
-                        mem_versions_.TryReserveCow(vidx, e.host_off[cur_s], e.pool_sz,
+                        mem_versions_.TryReserveCow(vidx, cur_base_off, e.pool_sz,
                                                     cow_off, e.pool_sz, fslot ^ 1u, slot_gen_[fslot ^ 1u])) {
+                        const size_t cow_data_off = static_cast<size_t>(cow_off) + phase;
+                        if (phase > 0u) std::memset(pool_base + cow_off, 0, phase);
                         const uint64_t old_hva = e.host_va[cur_s];
-                        const uint64_t new_hva = ssbo_pool_.GpuBase() + cow_off;
-                        std::memcpy(pool_base + cow_off, cur_ptr, e.size);
-                        e.host_off[cur_s] = static_cast<size_t>(cow_off);
+                        const uint64_t new_hva = ssbo_pool_.GpuBase() + cow_data_off;
+                        std::memcpy(pool_base + cow_data_off, cur_ptr, e.size);
+                        ssbo_pool_.FlushCpuRange(static_cast<size_t>(cow_off), phase + e.size);
+                        e.host_off[cur_s] = cow_data_off;
                         e.host_va[cur_s] = new_hva;
-                        cur_ptr = pool_base + cow_off;
-                        next_ptr = pool_base + cow_off;
+                        cur_ptr = pool_base + cow_data_off;
+                        next_ptr = pool_base + cow_data_off;
                         ssbo_relocs_.push_back({old_hva, e.size, new_hva, e.size});
                         cow_direct = true;
                     } else {
@@ -2670,8 +2773,8 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
                 const bool grow_top = (want_sz >= 32u * 1024u * 1024u);
                 void* ncpu0 = nullptr; uint64_t nhva0 = 0; size_t noff0 = 0; uint32_t npsz = 0;
                 void* ncpu1 = nullptr; uint64_t nhva1 = 0; size_t noff1 = 0; uint32_t npsz1 = 0;
-                const bool ok0 = AllocSsboSlice(want_sz, cur_frame, &ncpu0, &nhva0, &noff0, &npsz, grow_top);
-                const bool ok1 = ok0 && (!grow_dbl || AllocSsboSlice(want_sz, cur_frame, &ncpu1, &nhva1, &noff1, &npsz1, false));
+                const bool ok0 = AllocSsboSlice(want_sz, cur_frame, &ncpu0, &nhva0, &noff0, &npsz, grow_top, e.guest_va);
+                const bool ok1 = ok0 && (!grow_dbl || AllocSsboSlice(want_sz, cur_frame, &ncpu1, &nhva1, &noff1, &npsz1, false, e.guest_va));
                 if (ok0 && ok1) {
                     if (e.pool_sz > 0u) {
                         if (e.host_va[0] != 0) retired_ssbo_slices_.push_back({e.host_off[0], e.pool_sz, cur_frame});
@@ -2705,7 +2808,7 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
                     e.clean_streak = 0;
                     e.last_checked_frame = cur_frame;
                 } else if (ok0 && !ok1) {
-                    ssbo_alloc_.Free(noff0, npsz);
+                    FreeSsboSlice(noff0, npsz);
                 }
             } else if (!e.gpu_written && e.last_checked_frame != cur_frame) {
                 refresh_ro_entry(e, static_cast<size_t>(idx));
@@ -3036,7 +3139,7 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
         EvictColdRoSsbos(cur_frame, 16u * 1024u * 1024u);
     }
     void* cpu_ptr0 = nullptr; uint64_t hva0 = 0; size_t off0 = 0; uint32_t psz = 0;
-    if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr0, &hva0, &off0, &psz, top_down)) {
+    if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr0, &hva0, &off0, &psz, top_down, ssbo_gva)) {
         const size_t need_bytes = dbl_buf ? (static_cast<size_t>(alloc_sz) * 2u + 512u)
                                           : (static_cast<size_t>(alloc_sz) + 256u);
         platform::Log("ssbo_pool: RESET used=%.1f MiB need=%.1f MiB cap=%.1f MiB entries=%zu (gva=0x%llx sz=%u)",
@@ -3047,13 +3150,13 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
                       static_cast<unsigned long long>(ssbo_gva), want_sz);
         ResetSsboPoolSafe(fastmem_base, translate_va, user);
         contained_gw.clear();
-        if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr0, &hva0, &off0, &psz, top_down)) {
+        if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr0, &hva0, &off0, &psz, top_down, ssbo_gva)) {
             return 0ull;
         }
     }
     void* cpu_ptr1 = cpu_ptr0; uint64_t hva1 = hva0; size_t off1 = off0; uint32_t psz1 = 0;
     if (dbl_buf) {
-        if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr1, &hva1, &off1, &psz1)) {
+        if (!AllocSsboSlice(alloc_sz, cur_frame, &cpu_ptr1, &hva1, &off1, &psz1, false, ssbo_gva)) {
             cpu_ptr1 = cpu_ptr0;
             hva1 = hva0;
             off1 = off0;
@@ -3082,8 +3185,8 @@ uint64_t ParallelRecorder::ResolvePersistentSsbo(const uint8_t* fastmem_base, ui
     }
     ssbo_copy_bytes_ += copied;
     if (copied == 0 && !is_written) {
-        ssbo_alloc_.Free(off0, psz);
-        if (hva1 != hva0) ssbo_alloc_.Free(off1, psz1);
+        FreeSsboSlice(off0, psz);
+        if (hva1 != hva0) FreeSsboSlice(off1, psz1);
         return 0ull;
     }
     std::vector<uint64_t> init_large_hashes;
@@ -4543,7 +4646,7 @@ void ParallelRecorder::ReapRetiredSsboSlices(uint32_t cur_frame) {
     for (size_t i = 0; i < retired_ssbo_slices_.size(); ++i) {
         const auto& r = retired_ssbo_slices_[i];
         if (r.retire_frame + 4u <= cur_frame) {
-            ssbo_alloc_.Free(r.off, r.size);
+            FreeSsboSlice(static_cast<size_t>(r.off), static_cast<uint32_t>(r.size));
         } else {
             retired_ssbo_slices_[w++] = r;
         }
@@ -4606,10 +4709,10 @@ uint32_t ParallelRecorder::EvictColdRoSsbos(uint32_t cur_frame, size_t need_byte
     auto free_entry = [&](uint32_t idx) {
         auto& e = ssbo_entries_[idx];
         const bool was_gw = e.gpu_written;
-        ssbo_alloc_.Free(e.host_off[0], e.pool_sz);
+        FreeSsboSlice(e.host_off[0], e.pool_sz);
         freed_bytes += e.pool_sz;
         if (e.host_va[1] != 0) {
-            ssbo_alloc_.Free(e.host_off[1], e.pool_sz);
+            FreeSsboSlice(e.host_off[1], e.pool_sz);
             freed_bytes += e.pool_sz;
         }
         e = {};
@@ -4734,9 +4837,11 @@ uint32_t ParallelRecorder::EvictColdRoSsbos(uint32_t cur_frame, size_t need_byte
 
 bool ParallelRecorder::AllocSsboSlice(uint32_t alloc_sz, uint32_t cur_frame, void** out_cpu,
                                       uint64_t* out_hva, size_t* out_off, uint32_t* out_pool_sz,
-                                      bool top_down) {
+                                      bool top_down, uint64_t guest_va) {
     if (ssbo_pool_.MappedBase() == nullptr || ssbo_pool_.Capacity() == 0) return false;
-    const uint32_t psz = ((alloc_sz < 256u ? 256u : alloc_sz) + 255u) & ~255u;
+    const size_t phase = SsboPhaseForGuestVa(guest_va);
+    const size_t need = static_cast<size_t>(alloc_sz) + phase;
+    const uint32_t psz = static_cast<uint32_t>(((need < 256u ? 256u : need) + 255u) & ~size_t{255});
     uint64_t off = 0;
     auto try_alloc = [&](uint64_t* o) -> bool {
         return top_down ? ssbo_alloc_.AllocTop(psz, 256u, o) : ssbo_alloc_.Alloc(psz, 256u, o);
@@ -4754,9 +4859,13 @@ bool ParallelRecorder::AllocSsboSlice(uint32_t alloc_sz, uint32_t cur_frame, voi
         ssbo_alloc_.Free(off, psz);
         return false;
     }
-    if (out_cpu) *out_cpu = ssbo_pool_.MappedBase() + off;
-    if (out_hva) *out_hva = ssbo_pool_.GpuBase() + off;
-    if (out_off) *out_off = static_cast<size_t>(off);
+    if (phase > 0u) {
+        std::memset(ssbo_pool_.MappedBase() + off, 0, phase);
+    }
+    const size_t data_off = static_cast<size_t>(off) + phase;
+    if (out_cpu) *out_cpu = ssbo_pool_.MappedBase() + data_off;
+    if (out_hva) *out_hva = ssbo_pool_.GpuBase() + data_off;
+    if (out_off) *out_off = data_off;
     if (out_pool_sz) *out_pool_sz = psz;
     return true;
 }
@@ -4852,7 +4961,7 @@ void ParallelRecorder::PurgeSsboPoolForSceneTransition(const uint8_t* fastmem_ba
     pending_cpu_ssbo_patches_.clear();
     ssbo_relocs_.clear();
     for (const auto& r : retired_ssbo_slices_) {
-        ssbo_alloc_.Free(r.off, r.size);
+        FreeSsboSlice(static_cast<size_t>(r.off), static_cast<uint32_t>(r.size));
     }
     retired_ssbo_slices_.clear();
 
@@ -4891,10 +5000,10 @@ void ParallelRecorder::PurgeSsboPoolForSceneTransition(const uint8_t* fastmem_ba
         } else {
             const bool was_gw = e.gpu_written;
             if (e.pool_sz > 0u) {
-                ssbo_alloc_.Free(e.host_off[0], e.pool_sz);
+                FreeSsboSlice(e.host_off[0], e.pool_sz);
                 freed_bytes += e.pool_sz;
                 if (e.host_va[1] != 0) {
-                    ssbo_alloc_.Free(e.host_off[1], e.pool_sz);
+                    FreeSsboSlice(e.host_off[1], e.pool_sz);
                     freed_bytes += e.pool_sz;
                 }
             }

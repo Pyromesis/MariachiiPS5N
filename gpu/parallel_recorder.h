@@ -346,7 +346,7 @@ public:
         const uint64_t gen = slot_gen_[slot];
         if (gen == 0ull) return;
         mem_versions_.ReclaimCompletedSlot(slot, gen, [&](uint64_t off, uint32_t bytes) {
-            if (bytes > 0u) ssbo_alloc_.Free(off, bytes);
+            FreeSsboSlice(static_cast<size_t>(off), bytes);
         });
     }
     void CompleteSlotFence(uint32_t slot);
@@ -1637,9 +1637,24 @@ private:
     void ReapRetiredSsboSlices(uint32_t cur_frame);
     uint32_t EvictColdRoSsbos(uint32_t cur_frame, size_t need_bytes, bool top_down = false,
                               uint32_t min_ro_age = 4u, bool allow_gw_evict = true);
+    size_t SsboPhaseAlign() const {
+        const uint64_t dev_align =
+            (ctx_ != nullptr && ctx_->props.limits.minStorageBufferOffsetAlignment > 16ull)
+                ? ctx_->props.limits.minStorageBufferOffsetAlignment
+                : 16ull;
+        return static_cast<size_t>(dev_align > 256ull ? 256ull : dev_align);
+    }
+    size_t SsboPhaseForGuestVa(uint64_t guest_va) const {
+        const size_t align = SsboPhaseAlign();
+        return static_cast<size_t>(guest_va & (align - 1u)) & ~size_t{3};
+    }
+    void FreeSsboSlice(size_t host_off, uint32_t pool_sz) {
+        if (pool_sz == 0u) return;
+        ssbo_alloc_.Free(host_off & ~size_t{255}, pool_sz);
+    }
     bool AllocSsboSlice(uint32_t alloc_sz, uint32_t cur_frame, void** out_cpu,
                         uint64_t* out_hva, size_t* out_off, uint32_t* out_pool_sz,
-                        bool top_down = false);
+                        bool top_down = false, uint64_t guest_va = 0ull);
     uint32_t AllocSsboEntrySlot(PersistentSsboEntry&& ne);
     std::vector<uint32_t> pending_ssbo_readback_[kFramesInFlight];
     bool pending_ssbo_has_cpu_visible_[kFramesInFlight]{};
