@@ -2378,10 +2378,16 @@ private:
     // including after an odd number of staging overflows.
     static_assert(kFramesInFlight == 2);
     uint32_t upload_slots_[kFramesInFlight]{0, 1};
+    bool upload_overflow_pending_ = false;
     void BindUploadSlot() {
         const uint32_t slot = upload_slots_[cur_slot_];
         upload_pool_ = upload_pools_[slot];
         upload_cb_ = upload_cbs_[slot];
+    }
+    void WaitTextureUploadOverflow() {
+        if (!upload_overflow_pending_) return;
+        ctx_->WaitFence(fence_);
+        upload_overflow_pending_ = false;
     }
     VkCommandPool upload_pool_ = VK_NULL_HANDLE;
     VkCommandBuffer upload_cb_ = VK_NULL_HANDLE;

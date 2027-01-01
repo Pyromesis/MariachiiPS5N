@@ -1971,12 +1971,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         }
     }
 
-    bool overflow_pending = false;
-    auto wait_for_overflow = [&]() {
-        if (!overflow_pending) return;
-        ctx_->WaitFence(fence_);
-        overflow_pending = false;
-    };
+    auto wait_for_overflow = [&]() { WaitTextureUploadOverflow(); };
     auto flush_cb = [&](bool allow_overlap = false) {
         if (!cb_open) return;
         tex_cache_.FlushAstcBatch(upload_cb_);
@@ -1993,7 +1988,7 @@ void ParallelRecorder::ResolveDrawTextures(const uint8_t* fastmem_base,
         const VkResult up_qr = ctx_->QueueSubmit(ctx_->graphics_queue, 1, &si, fence_);
         ctx_->UnlockQueue();
         if (up_qr != VK_SUCCESS) VkContext::StopOnGpuError("submit texture upload", up_qr);
-        overflow_pending = true;
+        upload_overflow_pending_ = true;
         cb_open = false;
         // Only a full staging buffer requires a mid-frame submit. Record the next
         // batch in the other slot only if the GPU has released its resources.
@@ -7561,12 +7556,16 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
         ctx_->BeginOneShot(upload_pool_, upload_cb_);
         cb_open = true;
     };
-    auto flush_cb = [&]() {
-        if (!cb_open) return;
+    auto flush_cb = [&](bool allow_overlap = false) {
+        if (!cb_open) {
+            if (!allow_overlap) WaitTextureUploadOverflow();
+            return;
+        }
         tex_cache_.FlushAstcBatch(upload_cb_);
         tex_cache_.FlushStaging();
         const auto end_upload = ctx_->EndCommandBuffer(upload_cb_);
         if (end_upload != VK_SUCCESS) VkContext::StopOnGpuError("end texture upload", end_upload);
+        WaitTextureUploadOverflow();
         ctx_->ResetFence(fence_);
         VkSubmitInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -7576,8 +7575,16 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
         const VkResult up_qr = ctx_->QueueSubmit(ctx_->graphics_queue, 1, &si, fence_);
         ctx_->UnlockQueue();
         if (up_qr != VK_SUCCESS) VkContext::StopOnGpuError("submit texture upload", up_qr);
-        ctx_->WaitFence(fence_);
+        upload_overflow_pending_ = true;
         cb_open = false;
+        const uint32_t other = cur_slot_ ^ 1u;
+        if (allow_overlap && (!IsSlotFenceSubmitted(other) ||
+            WaitSlotFenceHandle(other, SlotFenceGen(other), 0) == SlotFenceWaitResult::Signaled)) {
+            std::swap(upload_slots_[cur_slot_], upload_slots_[other]);
+            BindUploadSlot();
+        } else {
+            WaitTextureUploadOverflow();
+        }
         tex_cache_.ResetStagingForSlot(upload_slots_[cur_slot_]);
     };
 
@@ -10419,7 +10426,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                         cs_block_linear, bh_gobs, lin_pitch, tws, maxwell_gob,
                         tmap, &st_full, out_src_bytes);
                     if (!ok && st_full && cb_open) {
-                        flush_cb();
+                        flush_cb(/*allow_overlap=*/true);
                         ensure_cb();
                         st_full = false;
                         ok = tex_cache_.UploadGuest2DToImage(
@@ -10727,7 +10734,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                                     platform::Log("tex_cache: array layer exceeds staging capacity");
                                     break;
                                 }
-                                flush_cb();
+                                flush_cb(/*allow_overlap=*/true);
                                 ensure_cb();
                                 retried = true;
                             }
@@ -10796,7 +10803,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                                             platform::Log("tex_cache: sparse 3D volume exceeds staging capacity");
                                             break;
                                         }
-                                        flush_cb();
+                                        flush_cb(/*allow_overlap=*/true);
                                         ensure_cb();
                                         retried = true;
                                     }
@@ -10821,7 +10828,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                                     bool st_full = false;
                                     if (!tex_cache_.UploadDirtyPitchR8(upload_cb_, *cached, fastmem_base + fcpu, dy0, dy1, &st_full) &&
                                         st_full && cb_open) {
-                                        flush_cb();
+                                        flush_cb(/*allow_overlap=*/true);
                                         ensure_cb();
                                         tex_cache_.UploadDirtyPitchR8(upload_cb_, *cached, fastmem_base + fcpu, dy0, dy1, &st_full);
                                     }
@@ -10893,7 +10900,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
                                 tws, res_max_mip, static_cast<size_t>(tex_contig), maxwell_gob,
                                 {fastmem_base, translate_span, user, capture_reads_});
                             if (up == nullptr && staging_full && cb_open) {
-                                flush_cb();
+                                flush_cb(/*allow_overlap=*/true);
                                 ensure_cb();
                                 up = tex_cache_.UploadFromTic(
                                     upload_cb_, tex_gva, fastmem_base + tex_cpu,
@@ -11310,6 +11317,7 @@ void ParallelRecorder::ResolveComputeDispatches(const uint8_t* fastmem_base,
     if (io_cb_open == nullptr) {
         flush_cb();
     }
+    WaitTextureUploadOverflow();
 }
 
 } // namespace mariachii::gpu
