@@ -92,7 +92,9 @@ public:
     ParallelRecorder() = default;
     ~ParallelRecorder() { Shutdown(); }
 
-    bool Init(VkContext* ctx, uint64_t program_id = 0, bool prewarm = false);
+    using PrewarmProgressFn = shader::PipelineCache::PrewarmProgressFn;
+    bool Init(VkContext* ctx, uint64_t program_id = 0, bool prewarm = false,
+              PrewarmProgressFn progress_fn = nullptr, void* progress_user = nullptr);
 #ifdef MARIACHII_HOST_BUILD
     friend struct MipFeedbackTest;
     friend struct PresentShutdownTest;

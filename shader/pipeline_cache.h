@@ -131,8 +131,10 @@ struct PrewarmRecipe {
 // configured for VK_EXT_descriptor_buffer + VK_KHR_dynamic_rendering.
 class PipelineCache {
 public:
+    using PrewarmProgressFn = void(*)(void* user, size_t done, size_t total, const char* phase);
     bool Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
-              uint64_t program_id = 0, bool prewarm = false);
+              uint64_t program_id = 0, bool prewarm = false,
+              PrewarmProgressFn progress_fn = nullptr, void* progress_user = nullptr);
     void Shutdown();
     void SetFastComputeCompile(bool enabled) { fast_compute_compile_ = enabled; }
     VkPipelineCache DriverCache() const { return vk_pipe_cache_; }
@@ -371,7 +373,8 @@ private:
     void SaveDiskCache();
     void LoadRecipeCache();
     void SaveRecipeCache();
-    void PrewarmRecordedPipelines();
+    void PrewarmRecordedPipelines(PrewarmProgressFn progress_fn = nullptr,
+                                  void* progress_user = nullptr);
     void RecordRecipe(const PrewarmRecipe& recipe) const;
     bool CreateComputeObjects(uint64_t cs_gpu_va, const Switch2SpirvOutput& cs_out,
                               CompiledPipeline& cp, bool* out_transient_oom, bool prewarm) const;

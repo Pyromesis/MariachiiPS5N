@@ -273,7 +273,8 @@ PrewarmRecipe MakeMeshRecipe(uint64_t task_gpu_va, uint64_t mesh_gpu_va, uint64_
 } // namespace
 
 bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
-                         uint64_t program_id, bool prewarm) {
+                         uint64_t program_id, bool prewarm,
+                         PrewarmProgressFn progress_fn, void* progress_user) {
     ctx_ = ctx;
     pipe_layout_ = pipe_layout;
     color_format_ = color_format;
@@ -399,6 +400,9 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
             CompiledPipeline cp{};
             if (CreateComputeObjects(0, cs, cp, nullptr, true)) {
                 ++built;
+                if (progress_fn && (built == 1u || (built & 7u) == 0u)) {
+                    progress_fn(progress_user, built, 0u, "compute");
+                }
                 // Keep only the driver's cache entry. Guest reflection and
                 // workgroup-dependent keys are produced at dispatch as usual.
                 DestroyCompiledPipeline(cp);
@@ -407,6 +411,7 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
             ++failed;
             return false;
         });
+        if (progress_fn && built > 0u) progress_fn(progress_user, built, built, "compute");
         platform::Log("pipe_cache: compute prewarm built=%zu failed=%zu elapsed=%.1f ms",
                       built, failed, static_cast<double>(platform::NowNs() - start) / 1e6);
     } else if (ok) {
@@ -415,7 +420,7 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
     if (ok) {
         LoadRecipeCache();
         if (prewarm && vk_pipe_cache_ != VK_NULL_HANDLE) {
-            PrewarmRecordedPipelines();
+            PrewarmRecordedPipelines(progress_fn, progress_user);
         }
     }
     return ok;
@@ -601,7 +606,8 @@ void PipelineCache::RecordRecipe(const PrewarmRecipe& recipe) const {
     pthread_mutex_unlock(&recipe_mtx_);
 }
 
-void PipelineCache::PrewarmRecordedPipelines() {
+void PipelineCache::PrewarmRecordedPipelines(PrewarmProgressFn progress_fn,
+                                             void* progress_user) {
     if (!ctx_ || !ctx_->device) return;
     std::vector<PrewarmRecipe> list;
     {
@@ -611,10 +617,19 @@ void PipelineCache::PrewarmRecordedPipelines() {
     }
     if (list.empty()) return;
     const uint64_t start = platform::NowNs();
+    if (progress_fn) progress_fn(progress_user, 0u, list.size(), "pipelines");
     std::vector<PrewarmRecipe> keep;
     keep.reserve(list.size());
     size_t built = 0, failed = 0, skipped = 0, deferred = 0;
+    uint64_t last_ui_ns = start;
     for (size_t idx = 0; idx < list.size(); ++idx) {
+        if (progress_fn) {
+            const uint64_t now_ns = platform::NowNs();
+            if (idx == 0u || idx + 1u == list.size() || now_ns - last_ui_ns >= 60'000'000ull) {
+                progress_fn(progress_user, idx + 1u, list.size(), "pipelines");
+                last_ui_ns = now_ns;
+            }
+        }
         const PrewarmRecipe& r = list[idx];
         uint64_t avail = 0;
         if (platform::GetCachedDmStats(&avail) && avail < kRecipeMinFreeDmBytes) {
