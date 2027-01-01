@@ -2102,6 +2102,7 @@ private:
     };
     static constexpr size_t kMaxPendingPresents = 4;
     pthread_t present_thread_{};
+    bool present_thread_created_ = false;
     bool present_thread_running_ = false;
     bool present_stop_ = false;
     bool present_active_ = false;

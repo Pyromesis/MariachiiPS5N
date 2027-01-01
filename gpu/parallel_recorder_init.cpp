@@ -1499,6 +1499,7 @@ void ParallelRecorder::EnsurePresentThreadStarted() {
         present_stop_ = false;
         present_active_ = false;
         if (pthread_create(&present_thread_, nullptr, PresentThreadEntry, this) == 0) {
+            present_thread_created_ = true;
             present_thread_running_ = true;
         }
     }
@@ -1519,9 +1520,18 @@ void ParallelRecorder::StopPresentThread() {
     pthread_mutex_lock(&present_mtx_);
     present_stop_ = true;
     pthread_cond_broadcast(&present_work_cv_);
+    const bool join_thread = present_thread_created_;
+    if (!join_thread) {
+        while (!present_queue_.empty() || present_active_) {
+            pthread_cond_wait(&present_space_cv_, &present_mtx_);
+        }
+    }
     pthread_mutex_unlock(&present_mtx_);
-    pthread_join(present_thread_, nullptr);
+    if (join_thread) {
+        pthread_join(present_thread_, nullptr);
+    }
     pthread_mutex_lock(&present_mtx_);
+    present_thread_created_ = false;
     present_thread_running_ = false;
     present_active_ = false;
     present_queue_.clear();
