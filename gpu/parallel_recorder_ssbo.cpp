@@ -1914,7 +1914,10 @@ bool ParallelRecorder::GrowGpuWrittenSsbo(uint32_t eidx, uint32_t new_sz, uint32
     e.size = new_sz;
     e.pool_sz = npsz;
     e.active_slot = 0u;
-    e.cached_vidx = UINT32_MAX;
+    if (e.cached_vidx != UINT32_MAX) {
+        mem_versions_.RemoveEntry(e.cached_vidx);
+        e.cached_vidx = UINT32_MAX;
+    }
     e.block_hashes.clear();
 
     if (now_large) {

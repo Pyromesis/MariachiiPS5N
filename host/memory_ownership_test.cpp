@@ -274,23 +274,24 @@ void TestVersionIndexPressure() {
         t.MarkGpuWriter(i, i == 50 ? 1 : 2, 1);
         t.MarkGpuReader(i, 0, 7);
     }
-    CHECK(bind(3000, 0x20000000) == UINT32_MAX, "live readers must block all eviction");
+    const uint32_t kExtraId = MemoryVersionTable::kMaxEntries + 1000u;
+    CHECK(bind(kExtraId + 0u, 0x20000000) == UINT32_MAX, "live readers must block all eviction");
     t.AddCpuReader(0);
     t.MarkGpuReader(1, 1, 5);
     CHECK(t.TryReserveCow(2, 0, 4096, 4096, 4096, 1, 5), "hold retained backing");
     auto free = [](uint64_t, uint32_t) {};
     t.ReclaimCompletedSlot(0, 7, free);
-    CHECK(bind(3000, 0x20000000) == 50, "evict the oldest writer, not the lowest index");
+    CHECK(bind(kExtraId + 0u, 0x20000000) == 50, "evict the oldest writer, not the lowest index");
     t.MarkGpuWriter(50, 3, 1);
-    CHECK(bind(3001, 0x21000000) == 3, "pinned readers and retained backing must survive ties");
+    CHECK(bind(kExtraId + 1u, 0x21000000) == 3, "pinned readers and retained backing must survive ties");
     t.MarkGpuReader(3, 0, 9);
     t.ReleaseCpuReader(0);
-    CHECK(bind(3002, 0x22000000) == 0, "released CPU reader returns to eviction order");
+    CHECK(bind(kExtraId + 2u, 0x22000000) == 0, "released CPU reader returns to eviction order");
     t.MarkGpuReader(0, 0, 9);
     t.ReclaimCompletedSlot(1, 5, free);
-    CHECK(bind(3003, 0x23000000) == 1, "retired GPU reader returns to eviction order");
+    CHECK(bind(kExtraId + 3u, 0x23000000) == 1, "retired GPU reader returns to eviction order");
     t.MarkGpuReader(1, 0, 9);
-    CHECK(bind(3004, 0x24000000) == 2, "retired COW returns to eviction order");
+    CHECK(bind(kExtraId + 4u, 0x24000000) == 2, "retired COW returns to eviction order");
 }
 
 // 5. RemapDuringPreparation:
@@ -680,6 +681,107 @@ void TestContract01FrameChannelAndMidRb() {
     CHECK(!ch.Retire(t1), "stale ticket 1 cannot retire ticket 4");
 }
 
+// 17. NoncontiguousBackingNoPhantomAlias:
+// A 16 MiB discontinuous GPU buffer with a 64 KiB first contiguous span must not claim a
+// phantom 16 MiB contiguous physical interval and falsely promote unrelated buffers to strict sync,
+// while still catching true aliases inside its actual contiguous span.
+void TestNoncontiguousBackingNoPhantomAlias() {
+    MemoryVersionTable tbl;
+    constexpr uint64_t kPhysBase = 0x50000000ull;
+    constexpr uint32_t kTotalSz = 16u * 1024u * 1024u;
+    constexpr uint32_t kFirstContig = 65536u;
+    const uint32_t idx_disc = tbl.RegisterOrUpdate(
+        0x1300000000ull, kTotalSz, BackingKey{kPhysBase, 1u, kFirstContig, true},
+        0u, kTotalSz, VisibilityClass::CpuVisibleStrict);
+    const uint32_t idx_unrel = tbl.RegisterOrUpdate(
+        0x1400000000ull, 4096u, BackingKey{kPhysBase + (1u << 20), 1u, 4096u, false},
+        kTotalSz, 4096u, VisibilityClass::GpuOnly);
+    const uint32_t idx_real_alias = tbl.RegisterOrUpdate(
+        0x1500000000ull, 4096u, BackingKey{kPhysBase + 4096u, 1u, 4096u, false},
+        kTotalSz + 4096u, 4096u, VisibilityClass::GpuOnly);
+    CHECK(idx_disc != UINT32_MAX && idx_unrel != UINT32_MAX && idx_real_alias != UINT32_MAX,
+          "register noncontiguous and candidate ranges");
+    CHECK(tbl.Entry(idx_unrel)->vis_class == VisibilityClass::GpuOnly,
+          "unrelated buffer beyond contiguous span must stay GpuOnly");
+    CHECK((tbl.Entry(idx_unrel)->flags & kVerAliased) == 0u,
+          "unrelated buffer beyond contiguous span must not be marked aliased");
+    CHECK(tbl.Entry(idx_real_alias)->vis_class == VisibilityClass::CpuVisibleStrict,
+          "true alias inside contiguous span must still promote to CpuVisibleStrict");
+}
+
+// 18. AliasedWarmupRelaxationAndZombieRemoval:
+// Two live overlapping ranges that start CpuVisibleStrict during warmup must both relax cleanly
+// to GpuOnly once both report GpuOnly (breaking mutual deadlock), and RemoveEntry on a grown/evicted
+// zombie entry must prevent it from promoting a newer GpuOnly replacement at the same address.
+void TestAliasedWarmupRelaxationAndZombieRemoval() {
+    MemoryVersionTable tbl;
+    constexpr uint64_t kPhys = 0x60000000ull;
+    // Mutual warmup relaxation
+    const uint32_t a = tbl.RegisterOrUpdate(0x21000000ull, 4096u, BackingKey{kPhys, 1u, 4096u, false},
+                                            0u, 4096u, VisibilityClass::CpuVisibleStrict);
+    const uint32_t b = tbl.RegisterOrUpdate(0x22000000ull, 4096u, BackingKey{kPhys, 1u, 4096u, false},
+                                            4096u, 4096u, VisibilityClass::CpuVisibleStrict);
+    CHECK((tbl.Entry(a)->flags & kVerAliased) != 0u && (tbl.Entry(b)->flags & kVerAliased) != 0u,
+          "overlapping warmup entries marked aliased");
+    // Frame 3: both settle to GpuOnly -> B drops immediately, then A drops on next update (no deadlock!)
+    tbl.RegisterOrUpdate(0x21000000ull, 4096u, BackingKey{kPhys, 1u, 4096u, false},
+                         0u, 4096u, VisibilityClass::GpuOnly);
+    tbl.RegisterOrUpdate(0x22000000ull, 4096u, BackingKey{kPhys, 1u, 4096u, false},
+                         4096u, 4096u, VisibilityClass::GpuOnly);
+    CHECK(tbl.Entry(b)->vis_class == VisibilityClass::GpuOnly,
+          "second overlapping entry relaxes to GpuOnly once peer own_vis_class is GpuOnly");
+    tbl.RegisterOrUpdate(0x21000000ull, 4096u, BackingKey{kPhys, 1u, 4096u, false},
+                         0u, 4096u, VisibilityClass::GpuOnly);
+    CHECK(tbl.Entry(a)->vis_class == VisibilityClass::GpuOnly,
+          "first overlapping entry relaxes to GpuOnly without mutual warmup deadlock");
+
+    // Zombie removal on SSBO grow (256 B -> 4096 B)
+    const uint32_t z = tbl.RegisterOrUpdate(0x23000000ull, 256u, BackingKey{kPhys + 0x10000ull, 1u, 256u, false},
+                                            8192u, 256u, VisibilityClass::CpuVisibleStrict);
+    CHECK(tbl.RemoveEntry(z), "RemoveEntry unlinks retired grown SSBO");
+    const uint32_t grown = tbl.RegisterOrUpdate(0x23000000ull, 4096u, BackingKey{kPhys + 0x10000ull, 1u, 4096u, false},
+                                                12288u, 4096u, VisibilityClass::GpuOnly);
+    CHECK(tbl.Entry(grown)->vis_class == VisibilityClass::GpuOnly,
+          "grown GpuOnly entry must not be promoted by removed zombie predecessor");
+    CHECK((tbl.Entry(grown)->flags & kVerAliased) == 0u,
+          "grown entry has no phantom alias after zombie removal");
+}
+
+void TestLazyVictimRebuildAfterFastTouchAndReclaim() {
+    MemoryVersionTable tbl;
+    auto bind = [&](uint32_t id, uint64_t phys) {
+        return tbl.RegisterOrUpdate(0x300000000ull + (uint64_t{id} << 16), 4096u,
+                                    BackingKey{phys, 1u, 4096u, false}, 0u, 4096u,
+                                    VisibilityClass::GpuOnly);
+    };
+    // Fill table while performing steady-state TouchGpuWriterReaderFast calls (victim_dirty_ stays true).
+    for (uint32_t i = 0u; i < MemoryVersionTable::kMaxEntries; ++i) {
+        const uint32_t idx = bind(i, 0x50000000ull + uint64_t{i} * 0x2000ull);
+        CHECK(idx == i, "lazy fill slot index");
+        const uint64_t wseq = (i == 77u) ? 2ull : ((i == 120u) ? 2ull : 5ull);
+        tbl.TouchGpuWriterReaderFast(idx, wseq, 1u, 0u, 100u);
+    }
+    auto noop_free = [](uint64_t, uint32_t) {};
+    // Reclaim slot 0 so all entries become idle; pin entry 77 with COW so entry 120 wins the tie.
+    tbl.MarkGpuReader(77u, 1u, 101u);
+    CHECK(tbl.TryReserveCow(77u, 0u, 4096u, 4096u, 4096u, 1u, 101u), "lazy COW pin");
+    tbl.ReclaimCompletedSlot(0u, 100u, noop_free);
+    const uint32_t kExtraId = MemoryVersionTable::kMaxEntries + 1000u;
+    CHECK(bind(kExtraId + 0u, 0x90000000ull) == 120u,
+          "lazy rebuild must evict lowest-index oldest unpinned writer (120)");
+    // Release entry 77's COW while table is already full (tests incremental UpdateVictimNow path).
+    tbl.ReclaimCompletedSlot(1u, 101u, noop_free);
+    tbl.TouchGpuWriterReaderFast(120u, 9ull, 1u, 0u, 200u);
+    CHECK(bind(kExtraId + 1u, 0x90002000ull) == 77u,
+          "incremental update after lazy rebuild must evict newly-unpinned writer (77)");
+    // Verify active reader pinning across all slots still returns UINT32_MAX.
+    for (uint32_t i = 0u; i < MemoryVersionTable::kMaxEntries; ++i) {
+        tbl.TouchGpuWriterReaderFast(i, 12ull, 1u, 0u, 300u);
+    }
+    CHECK(bind(kExtraId + 2u, 0x90004000ull) == UINT32_MAX,
+          "lazy/incremental full table with live readers must refuse eviction");
+}
+
 } // namespace
 
 int main() {
@@ -699,6 +801,9 @@ int main() {
     TestLargeSemCountOver512NoOverflow();
     TestSyncTraceHeaderAndMode2Probe();
     TestContract01FrameChannelAndMidRb();
+    TestNoncontiguousBackingNoPhantomAlias();
+    TestAliasedWarmupRelaxationAndZombieRemoval();
+    TestLazyVictimRebuildAfterFastTouchAndReclaim();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "memory_ownership_test: %d FAILED\n", g_failures);
