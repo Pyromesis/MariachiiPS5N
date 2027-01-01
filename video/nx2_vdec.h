@@ -55,7 +55,7 @@ public:
     using ResolveImageFn = bool (*)(uint32_t image_id, VdecImageTarget* out, void* user);
     using WriteGuestFn = void (*)(uint64_t guest_addr, bool is_gpu_va, const uint8_t* src, size_t len, void* user);
     using OnProgressFn = void (*)(uint32_t completed_count, bool signal_input_ready, void* user);
-    using WaitFenceFn = void (*)(uint32_t syncpt, uint32_t val, void* user);
+    using WaitFenceFn = bool (*)(uint32_t syncpt, uint32_t val, void* user);
     using PitchFrameFn = void (*)(uint32_t image_id, bool wrote_pitch, void* user);
 
     Nx2VideoEngine() = default;
@@ -97,6 +97,8 @@ public:
 
     // Drains GPU VA ranges written by the decoder thread for main-GPU-thread TextureCache invalidation.
     void DrainTextureInvalidations(std::vector<std::pair<uint64_t, uint64_t>>& out);
+    // Drains GPU VA ranges written in native (block-linear) order so the GPU can sample them directly.
+    void DrainNativeOrderWrites(std::vector<std::pair<uint64_t, uint64_t>>& out);
 
     bool HasInputRoom() const;
     uint32_t CompletedSyncpt() const { return syncpt_cur_.load(std::memory_order_acquire); }
@@ -124,6 +126,11 @@ private:
         uint64_t pts_us = 0;
         uint64_t frame_interval_us = 0;
         bool end = false;
+    };
+
+    struct FreeImg {
+        uint32_t id = 0;
+        bool fence_done = false; // syncpt already accounted when handed back after Stop/teardown
     };
 
     static void* WorkerEntry(void* arg);
@@ -206,9 +213,10 @@ private:
     std::deque<DecodedPic> decoded_;
     std::vector<uint32_t> registered_imgs_;
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> release_fences_;
-    std::deque<uint32_t> free_imgs_;
+    std::deque<FreeImg> free_imgs_;
     std::deque<VdecOutputInfo> outputs_;
     std::vector<std::pair<uint64_t, uint64_t>> pending_tex_invals_;
+    std::vector<std::pair<uint64_t, uint64_t>> pending_native_order_writes_;
 };
 
 } // namespace mariachii::video

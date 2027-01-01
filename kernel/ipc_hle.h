@@ -887,6 +887,7 @@ private:
         uint32_t pref[16]{};
         bool gpu_read = false;
         bool pitch_frame = false;
+        bool is_chat_camera = false;
         uint32_t gpu_maps = 0;
         bool mapped_here = false;
         bool primary_mapped = false;

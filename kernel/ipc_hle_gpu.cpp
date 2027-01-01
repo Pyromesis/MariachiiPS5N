@@ -2480,7 +2480,13 @@ void IpcHle::RenderSealedFrame() {
         }
         auto& dma_invals_copy = frame.invalidations;
         std::vector<std::pair<uint64_t, uint64_t>> vdec_invals;
-        for (auto& kv : vdec_sessions_) { if (kv.second) kv.second->engine.DrainTextureInvalidations(vdec_invals); }
+        std::vector<std::pair<uint64_t, uint64_t>> vdec_native_writes;
+        for (auto& kv : vdec_sessions_) {
+            if (kv.second) {
+                kv.second->engine.DrainTextureInvalidations(vdec_invals);
+                kv.second->engine.DrainNativeOrderWrites(vdec_native_writes);
+            }
+        }
         std::vector<std::pair<uint64_t, uint64_t>> host1x_cpu_invals;
         pthread_mutex_lock(&remap_inval_mtx_);
         if (!pending_host1x_cpu_invals_.empty()) {
@@ -2508,6 +2514,9 @@ void IpcHle::RenderSealedFrame() {
         }
         if (!vdec_invals.empty()) {
             recorder_->InvalidateTextureRanges(vdec_invals.data(), vdec_invals.size(), /*unlink_stale_rts=*/true);
+        }
+        if (!vdec_native_writes.empty()) {
+            recorder_->MarkNativeOrderRanges(vdec_native_writes.data(), vdec_native_writes.size());
         }
         const size_t dma_count = dma_invals_copy.size();
         std::vector<std::pair<uint64_t, uint64_t>> sparse_map_notifies;

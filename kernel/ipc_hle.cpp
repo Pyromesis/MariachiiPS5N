@@ -294,9 +294,16 @@ DecoderImageLayout CalcDecoderImageLayout(const uint32_t* pref) {
     l.height = (pref[2] >> 16) + 1u;
     l.is_nv12 = (l.code == 1u || l.code == 4u);
     l.is_bgra = (l.code == 2u || l.code == 5u);
-    l.pitch = align_up(static_cast<uint64_t>(l.width) * (l.is_nv12 ? 1ull : 4ull), 64ull);
-    l.chroma_offset = l.pitch * align_up(static_cast<uint64_t>(l.height), 128ull);
-    l.size = l.chroma_offset + (l.is_nv12 ? l.pitch * align_up((static_cast<uint64_t>(l.height) + 1ull) / 2ull, 128ull) : 0ull);
+    const bool is_pitch_linear = (l.code >= 1u && l.code <= 3u) || l.code == 10u || l.code == 11u;
+    if (is_pitch_linear) {
+        l.pitch = align_up(static_cast<uint64_t>(l.width) * (l.is_nv12 ? 1ull : 4ull), 256ull);
+        l.chroma_offset = l.pitch * static_cast<uint64_t>(l.height);
+        l.size = l.chroma_offset + (l.is_nv12 ? l.pitch * ((static_cast<uint64_t>(l.height) + 1ull) / 2ull) : 0ull);
+    } else {
+        l.pitch = align_up(static_cast<uint64_t>(l.width) * (l.is_nv12 ? 1ull : 4ull), 64ull);
+        l.chroma_offset = l.pitch * align_up(static_cast<uint64_t>(l.height), 128ull);
+        l.size = l.chroma_offset + (l.is_nv12 ? l.pitch * align_up((static_cast<uint64_t>(l.height) + 1ull) / 2ull, 128ull) : 0ull);
+    }
     return l;
 }
 
@@ -919,17 +926,20 @@ void IpcHle::InitVdecEngine(VdecSession* sess) {
             }
         },
         sess);
-    sess->engine.SetWaitFenceFn([](uint32_t sp, uint32_t val, void* u) {
+    sess->engine.SetWaitFenceFn([](uint32_t sp, uint32_t val, void* u) -> bool {
         const auto* s = static_cast<const VdecSession*>(u);
         const auto* self = s->owner;
-        if (!self || sp >= kMaxSyncpoints) return;
-        const uint64_t deadline = platform::NowNs() + 100'000'000ull;
+        if (!self || sp >= kMaxSyncpoints) return false;
+        // This is just a wait slice. The decoder keeps the release pending
+        // until its counter actually advances, including across a menu pause.
+        const uint64_t deadline = platform::NowNs() + 10'000'000ull;
         while (!self->gpu_stop_) {
             const uint32_t cur = __atomic_load_n(&self->syncpoints_[sp], __ATOMIC_ACQUIRE);
-            if (static_cast<int32_t>(cur - val) >= 0) break;
+            if (static_cast<int32_t>(cur - val) >= 0) return true;
             if (platform::NowNs() >= deadline) break;
             usleep(1000);
         }
+        return false;
     });
     sess->engine.SetPitchFrameFn([](uint32_t img_id, bool wrote_pitch, void* u) {
         const auto* s = static_cast<const VdecSession*>(u);
@@ -2697,8 +2707,15 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             if (tipc_cmd == 991) { // CalculateDecoderImagePoolBuffer(pref[16], count) -> u64 size, u64 align
                 const auto l = CalcDecoderImageLayout(tipc_args);
                 const uint32_t count = tipc_args[16] ? tipc_args[16] : 1u;
-                const uint64_t sz = l.size * static_cast<uint64_t>(count);
-                const uint64_t align = 64ull * 128ull;
+                constexpr uint32_t kMaxDecoderPoolImgs = 128u;
+                constexpr uint64_t kMaxDecoderPoolBytes = 512ull * 1024ull * 1024ull;
+                if (count > kMaxDecoderPoolImgs || l.size == 0ull ||
+                    static_cast<uint64_t>(count) > kMaxDecoderPoolBytes / l.size) {
+                    WriteTipcResponse(tls, msg_type, 0x1c226fu, 0, nullptr, 0);
+                    return kResultSuccess;
+                }
+                const uint64_t sz = (l.size * static_cast<uint64_t>(count) + 4095ull) & ~4095ull;
+                const uint64_t align = 4096ull;
                 const uint32_t out[4] = {static_cast<uint32_t>(sz), static_cast<uint32_t>(sz >> 32),
                                          static_cast<uint32_t>(align), static_cast<uint32_t>(align >> 32)};
                 platform::Log("ipc: [TIPC] nx2:gsv 991 code=%u %ux%u count=%u -> size=0x%llx",
@@ -2818,6 +2835,14 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const uint32_t count = tipc_args[16] ? tipc_args[16] : 1u;
                 const uint32_t mem_id = tipc_args[17];
                 const auto l = CalcDecoderImageLayout(tipc_args);
+                constexpr uint32_t kMaxDecoderPoolImgs = 128u;
+                constexpr uint64_t kMaxDecoderPoolBytes = 512ull * 1024ull * 1024ull;
+                if (count > kMaxDecoderPoolImgs || l.size == 0ull ||
+                    static_cast<uint64_t>(count) > kMaxDecoderPoolBytes / l.size ||
+                    count > (UINT32_MAX - next_nvmap_handle_)) {
+                    WriteTipcResponse(tls, msg_type, 0x1c226fu, 0, nullptr, 0);
+                    return kResultSuccess;
+                }
                 const uint32_t first = next_nvmap_handle_;
                 next_nvmap_handle_ += count;
                 uint64_t mem_addr = 0;
@@ -2846,26 +2871,47 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             if (tipc_cmd == 961) { // GetCpuUserImageDescriptor(id) -> 32 words
                 const uint32_t id = tipc_args[0];
                 uint32_t words[32]{};
+                bool found_cpu_img = false;
                 pthread_mutex_lock(&vdec_img_mtx_);
                 for (const auto& img : decoder_imgs_) {
                     if (img.id == id) {
-                        const auto l = CalcDecoderImageLayout(img.pref);
-                        words[0] = l.is_nv12 ? 0xAu : (l.is_bgra ? 0x9u : 0x8u);
-                        words[2] = static_cast<uint32_t>(img.offset);
-                        words[4] = static_cast<uint32_t>(l.pitch);
-                        if (l.is_nv12) {
-                            words[6] = static_cast<uint32_t>(img.offset + l.chroma_offset);
-                            words[8] = static_cast<uint32_t>(l.pitch);
+                        if (img.is_chat_camera) {
+                            const auto l = calc_native_img_layout(img.pref, 1u);
+                            words[0] = 0x8u;
+                            words[2] = static_cast<uint32_t>(img.offset);
+                            words[4] = static_cast<uint32_t>(l.pitch);
+                        } else {
+                            const auto l = CalcDecoderImageLayout(img.pref);
+                            words[0] = l.is_nv12 ? 0xAu : (l.is_bgra ? 0x9u : 0x8u);
+                            words[2] = static_cast<uint32_t>(img.offset);
+                            words[4] = static_cast<uint32_t>(l.pitch);
+                            if (l.is_nv12) {
+                                words[6] = static_cast<uint32_t>(img.offset + l.chroma_offset);
+                                words[8] = static_cast<uint32_t>(l.pitch);
+                            }
                         }
+                        found_cpu_img = true;
                         break;
+                    }
+                }
+                if (!found_cpu_img) {
+                    for (const auto& img : native_imgs_) {
+                        if (img.id == id) {
+                            const auto l = calc_native_img_layout(img.pref, 1u);
+                            words[0] = 0x8u;
+                            words[2] = static_cast<uint32_t>(img.offset);
+                            words[4] = static_cast<uint32_t>(l.pitch);
+                            found_cpu_img = true;
+                            break;
+                        }
                     }
                 }
                 pthread_mutex_unlock(&vdec_img_mtx_);
                 static uint32_t s_961_logs = 0;
-                if (s_961_logs < 4u) {
+                if (s_961_logs < 8u) {
                     ++s_961_logs;
-                    platform::Log("ipc: [TIPC] nx2:gsv 961 img=%u -> kind=0x%x off=0x%x pitch=0x%x coff=0x%x",
-                                  id, words[0], words[2], words[4], words[6]);
+                    platform::Log("ipc: [TIPC] nx2:gsv 961 img=%u found=%d -> kind=0x%x off=0x%x pitch=0x%x coff=0x%x",
+                                  id, found_cpu_img ? 1 : 0, words[0], words[2], words[4], words[6]);
                 }
                 WriteTipcResponse(tls, msg_type, 0, 0, words, 32);
                 return kResultSuccess;
@@ -2896,6 +2942,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 uint64_t map_size = 0;
                 bool map_is_alias = false;
                 bool need_gmmu_map = false;
+                bool decoder_oob = false;
                 bool need_relayout = false;
                 uint64_t relayout_cpu_va = 0;
                 uint32_t relayout_pref[16]{};
@@ -2903,16 +2950,28 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 for (auto& img : decoder_imgs_) {
                     if (img.id == id) {
                         found = true;
-                        img.gpu_read = true;
                         uint64_t cpu_addr = 0;
+                        uint64_t mem_base_addr = 0;
                         bool mem_is_gpu = false;
+                        bool mem_found = false;
                         for (const auto& m : native_mems_) {
                             if (m.id == img.mem_id) {
-                                cpu_addr = m.addr != 0 ? (m.addr + img.offset) : 0ull;
-                                mem_is_gpu = m.is_gpu_va;
+                                mem_found = true;
+                                if (m.size != 0ull && (img.offset > m.size || img.size > m.size - img.offset)) {
+                                    decoder_oob = true;
+                                } else {
+                                    mem_base_addr = m.addr;
+                                    cpu_addr = m.addr != 0 ? (m.addr + img.offset) : 0ull;
+                                    mem_is_gpu = m.is_gpu_va;
+                                }
                                 break;
                             }
                         }
+                        if (!mem_found || decoder_oob) {
+                            decoder_oob = true;
+                            break;
+                        }
+                        if (!img.is_chat_camera) img.gpu_read = true;
                         uint64_t gpu_addr = 0;
                         if (is_map && cpu_addr != 0 && img.size != 0) {
                             const uint64_t backing_cpu = mem_is_gpu ? TranslateGpuVaLockFree(cpu_addr) : cpu_addr;
@@ -2937,7 +2996,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             map_cpu_va = backing_cpu;
                             map_size = img.size;
                         }
-                        if (img.pitch_frame && cpu_addr != 0) {
+                        if (!img.is_chat_camera && img.pitch_frame && cpu_addr != 0) {
                             const uint64_t backing = mem_is_gpu ? TranslateGpuVaLockFree(cpu_addr) : cpu_addr;
                             if (backing >= 0x100000ull && backing < memory::kFastmemSize) {
                                 need_relayout = true;
@@ -2947,10 +3006,18 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             }
                         }
                         fill_desc(gpu_addr, img.offset, img.size, img.pref[2]);
+                        if (!is_map && img.is_chat_camera && mem_base_addr != 0ull) {
+                            words[2] = static_cast<uint32_t>(mem_base_addr);
+                            words[3] = static_cast<uint32_t>(mem_base_addr >> 32);
+                        }
                         break;
                     }
                 }
                 pthread_mutex_unlock(&vdec_img_mtx_);
+                if (decoder_oob) {
+                    WriteTipcResponse(tls, msg_type, 0x1c226fu, 0, nullptr, 0);
+                    return kResultSuccess;
+                }
                 if (need_relayout && fastmem_base_ != nullptr) {
                     const auto rl = CalcDecoderImageLayout(relayout_pref);
                     if (!rl.is_nv12 && rl.size > 0 && rl.size <= 32ull * 1024 * 1024 && rl.pitch >= 4 &&
@@ -2960,11 +3027,13 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                         if (rl.is_bgra) {
                             for (size_t k = 0; k + 3 < lin.size(); k += 4) std::swap(lin[k], lin[k + 2]);
                         }
-                        std::vector<uint8_t> tiled(lin.size(), 0);
+                        const uint64_t tiled_sz = rl.pitch * ((static_cast<uint64_t>(rl.height) + 127ull) & ~127ull);
+                        std::vector<uint8_t> tiled(static_cast<size_t>(std::max<uint64_t>(lin.size(), tiled_sz)), 0);
                         gpu::SwizzleBlockLinear(tiled.data(), lin.data(),
                                                 static_cast<uint32_t>(rl.pitch / 4u), rl.height, 4u, 16u);
-                        std::memcpy(fastmem_base_ + relayout_cpu_va, tiled.data(), tiled.size());
-                        cpu::MarkGuestDirtyPages(ActiveDirtyPages(), relayout_cpu_va, tiled.size());
+                        const size_t copy_sz = std::min<size_t>(tiled.size(), static_cast<size_t>(rl.size));
+                        std::memcpy(fastmem_base_ + relayout_cpu_va, tiled.data(), copy_sz);
+                        cpu::MarkGuestDirtyPages(ActiveDirtyPages(), relayout_cpu_va, copy_sz);
                     }
                 }
                 if (is_map && need_gmmu_map && map_gpu_va != 0 && map_cpu_va != 0 &&
@@ -3103,7 +3172,51 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
                 return kResultSuccess;
             }
-            if (tipc_cmd == 429 || tipc_cmd == 1211 ||
+            if (tipc_cmd == 1211) {
+                const uint32_t count = tipc_args[16] ? tipc_args[16] : 1u;
+                const uint32_t mem_id = tipc_args[17];
+                const uint64_t img_sz = calc_native_img_size(tipc_args);
+                const uint32_t id = next_nvmap_handle_;
+                next_nvmap_handle_ += count;
+                uint64_t zero_cpu_va = 0ull;
+                uint64_t zero_bytes = 0ull;
+                pthread_mutex_lock(&vdec_img_mtx_);
+                for (uint32_t i = 0; i < count; ++i) {
+                    DecoderImgEntry e{};
+                    e.id = id + i;
+                    e.mem_id = mem_id;
+                    e.offset = img_sz * static_cast<uint64_t>(i);
+                    e.size = img_sz;
+                    e.is_chat_camera = true;
+                    std::memcpy(e.pref, tipc_args, sizeof(e.pref));
+                    decoder_imgs_.push_back(e);
+                }
+                for (const auto& m : native_mems_) {
+                    if (m.id == mem_id && m.addr != 0ull) {
+                        const uint64_t backing = m.is_gpu_va ? TranslateGpuVaLockFree(m.addr) : m.addr;
+                        const uint64_t total_sz = img_sz * static_cast<uint64_t>(count);
+                        const uint64_t cap_sz = (m.size != 0ull && m.size < total_sz) ? m.size : total_sz;
+                        if (backing >= 0x100000ull && backing < memory::kFastmemSize &&
+                            cap_sz > 0ull && cap_sz <= 64ull * 1024ull * 1024ull &&
+                            backing + cap_sz < memory::kFastmemSize) {
+                            zero_cpu_va = backing;
+                            zero_bytes = cap_sz;
+                        }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&vdec_img_mtx_);
+                if (fastmem_base_ != nullptr && zero_cpu_va != 0ull && zero_bytes != 0ull) {
+                    std::memset(fastmem_base_ + zero_cpu_va, 0, static_cast<size_t>(zero_bytes));
+                    cpu::MarkGuestDirtyPages(ActiveDirtyPages(), zero_cpu_va, static_cast<size_t>(zero_bytes));
+                }
+                platform::Log("ipc: [TIPC] nx2:gsv 1211 chat camera pool %u..%u dims=0x%x size=0x%llx mem=%u zeroed=0x%llx",
+                              id, id + count - 1u, tipc_args[2], static_cast<unsigned long long>(img_sz),
+                              mem_id, static_cast<unsigned long long>(zero_bytes));
+                WriteTipcResponse(tls, msg_type, 0, 0, &id, 1);
+                return kResultSuccess;
+            }
+            if (tipc_cmd == 429 ||
                 tipc_cmd == 311 || tipc_cmd == 321 || tipc_cmd == 615 || tipc_cmd == 811 || tipc_cmd == 1611) {
                 const uint32_t count = tipc_args[16] ? tipc_args[16] : 1u;
                 const uint32_t mem_id = tipc_args[17];
@@ -3190,8 +3303,9 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
                 return kResultSuccess;
             }
-            if (tipc_cmd == 101) { // Configure(A/X: codec MIME or raw H.264 Annex-B SPS/PPS, u32 w, u32 h, u32 rate, u32)
+            if (tipc_cmd == 101) { // Configure(A/X: codec MIME, raw H.264 Annex-B SPS/PPS, or ISO-14496-15 avcC)
                 char codec[64]{};
+                std::vector<uint8_t> annexb_cfg;
                 const uint8_t* cfg_ptr = nullptr;
                 size_t cfg_sz = 0;
                 uint64_t baddr = 0, bsz = 0;
@@ -3199,25 +3313,20 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                     fastmem_base_ != nullptr && baddr >= 0x100000ull && baddr < 0x3F80000000ull && bsz <= 65536ull) {
                     const uint8_t* raw_b = fastmem_base_ + baddr;
                     const size_t raw_n = static_cast<size_t>(bsz);
-                    const size_t n = raw_n < 63u ? raw_n : 63u;
-                    std::memcpy(codec, raw_b, n);
-                    codec[n] = '\0';
-                    if (codec[0] == '\0') {
-                        // Scan raw buffer for MIME substring if preceded by a NUL byte
-                        const char* raw = reinterpret_cast<const char*>(raw_b);
-                        static const char* kMimes[] = {"video/av01", "video/av1", "video/vp9", "video/vp8", "video/avc", "video/hevc"};
-                        for (const char* m : kMimes) {
-                            const size_t ml = std::strlen(m);
-                            for (size_t k = 0; k + ml <= raw_n; ++k) {
-                                if (std::memcmp(raw + k, m, ml) == 0) {
-                                    std::memcpy(codec, m, ml + 1u);
-                                    break;
-                                }
+                    // 1) Scan for known ASCII MIME strings anywhere in the buffer (never treat binary as MIME).
+                    static const char* kMimes[] = {"video/av01", "video/av1", "video/vp9", "video/vp8", "video/avc", "video/hevc"};
+                    const char* raw = reinterpret_cast<const char*>(raw_b);
+                    for (const char* m : kMimes) {
+                        const size_t ml = std::strlen(m);
+                        for (size_t k = 0; k + ml <= raw_n; ++k) {
+                            if (std::memcmp(raw + k, m, ml) == 0) {
+                                std::memcpy(codec, m, ml + 1u);
+                                break;
                             }
-                            if (codec[0] != '\0') break;
                         }
+                        if (codec[0] != '\0') break;
                     }
-                    // Detect raw H.264 Annex-B SPS/PPS parameter sets passed directly in Configure buffer.
+                    // 2) Detect raw H.264 Annex-B SPS/PPS parameter sets
                     if (codec[0] == '\0') {
                         const bool sc3 = (raw_n >= 4u && raw_b[0] == 0 && raw_b[1] == 0 && raw_b[2] == 1 &&
                                           (raw_b[3] & 0x80u) == 0 && (raw_b[3] & 0x1Fu) >= 1u && (raw_b[3] & 0x1Fu) <= 23u);
@@ -3229,15 +3338,65 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                             cfg_sz = raw_n;
                         }
                     }
+                    // 3) Detect ISO-14496-15 binary H.264 avcC extradata (version=1, reserved bits 0xFC/0xE0)
+                    if (codec[0] == '\0' && raw_n >= 7u && raw_b[0] == 0x01u && (raw_b[4] & 0xFCu) == 0xFCu) {
+                        size_t off = 5u;
+                        const uint32_t num_sps = raw_b[off++] & 0x1Fu;
+                        bool avcc_ok = (num_sps > 0u);
+                        for (uint32_t si = 0u; si < num_sps && avcc_ok; ++si) {
+                            if (off + 2u > raw_n) { avcc_ok = false; break; }
+                            const uint32_t nlen = (static_cast<uint32_t>(raw_b[off]) << 8) | raw_b[off + 1u];
+                            off += 2u;
+                            if (nlen == 0u || off + nlen > raw_n) { avcc_ok = false; break; }
+                            annexb_cfg.insert(annexb_cfg.end(), {0u, 0u, 0u, 1u});
+                            annexb_cfg.insert(annexb_cfg.end(), raw_b + off, raw_b + off + nlen);
+                            off += nlen;
+                        }
+                        if (avcc_ok && off < raw_n) {
+                            const uint32_t num_pps = raw_b[off++];
+                            for (uint32_t pi = 0u; pi < num_pps && avcc_ok; ++pi) {
+                                if (off + 2u > raw_n) { avcc_ok = false; break; }
+                                const uint32_t nlen = (static_cast<uint32_t>(raw_b[off]) << 8) | raw_b[off + 1u];
+                                off += 2u;
+                                if (nlen == 0u || off + nlen > raw_n) { avcc_ok = false; break; }
+                                annexb_cfg.insert(annexb_cfg.end(), {0u, 0u, 0u, 1u});
+                                annexb_cfg.insert(annexb_cfg.end(), raw_b + off, raw_b + off + nlen);
+                                off += nlen;
+                            }
+                        }
+                        if (avcc_ok && !annexb_cfg.empty()) {
+                            std::strcpy(codec, "video/avc");
+                            cfg_ptr = annexb_cfg.data();
+                            cfg_sz = annexb_cfg.size();
+                        }
+                    }
+                    // 4) Accept other validated printable ASCII MIME strings (e.g. "video/...")
+                    if (codec[0] == '\0' && raw_n > 0u && raw_b[0] >= 0x20u && raw_b[0] < 0x7Fu) {
+                        size_t n = 0u;
+                        bool all_ascii = true;
+                        while (n < raw_n && n < 63u && raw_b[n] != 0u) {
+                            if (raw_b[n] < 0x20u || raw_b[n] >= 0x7Fu) { all_ascii = false; break; }
+                            ++n;
+                        }
+                        if (all_ascii && n >= 3u) {
+                            std::memcpy(codec, raw_b, n);
+                            codec[n] = '\0';
+                        }
+                    }
                 }
+                bool was_running = false;
                 pthread_mutex_lock(&sess->ready_mtx);
-                sess->ready_running = false;
-                const uint32_t old_ev = sess->event_handle.load(std::memory_order_acquire);
-                if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
+                was_running = sess->ready_running;
+                if (!was_running) {
+                    const uint32_t old_ev = sess->event_handle.load(std::memory_order_acquire);
+                    if (old_ev != 0u && clear_event_fn_) clear_event_fn_(signal_event_ctx_, old_ev);
+                }
                 pthread_mutex_unlock(&sess->ready_mtx);
-                pthread_mutex_lock(&vdec_wait_mtx_);
-                std::fill(std::begin(sess->waiters), std::end(sess->waiters), VdecSession::VdecWaiter{});
-                pthread_mutex_unlock(&vdec_wait_mtx_);
+                if (!was_running) {
+                    pthread_mutex_lock(&vdec_wait_mtx_);
+                    std::fill(std::begin(sess->waiters), std::end(sess->waiters), VdecSession::VdecWaiter{});
+                    pthread_mutex_unlock(&vdec_wait_mtx_);
+                }
                 const uint32_t cur_sp = __atomic_load_n(&syncpoints_[sp], __ATOMIC_ACQUIRE);
                 sess->engine.Configure(codec, tipc_args[0], tipc_args[1], cur_sp, cfg_ptr, cfg_sz);
                 WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
@@ -3245,11 +3404,29 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             }
             if (tipc_cmd == 311 || tipc_cmd == 314) { // RegisterBuffer / ReleaseBuffer -> NativeSyncHandle
                 const uint32_t img_id = tipc_args[0];
+                {
+                    bool in_decoder = false;
+                    bool in_native = false;
+                    pthread_mutex_lock(&vdec_img_mtx_);
+                    for (const auto& img : decoder_imgs_) {
+                        if (img.id == img_id) { in_decoder = true; break; }
+                    }
+                    if (!in_decoder) {
+                        for (const auto& img : native_imgs_) {
+                            if (img.id == img_id) { in_native = true; break; }
+                        }
+                    }
+                    pthread_mutex_unlock(&vdec_img_mtx_);
+                    if (in_native) {
+                        WriteTipcResponse(tls, msg_type, 0x1c226fu, 0, nullptr, 0);
+                        return kResultSuccess;
+                    }
+                }
                 const bool is_rel = (tipc_cmd == 314);
                 const uint32_t rel_sp = is_rel ? ~tipc_args[2] : 0u;
                 const uint32_t rel_val = is_rel ? tipc_args[4] : 0u;
                 const uint32_t val = sess->engine.RegisterOrReleaseBuffer(
-                    img_id, is_rel, present_count_, is_rel, rel_sp, rel_val);
+                    img_id, is_rel, present_count_, is_rel && rel_sp != UINT32_MAX, rel_sp, rel_val);
                 static uint32_t s_vbuf_logs = 0;
                 if (s_vbuf_logs < 8u) {
                     ++s_vbuf_logs;
