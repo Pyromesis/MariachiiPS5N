@@ -1859,15 +1859,19 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va) {
             std::memcpy(e + 0x20, &body_col, 4);
             std::memcpy(e + 0x24, &btn_col, 4);
         }
+        // For single JoyRight, mirror the DualSense left stick into the right stick
+        // slot when the right stick is idle so player 2 can move with the primary stick.
+        const int32_t out_rx = (st == 16u && p_rx[src_p] == 0 && p_ry[src_p] == 0) ? p_lx[src_p] : p_rx[src_p];
+        const int32_t out_ry = (st == 16u && p_rx[src_p] == 0 && p_ry[src_p] == 0) ? p_ly[src_p] : p_ry[src_p];
         for (size_t loff : kBtnLifos) {
             if (loff == slot_cfg[idx].lifo_off) {
-                write_lifo(e + loff, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], p_rx[src_p], p_ry[src_p],
+                write_lifo(e + loff, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], out_rx, out_ry,
                            slot_cfg[idx].attrs);
             } else {
                 write_empty_btn_lifo(e + loff);
             }
         }
-        write_lifo(e + 0x1408u, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], p_rx[src_p], p_ry[src_p],
+        write_lifo(e + 0x1408u, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], out_rx, out_ry,
                    slot_cfg[idx].attrs); // system_ext_lifo
         write_sixaxis_lifo(e + 0x1758u, sn, st == 1u);
         write_sixaxis_lifo(e + 0x1E60u, sn, st == 2u);
