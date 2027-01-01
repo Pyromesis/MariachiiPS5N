@@ -3218,7 +3218,9 @@ public:
         if (DIR* d = ::opendir("/data/mariachii/spirv_cache")) {
             while (struct dirent* e = ::readdir(d)) {
                 const std::string name = e->d_name;
-                if (name.rfind("reads_", 0) == 0 && name.ends_with(".idx")) {
+                if ((name.rfind("reads_", 0) == 0 && name.ends_with(".idx")) ||
+                    (name.rfind("pipeline_recipes_", 0) == 0 &&
+                     (name.ends_with(".bin") || name.ends_with(".tmp")))) {
                     (void)::unlink(("/data/mariachii/spirv_cache/" + name).c_str());
                 }
             }
@@ -3334,6 +3336,7 @@ public:
                         }
                     }
                 }
+                pair.disk_ref = MakeRef(loc);
                 *out = std::move(pair);
                 RecordStatLocked(true);
                 return true;
@@ -3343,14 +3346,15 @@ public:
         return false;
     }
 
-    void StoreGfx(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, const Switch2GraphicsSpirvPair& pair) {
+    void StoreGfx(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, Switch2GraphicsSpirvPair& pair) {
         if (!CanStoreProbes(probes)) return;
         std::vector<uint8_t> compressed;
         uint64_t csum = 0;
         if (!CompressRecord(SerializeGfxPayload(probes, pair), compressed, csum)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureLoadedLocked();
-        StageCompressedLocked(1u, key, compressed, csum);
+        DiskIndexLoc loc{};
+        if (StageCompressedLocked(1u, key, compressed, csum, &loc)) pair.disk_ref = MakeRef(loc);
     }
 
     bool LookupComp(const SpirvKey128& key, const ShaderEnvContext* env_ctx, Switch2SpirvOutput* out,
@@ -3382,6 +3386,7 @@ public:
             if (!VerifyCachedProbes(probes, env_ctx, true)) continue;
             Switch2SpirvOutput res{};
             if (DecodeCompRest(rd, res)) {
+                res.disk_ref = MakeRef(loc);
                 PopulateSsboProbeMetadata(probes, res);
                 const size_t spv_bytes = res.spirv.size() * sizeof(uint32_t);
                 if (comp_ram_count_ < 256u && spv_bytes <= 256u * 1024u &&
@@ -3400,14 +3405,17 @@ public:
         return false;
     }
 
-    void StoreComp(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, const Switch2SpirvOutput& out) {
+    void StoreComp(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, Switch2SpirvOutput& out) {
         if (!CanStoreProbes(probes)) return;
         std::vector<uint8_t> compressed;
         uint64_t csum = 0;
         const bool have_c = CompressRecord(SerializeCompPayload(probes, out), compressed, csum);
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureLoadedLocked();
-        if (have_c) StageCompressedLocked(2u, key, compressed, csum);
+        if (have_c) {
+            DiskIndexLoc loc{};
+            if (StageCompressedLocked(2u, key, compressed, csum, &loc)) out.disk_ref = MakeRef(loc);
+        }
         const size_t spv_bytes = out.spirv.size() * sizeof(uint32_t);
         if (comp_ram_count_ < 256u && spv_bytes <= 256u * 1024u &&
             comp_ram_bytes_ + spv_bytes <= 4u * 1024u * 1024u) {
@@ -3435,6 +3443,7 @@ public:
             if (!VerifyCachedProbes(probes, env_ctx, false)) continue;
             Switch2MeshSpirvBundle res{};
             if (DecodeMeshRest(rd, res)) {
+                res.disk_ref = MakeRef(loc);
                 *out = std::move(res);
                 RecordStatLocked(true);
                 return true;
@@ -3444,11 +3453,85 @@ public:
         return false;
     }
 
-    void StoreMesh(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, const Switch2MeshSpirvBundle& out) {
+    void StoreMesh(const SpirvKey128& key, std::vector<CachedEnvProbe> probes, Switch2MeshSpirvBundle& out) {
         if (!CanStoreProbes(probes)) return;
         std::lock_guard<std::mutex> lk(mtx_);
         EnsureLoadedLocked();
         AppendMeshLocked(key, probes, out);
+    }
+
+    bool DecodeGfxAt(const DiskIndexLoc& loc, Switch2GraphicsSpirvPair* out) {
+        if (!out) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        EnsureLoadedLocked();
+        if (rw_fd_ < 0) return false;
+        std::vector<uint8_t> buf;
+        if (!ReadPayloadLocked(loc, buf)) return false;
+        Reader rd{buf.data(), buf.size()};
+        std::vector<CachedEnvProbe> probes;
+        if (!rd.ReadVec(probes, 1024u)) return false;
+        Switch2GraphicsSpirvPair pair{};
+        if (!DecodeGfxRest(rd, pair)) return false;
+        for (const auto& pr : probes) {
+            if (pr.kind == ProbeKind::Constant && pr.cbuf_idx < 18u) {
+                const uint32_t need = pr.arg1 + 4u;
+                const uint32_t bit = 1u << pr.cbuf_idx;
+                if (pr.st_idx == 0u) {
+                    pair.vs_cbuf_mask |= bit;
+                    if (need > pair.vs_cbuf_sizes[pr.cbuf_idx]) pair.vs_cbuf_sizes[pr.cbuf_idx] = need;
+                } else if (pr.st_idx == 1u) {
+                    pair.fs_cbuf_mask |= bit;
+                    if (need > pair.fs_cbuf_sizes[pr.cbuf_idx]) pair.fs_cbuf_sizes[pr.cbuf_idx] = need;
+                } else if (pr.st_idx == 2u) {
+                    pair.gs_cbuf_mask |= bit;
+                    if (need > pair.gs_cbuf_sizes[pr.cbuf_idx]) pair.gs_cbuf_sizes[pr.cbuf_idx] = need;
+                } else if (pr.st_idx == 3u) {
+                    pair.tcs_cbuf_mask |= bit;
+                    if (need > pair.tcs_cbuf_sizes[pr.cbuf_idx]) pair.tcs_cbuf_sizes[pr.cbuf_idx] = need;
+                } else if (pr.st_idx == 4u) {
+                    pair.tes_cbuf_mask |= bit;
+                    if (need > pair.tes_cbuf_sizes[pr.cbuf_idx]) pair.tes_cbuf_sizes[pr.cbuf_idx] = need;
+                }
+            }
+        }
+        pair.disk_ref = MakeRef(loc);
+        *out = std::move(pair);
+        return true;
+    }
+
+    bool DecodeCompAt(const DiskIndexLoc& loc, Switch2SpirvOutput* out) {
+        if (!out) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        EnsureLoadedLocked();
+        if (rw_fd_ < 0) return false;
+        std::vector<uint8_t> buf;
+        if (!ReadPayloadLocked(loc, buf)) return false;
+        Reader rd{buf.data(), buf.size()};
+        std::vector<CachedEnvProbe> probes;
+        if (!rd.ReadVec(probes, 1024u)) return false;
+        Switch2SpirvOutput res{};
+        if (!DecodeCompRest(rd, res)) return false;
+        res.disk_ref = MakeRef(loc);
+        PopulateSsboProbeMetadata(probes, res);
+        *out = std::move(res);
+        return true;
+    }
+
+    bool DecodeMeshAt(const DiskIndexLoc& loc, Switch2MeshSpirvBundle* out) {
+        if (!out) return false;
+        std::lock_guard<std::mutex> lk(mtx_);
+        EnsureLoadedLocked();
+        if (rw_fd_ < 0) return false;
+        std::vector<uint8_t> buf;
+        if (!ReadPayloadLocked(loc, buf)) return false;
+        Reader rd{buf.data(), buf.size()};
+        std::vector<CachedEnvProbe> probes;
+        if (!rd.ReadVec(probes, 1024u)) return false;
+        Switch2MeshSpirvBundle res{};
+        if (!DecodeMeshRest(rd, res)) return false;
+        res.disk_ref = MakeRef(loc);
+        *out = std::move(res);
+        return true;
     }
 
 private:
@@ -3592,6 +3675,15 @@ private:
         }
         out.ok = !out.spirv.empty();
         return out.ok;
+    }
+
+    static SpirvDiskRef MakeRef(const DiskIndexLoc& loc) {
+        SpirvDiskRef ref;
+        ref.payload_off = loc.payload_off;
+        ref.payload_bytes = loc.payload_bytes;
+        ref.checksum = loc.checksum;
+        ref.valid = true;
+        return ref;
     }
 
     static uint64_t ChecksumPayload(const uint8_t* data, size_t len) {
@@ -3786,9 +3878,10 @@ private:
         return true;
     }
 
-    void StageCompressedLocked(uint32_t kind, const SpirvKey128& key,
-                               const std::vector<uint8_t>& store_buf, uint64_t csum) {
-        if (rw_fd_ < 0 || store_buf.empty()) return;
+    bool StageCompressedLocked(uint32_t kind, const SpirvKey128& key,
+                               const std::vector<uint8_t>& store_buf, uint64_t csum,
+                               DiskIndexLoc* out_loc = nullptr) {
+        if (rw_fd_ < 0 || store_buf.empty()) return false;
         const size_t store_sz = store_buf.size();
         DiskRecHdr hdr{};
         hdr.magic = kSpirvDiskMagic;
@@ -3803,7 +3896,7 @@ private:
             !pending_.Append(&hdr, sizeof(hdr), store_buf.data(), store_sz)) {
             // Keep using the compiled pipeline. Only persistence is optional.
             ++overflow_;
-            return;
+            return false;
         }
         const DiskIndexLoc loc{payload_off, hdr.payload_bytes, hdr.checksum};
         if (warm_) warm_->Remember(loc);
@@ -3811,13 +3904,16 @@ private:
         if (kind == 1u) gfx_idx_[key].push_back(loc);
         else if (kind == 2u) comp_idx_[key].push_back(loc);
         else if (kind == 3u) mesh_idx_[key].push_back(loc);
+        if (out_loc) *out_loc = loc;
+        return true;
     }
 
-    void StageRecordLocked(uint32_t kind, const SpirvKey128& key, const std::vector<uint8_t>& payload) {
+    bool StageRecordLocked(uint32_t kind, const SpirvKey128& key, const std::vector<uint8_t>& payload,
+                           DiskIndexLoc* out_loc = nullptr) {
         std::vector<uint8_t> compressed;
         uint64_t csum = 0;
-        if (!CompressRecord(payload, compressed, csum)) return;
-        StageCompressedLocked(kind, key, compressed, csum);
+        if (!CompressRecord(payload, compressed, csum)) return false;
+        return StageCompressedLocked(kind, key, compressed, csum, out_loc);
     }
 
     static std::vector<uint8_t> SerializeGfxPayload(const std::vector<CachedEnvProbe>& probes,
@@ -3933,7 +4029,7 @@ private:
     }
 
     void AppendMeshLocked(const SpirvKey128& key, const std::vector<CachedEnvProbe>& probes,
-                          const Switch2MeshSpirvBundle& out) {
+                          Switch2MeshSpirvBundle& out) {
         std::vector<uint8_t> pay;
         pay.reserve(8192);
         WriteVec(pay, probes);
@@ -3958,7 +4054,8 @@ private:
         WritePod(pay, out.payload_stride);
         WritePod(pay, out.frag_color_mask);
         WriteRaw(pay, out.cbuf_sizes, sizeof(out.cbuf_sizes));
-        StageRecordLocked(3u, key, pay);
+        DiskIndexLoc loc{};
+        if (StageRecordLocked(3u, key, pay, &loc)) out.disk_ref = MakeRef(loc);
     }
 
     std::mutex mtx_;
@@ -4047,6 +4144,42 @@ void PrewarmSpirvDiskCache(uint64_t program_id, const ComputePrewarm& compile) {
 #else
     (void)program_id;
     (void)compile;
+#endif
+}
+
+bool DecodeSpirvGfxAt(const SpirvDiskRef& ref, Switch2GraphicsSpirvPair* out) {
+#ifndef MARIACHII_HOST_BUILD
+    if (!ref.valid || !out || ref.payload_bytes == 0) return false;
+    const DiskIndexLoc loc{ref.payload_off, ref.payload_bytes, ref.checksum};
+    return SpirvDiskCache::Instance().DecodeGfxAt(loc, out);
+#else
+    (void)ref;
+    (void)out;
+    return false;
+#endif
+}
+
+bool DecodeSpirvMeshAt(const SpirvDiskRef& ref, Switch2MeshSpirvBundle* out) {
+#ifndef MARIACHII_HOST_BUILD
+    if (!ref.valid || !out || ref.payload_bytes == 0) return false;
+    const DiskIndexLoc loc{ref.payload_off, ref.payload_bytes, ref.checksum};
+    return SpirvDiskCache::Instance().DecodeMeshAt(loc, out);
+#else
+    (void)ref;
+    (void)out;
+    return false;
+#endif
+}
+
+bool DecodeSpirvCompAt(const SpirvDiskRef& ref, Switch2SpirvOutput* out) {
+#ifndef MARIACHII_HOST_BUILD
+    if (!ref.valid || !out || ref.payload_bytes == 0) return false;
+    const DiskIndexLoc loc{ref.payload_off, ref.payload_bytes, ref.checksum};
+    return SpirvDiskCache::Instance().DecodeCompAt(loc, out);
+#else
+    (void)ref;
+    (void)out;
+    return false;
 #endif
 }
 

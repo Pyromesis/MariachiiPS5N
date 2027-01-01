@@ -8,9 +8,11 @@
 #include "platform/shader_reserve.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -154,10 +156,124 @@ private:
 bool TransientAllocationFailure(VkResult result) {
     return result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY;
 }
+
+constexpr size_t kRecipeCap = 32768u;
+constexpr uint64_t kRecipeMinFreeDmBytes = 2048ull * 1024ull * 1024ull;
+
+#ifndef MARIACHII_HOST_BUILD
+constexpr uint32_t kRecipeFileMagic = 0x52504350u; // "PCPR"
+constexpr uint32_t kRecipeFileVersion = 1u;
+constexpr uint64_t kRecipeFileMaxBytes = 20ull * 1024ull * 1024ull;
+
+struct RecipeFileHeader {
+    uint32_t magic = 0;
+    uint32_t version = 0;
+    uint32_t record_size = 0;
+    uint32_t count = 0;
+};
+#endif
+
+static_assert(std::is_trivially_copyable<PrewarmRecipe>::value,
+              "PrewarmRecipe must be trivially copyable");
+static_assert(std::is_standard_layout<PrewarmRecipe>::value,
+              "PrewarmRecipe must have standard layout");
+
+uint64_t HashRecipeFields(const PrewarmRecipe& recipe) {
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&recipe);
+    const size_t len = offsetof(PrewarmRecipe, recipe_hash);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; ++i) {
+        h = (h ^ static_cast<uint64_t>(bytes[i])) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+PrewarmRecipe MakeGfxRecipe(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
+                            const Switch2GraphicsSpirvPair& pair,
+                            const uint32_t* vtx_attrib_regs, const uint32_t* vb_stride,
+                            uint32_t topology, uint32_t draw_flags, VkFormat color_fmt,
+                            uint32_t color_att_count, uint16_t vb_instanced_mask,
+                            uint32_t color_mask_packed, const VkFormat* color_fmts_in,
+                            const uint32_t* rt_blend, uint32_t stencil_state, VkFormat depth_fmt,
+                            uint64_t gs_gpu_va, uint64_t tcs_gpu_va, uint64_t tes_gpu_va,
+                            uint32_t tess_params, uint32_t patch_vertices) {
+    PrewarmRecipe r{};
+    r.kind = 1u;
+    r.spv_kind = 1u;
+    r.flags = (pair.f2i_nan_indefinite ? 1u : 0u) |
+              (pair.xfb_raster_discard ? 2u : 0u) |
+              (vtx_attrib_regs ? 4u : 0u) | (vb_stride ? 8u : 0u) |
+              (color_fmts_in ? 16u : 0u) | (rt_blend ? 32u : 0u);
+    r.vb_instanced_mask = vb_instanced_mask;
+    r.color_att_count = color_att_count;
+    r.topology = topology;
+    r.draw_flags = draw_flags;
+    r.color_fmt = color_fmt;
+    r.color_mask_packed = color_mask_packed;
+    r.stencil_state = stencil_state;
+    r.depth_fmt = depth_fmt;
+    r.tess_params = tess_params;
+    r.patch_vertices = patch_vertices;
+    r.xfb_layout_hash = pair.xfb_layout_hash;
+    r.vs_gpu_va = vs_gpu_va;
+    r.tcs_gpu_va = tcs_gpu_va;
+    r.tes_gpu_va = tes_gpu_va;
+    r.gs_gpu_va = gs_gpu_va;
+    r.fs_gpu_va = fs_gpu_va;
+    if (vtx_attrib_regs) {
+        std::memcpy(r.vtx_attrib_regs, vtx_attrib_regs, sizeof(r.vtx_attrib_regs));
+    }
+    if (vb_stride) {
+        std::memcpy(r.vb_stride, vb_stride, sizeof(r.vb_stride));
+    }
+    const uint32_t att_copy = (color_att_count <= 8u) ? color_att_count : 8u;
+    if (color_fmts_in) {
+        for (uint32_t ai = 0; ai < att_copy; ++ai) r.color_fmts[ai] = color_fmts_in[ai];
+    }
+    if (rt_blend) {
+        for (uint32_t ai = 0; ai < att_copy; ++ai) r.rt_blend[ai] = rt_blend[ai];
+    }
+    r.spv_off = pair.disk_ref.payload_off;
+    r.spv_bytes = pair.disk_ref.payload_bytes;
+    r.spv_checksum = pair.disk_ref.checksum;
+    return r;
+}
+
+PrewarmRecipe MakeMeshRecipe(uint64_t task_gpu_va, uint64_t mesh_gpu_va, uint64_t fs_gpu_va,
+                             const Switch2MeshSpirvBundle& bundle, uint32_t draw_flags,
+                             VkFormat color_fmt, uint32_t color_att_count,
+                             uint32_t color_mask_packed, const VkFormat* color_fmts_in,
+                             const uint32_t* rt_blend, uint32_t stencil_state, VkFormat depth_fmt) {
+    PrewarmRecipe r{};
+    r.kind = 3u;
+    r.spv_kind = 3u;
+    r.flags = (bundle.f2i_nan_indefinite ? 1u : 0u) |
+              (color_fmts_in ? 16u : 0u) | (rt_blend ? 32u : 0u);
+    r.color_att_count = color_att_count;
+    r.draw_flags = draw_flags;
+    r.color_fmt = color_fmt;
+    r.color_mask_packed = color_mask_packed;
+    r.stencil_state = stencil_state;
+    r.depth_fmt = depth_fmt;
+    r.task_gpu_va = task_gpu_va;
+    r.mesh_gpu_va = mesh_gpu_va;
+    r.fs_gpu_va = fs_gpu_va;
+    const uint32_t att_copy = (color_att_count <= 8u) ? color_att_count : 8u;
+    if (color_fmts_in) {
+        for (uint32_t ai = 0; ai < att_copy; ++ai) r.color_fmts[ai] = color_fmts_in[ai];
+    }
+    if (rt_blend) {
+        for (uint32_t ai = 0; ai < att_copy; ++ai) r.rt_blend[ai] = rt_blend[ai];
+    }
+    r.spv_off = bundle.disk_ref.payload_off;
+    r.spv_bytes = bundle.disk_ref.payload_bytes;
+    r.spv_checksum = bundle.disk_ref.checksum;
+    return r;
+}
 } // namespace
 
 bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
-                         uint64_t program_id, bool compute_prewarm) {
+                         uint64_t program_id, bool prewarm) {
     ctx_ = ctx;
     pipe_layout_ = pipe_layout;
     color_format_ = color_format;
@@ -167,18 +283,35 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
     has_any_gfx_ssbo_write_.store(false, std::memory_order_relaxed);
     last_saved_cache_bytes_ = 0;
     vk_pipe_cache_ = VK_NULL_HANDLE;
+    {
+        pthread_mutex_lock(&recipe_mtx_);
+        recipes_.clear();
+        recipe_hashes_.clear();
+        pthread_mutex_unlock(&recipe_mtx_);
+    }
+    recipe_cache_loaded_ = false;
+    recipe_cache_path_.clear();
+    recipe_cache_tmp_path_.clear();
 #ifndef MARIACHII_HOST_BUILD
     if (program_id != 0ull) {
-        char pbuf[128], tbuf[128];
+        char pbuf[128], tbuf[128], rbuf[128], rtmp[128];
         std::snprintf(pbuf, sizeof(pbuf), "/data/mariachii/spirv_cache/radv_pso_%016llx_v4.bin",
                       static_cast<unsigned long long>(program_id));
         std::snprintf(tbuf, sizeof(tbuf), "/data/mariachii/spirv_cache/radv_pso_%016llx_v4.tmp",
                       static_cast<unsigned long long>(program_id));
+        std::snprintf(rbuf, sizeof(rbuf), "/data/mariachii/spirv_cache/pipeline_recipes_%016llx.bin",
+                      static_cast<unsigned long long>(program_id));
+        std::snprintf(rtmp, sizeof(rtmp), "/data/mariachii/spirv_cache/pipeline_recipes_%016llx.tmp",
+                      static_cast<unsigned long long>(program_id));
         pso_cache_path_ = pbuf;
         pso_cache_tmp_path_ = tbuf;
+        recipe_cache_path_ = rbuf;
+        recipe_cache_tmp_path_ = rtmp;
     } else {
         pso_cache_path_ = kPsoCachePath;
         pso_cache_tmp_path_ = kPsoCacheTmpPath;
+        recipe_cache_path_ = "/data/mariachii/spirv_cache/pipeline_recipes_default.bin";
+        recipe_cache_tmp_path_ = "/data/mariachii/spirv_cache/pipeline_recipes_default.tmp";
     }
     platform::shader_dm_reserve.Shutdown(ReleaseReserve);
     const int64_t dm_size = sceKernelGetDirectMemorySize();
@@ -259,7 +392,7 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
 #endif
     }
     const bool ok = ctx_ != nullptr && pipe_layout_ != VK_NULL_HANDLE;
-    if (ok && program_id && compute_prewarm && vk_pipe_cache_) {
+    if (ok && program_id && prewarm && vk_pipe_cache_) {
         const auto start = platform::NowNs();
         size_t built = 0, failed = 0;
         PrewarmSpirvDiskCache(program_id, [&](const Switch2SpirvOutput& cs) {
@@ -278,6 +411,12 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
                       built, failed, static_cast<double>(platform::NowNs() - start) / 1e6);
     } else if (ok) {
         PrewarmSpirvDiskCache(program_id);
+    }
+    if (ok) {
+        LoadRecipeCache();
+        if (prewarm && vk_pipe_cache_ != VK_NULL_HANDLE) {
+            PrewarmRecordedPipelines();
+        }
     }
     return ok;
 }
@@ -350,6 +489,213 @@ void PipelineCache::SaveDiskCache() {
 #endif
 }
 
+void PipelineCache::LoadRecipeCache() {
+    recipe_cache_loaded_ = true;
+#ifndef MARIACHII_HOST_BUILD
+    if (recipe_cache_path_.empty()) return;
+    const int fd = ::open(recipe_cache_path_.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    struct stat st {};
+    bool read_ok = false;
+    std::vector<uint8_t> raw;
+    if (::fstat(fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof(RecipeFileHeader)) &&
+        static_cast<uint64_t>(st.st_size) <= kRecipeFileMaxBytes) {
+        const size_t file_sz = static_cast<size_t>(st.st_size);
+        raw.resize(file_sz);
+        size_t got = 0;
+        while (got < file_sz) {
+            const ssize_t n = ::read(fd, raw.data() + got, file_sz - got);
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+        read_ok = (got == file_sz);
+    }
+    ::close(fd);
+    if (!read_ok) {
+        platform::Log("pipe_cache: recipe cache unreadable, ignoring %s", recipe_cache_path_.c_str());
+        return;
+    }
+    RecipeFileHeader hdr{};
+    std::memcpy(&hdr, raw.data(), sizeof(hdr));
+    const size_t rec_sz = sizeof(PrewarmRecipe);
+    if (hdr.magic != kRecipeFileMagic || hdr.version != kRecipeFileVersion ||
+        hdr.record_size != rec_sz || hdr.count > kRecipeCap ||
+        raw.size() != sizeof(hdr) + static_cast<size_t>(hdr.count) * rec_sz) {
+        platform::Log("pipe_cache: recipe cache header mismatch, ignoring %s", recipe_cache_path_.c_str());
+        return;
+    }
+    size_t loaded = 0, dropped = 0;
+    pthread_mutex_lock(&recipe_mtx_);
+    recipes_.clear();
+    recipe_hashes_.clear();
+    recipes_.reserve(hdr.count);
+    for (uint32_t i = 0; i < hdr.count; ++i) {
+        PrewarmRecipe r{};
+        std::memcpy(&r, raw.data() + sizeof(hdr) + static_cast<size_t>(i) * rec_sz, rec_sz);
+        const bool valid = r.kind >= 1u && r.kind <= 3u && r.flags <= 0x3Fu &&
+                           r.spv_bytes > 0u && HashRecipeFields(r) == r.recipe_hash;
+        if (!valid || !recipe_hashes_.insert(r.recipe_hash).second) {
+            ++dropped;
+            continue;
+        }
+        recipes_.push_back(r);
+        ++loaded;
+    }
+    pthread_mutex_unlock(&recipe_mtx_);
+    platform::Log("pipe_cache: loaded %zu pipeline recipes (%zu dropped) from %s", loaded, dropped,
+                  recipe_cache_path_.c_str());
+#endif
+}
+
+void PipelineCache::SaveRecipeCache() {
+#ifndef MARIACHII_HOST_BUILD
+    if (recipe_cache_path_.empty() || recipe_cache_tmp_path_.empty()) return;
+    std::vector<PrewarmRecipe> list;
+    {
+        pthread_mutex_lock(&recipe_mtx_);
+        list = recipes_;
+        pthread_mutex_unlock(&recipe_mtx_);
+    }
+    if (list.size() > kRecipeCap) list.resize(kRecipeCap);
+    RecipeFileHeader hdr{};
+    hdr.magic = kRecipeFileMagic;
+    hdr.version = kRecipeFileVersion;
+    hdr.record_size = static_cast<uint32_t>(sizeof(PrewarmRecipe));
+    hdr.count = static_cast<uint32_t>(list.size());
+    std::vector<uint8_t> out(sizeof(hdr) + list.size() * sizeof(PrewarmRecipe));
+    std::memcpy(out.data(), &hdr, sizeof(hdr));
+    if (!list.empty()) {
+        std::memcpy(out.data() + sizeof(hdr), list.data(), list.size() * sizeof(PrewarmRecipe));
+    }
+    ::mkdir("/data/mariachii", 0777);
+    ::mkdir("/data/mariachii/spirv_cache", 0777);
+    const uint64_t t0 = platform::NowNs();
+    const int fd = ::open(recipe_cache_tmp_path_.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) return;
+    size_t sent = 0;
+    while (sent < out.size()) {
+        const ssize_t n = ::write(fd, out.data() + sent, out.size() - sent);
+        if (n <= 0) break;
+        sent += static_cast<size_t>(n);
+    }
+    const bool closed = ::close(fd) == 0;
+    if (closed && sent == out.size() &&
+        ::rename(recipe_cache_tmp_path_.c_str(), recipe_cache_path_.c_str()) == 0) {
+        platform::Log("pipe_cache: saved %zu pipeline recipes (%zu KiB) in %.1f ms", list.size(),
+                      out.size() / 1024, static_cast<double>(platform::NowNs() - t0) / 1e6);
+    } else {
+        (void)::unlink(recipe_cache_tmp_path_.c_str());
+        platform::Log("pipe_cache: recipe save failed, retained previous file");
+    }
+#endif
+}
+
+void PipelineCache::RecordRecipe(const PrewarmRecipe& recipe) const {
+    if (recipe.kind == 0u || recipe.kind > 3u || recipe.spv_bytes == 0u) return;
+    PrewarmRecipe r = recipe;
+    r.recipe_hash = HashRecipeFields(r);
+    pthread_mutex_lock(&recipe_mtx_);
+    if (recipes_.size() < kRecipeCap && recipe_hashes_.insert(r.recipe_hash).second) {
+        recipes_.push_back(r);
+    }
+    pthread_mutex_unlock(&recipe_mtx_);
+}
+
+void PipelineCache::PrewarmRecordedPipelines() {
+    if (!ctx_ || !ctx_->device) return;
+    std::vector<PrewarmRecipe> list;
+    {
+        pthread_mutex_lock(&recipe_mtx_);
+        list = recipes_;
+        pthread_mutex_unlock(&recipe_mtx_);
+    }
+    if (list.empty()) return;
+    const uint64_t start = platform::NowNs();
+    std::vector<PrewarmRecipe> keep;
+    keep.reserve(list.size());
+    size_t built = 0, failed = 0, skipped = 0, deferred = 0;
+    for (size_t idx = 0; idx < list.size(); ++idx) {
+        const PrewarmRecipe& r = list[idx];
+        uint64_t avail = 0;
+        if (platform::GetCachedDmStats(&avail) && avail < kRecipeMinFreeDmBytes) {
+            for (size_t j = idx; j < list.size(); ++j) keep.push_back(list[j]);
+            deferred = list.size() - idx;
+            break;
+        }
+        const SpirvDiskRef ref{r.spv_off, r.spv_bytes, r.spv_checksum, true};
+        CompiledPipeline cp{};
+        bool transient = false;
+        bool ok = false;
+        if (r.kind == 1u) {
+            Switch2GraphicsSpirvPair pair{};
+            if (!DecodeSpirvGfxAt(ref, &pair)) {
+                ++skipped;
+                continue;
+            }
+            pair.f2i_nan_indefinite = (r.flags & 1u) != 0u;
+            pair.xfb_raster_discard = (r.flags & 2u) != 0u;
+            pair.xfb_layout_hash = r.xfb_layout_hash;
+            ok = BuildSwitch2Pipeline(
+                r.vs_gpu_va, r.fs_gpu_va, pair,
+                (r.flags & 4u) ? r.vtx_attrib_regs : nullptr,
+                (r.flags & 8u) ? r.vb_stride : nullptr,
+                r.topology, r.draw_flags, r.color_fmt, r.color_att_count,
+                r.vb_instanced_mask, r.color_mask_packed,
+                (r.flags & 16u) ? r.color_fmts : nullptr,
+                (r.flags & 32u) ? r.rt_blend : nullptr,
+                r.stencil_state, r.depth_fmt, r.gs_gpu_va, &cp, &transient,
+                r.tcs_gpu_va, r.tes_gpu_va, r.tess_params, r.patch_vertices,
+                /*prewarm=*/true);
+        } else if (r.kind == 2u) {
+            Switch2SpirvOutput cs{};
+            if (!DecodeSpirvCompAt(ref, &cs)) {
+                ++skipped;
+                continue;
+            }
+            ok = BuildSwitch2ComputePipeline(r.cs_gpu_va, cs, r.workgroup, &cp, &transient,
+                                             /*prewarm=*/true);
+        } else if (r.kind == 3u) {
+            Switch2MeshSpirvBundle bundle{};
+            if (!DecodeSpirvMeshAt(ref, &bundle)) {
+                ++skipped;
+                continue;
+            }
+            bundle.f2i_nan_indefinite = (r.flags & 1u) != 0u;
+            ok = BuildSwitch2MeshPipeline(
+                r.task_gpu_va, r.mesh_gpu_va, r.fs_gpu_va, bundle, r.draw_flags, r.color_fmt,
+                r.color_att_count, r.color_mask_packed,
+                (r.flags & 16u) ? r.color_fmts : nullptr,
+                (r.flags & 32u) ? r.rt_blend : nullptr,
+                r.stencil_state, r.depth_fmt, &cp, &transient, /*prewarm=*/true);
+        } else {
+            ++skipped;
+            continue;
+        }
+        if (ok) {
+            DestroyCompiledPipeline(cp);
+            ++built;
+            keep.push_back(r);
+            continue;
+        }
+        ++failed;
+        if (transient) {
+            for (size_t j = idx; j < list.size(); ++j) keep.push_back(list[j]);
+            deferred = list.size() - idx;
+            break;
+        }
+    }
+    {
+        pthread_mutex_lock(&recipe_mtx_);
+        recipes_ = std::move(keep);
+        recipe_hashes_.clear();
+        recipe_hashes_.reserve(recipes_.size());
+        for (const auto& r : recipes_) recipe_hashes_.insert(r.recipe_hash);
+        pthread_mutex_unlock(&recipe_mtx_);
+    }
+    platform::Log("pipe_cache: prewarm recipes built=%zu failed=%zu skipped=%zu deferred=%zu elapsed=%.1f ms",
+                  built, failed, skipped, deferred, static_cast<double>(platform::NowNs() - start) / 1e6);
+}
+
 void PipelineCache::DestroyCompiledPipeline(CompiledPipeline& e) const {
     if (!ctx_ || !ctx_->device) return;
     if (e.pipeline) { ctx_->DestroyPipeline(ctx_->device, e.pipeline, nullptr); e.pipeline = VK_NULL_HANDLE; }
@@ -398,6 +744,7 @@ void PipelineCache::Shutdown() {
                       static_cast<unsigned long long>(pso.async_completed_n));
     }
     FlushSpirvDiskCache();
+    SaveRecipeCache();
     SaveDiskCache();
     if (ctx_ && ctx_->device) {
         for (auto& e : entries_) {
@@ -411,6 +758,13 @@ void PipelineCache::Shutdown() {
     }
     entries_.clear();
     pending_aco_.clear();
+    {
+        pthread_mutex_lock(&recipe_mtx_);
+        recipes_.clear();
+        recipe_hashes_.clear();
+        pthread_mutex_unlock(&recipe_mtx_);
+    }
+    recipe_cache_loaded_ = false;
     has_any_gfx_ssbo_write_.store(false, std::memory_order_relaxed);
 #ifndef MARIACHII_HOST_BUILD
     platform::shader_dm_reserve.Shutdown(ReleaseReserve);
@@ -826,7 +1180,8 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                          uint64_t tcs_gpu_va,
                                          uint64_t tes_gpu_va,
                                          uint32_t tess_params,
-                                         uint32_t patch_vertices) const {
+                                         uint32_t patch_vertices,
+                                         bool prewarm) const {
     if (out_transient_oom) *out_transient_oom = false;
     if (!out_cp) return false;
     if (!ctx_ || !ctx_->device || !pair.ok || pair.vs_spirv.empty()) {
@@ -900,7 +1255,15 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                          ctx_->has_eds3_depth_clamp_enable && ctx_->has_eds3_alpha_to_coverage;
     if (use_gpl) {
         if (BuildSwitch2GplPipeline(key, vs_gpu_va, fs_gpu_va, pair, topology,
-                                    att_cnt, att_fmts, eff_depth_fmt, out_cp, out_transient_oom)) {
+                                    att_cnt, att_fmts, eff_depth_fmt, out_cp, out_transient_oom,
+                                    prewarm)) {
+            if (!prewarm && pair.disk_ref.valid) {
+                RecordRecipe(MakeGfxRecipe(vs_gpu_va, fs_gpu_va, pair, vtx_attrib_regs, vb_stride,
+                                           topology, draw_flags, color_fmt, color_att_count,
+                                           vb_instanced_mask, color_mask_packed, color_fmts_in,
+                                           rt_blend, stencil_state, depth_fmt, gs_gpu_va,
+                                           tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices));
+            }
             return true;
         }
         if (out_transient_oom && *out_transient_oom) return false;
@@ -1322,19 +1685,23 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
     if (tcs_mod != VK_NULL_HANDLE) ctx_->DestroyShaderModule(ctx_->device, tcs_mod, nullptr);
     ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
-    compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
-    GlobalPsoTelemetry().gfx_monolithic_n.fetch_add(1u, std::memory_order_relaxed);
-    GlobalPsoTelemetry().gfx_monolithic_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    if (!prewarm) {
+        compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+        GlobalPsoTelemetry().gfx_monolithic_n.fetch_add(1u, std::memory_order_relaxed);
+        GlobalPsoTelemetry().gfx_monolithic_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    }
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
 
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
         if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
         ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
         ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
-        platform::Log("pipe_cache: Switch2 RADV ACO failed: %d (vs=0x%llx gs=0x%llx fs=0x%llx)",
-                      vr, static_cast<unsigned long long>(vs_gpu_va),
-                      static_cast<unsigned long long>(gs_gpu_va),
-                      static_cast<unsigned long long>(fs_gpu_va));
+        if (!prewarm) {
+            platform::Log("pipe_cache: Switch2 RADV ACO failed: %d (vs=0x%llx gs=0x%llx fs=0x%llx)",
+                          vr, static_cast<unsigned long long>(vs_gpu_va),
+                          static_cast<unsigned long long>(gs_gpu_va),
+                          static_cast<unsigned long long>(fs_gpu_va));
+        }
         return false;
     }
 
@@ -1414,6 +1781,13 @@ bool PipelineCache::BuildSwitch2Pipeline(uint64_t vs_gpu_va, uint64_t fs_gpu_va,
         }
     }
     PopulateBindingResolveMeta(cp);
+    if (!prewarm && pair.disk_ref.valid) {
+        RecordRecipe(MakeGfxRecipe(vs_gpu_va, fs_gpu_va, pair, vtx_attrib_regs, vb_stride,
+                                   topology, draw_flags, color_fmt, color_att_count,
+                                   vb_instanced_mask, color_mask_packed, color_fmts_in,
+                                   rt_blend, stencil_state, depth_fmt, gs_gpu_va,
+                                   tcs_gpu_va, tes_gpu_va, tess_params, patch_vertices));
+    }
     *out_cp = std::move(cp);
     return true;
 }
@@ -1460,7 +1834,8 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
                                                 const Switch2SpirvOutput& cs_out,
                                                 const uint32_t workgroup[3],
                                                 CompiledPipeline* out_cp,
-                                                bool* out_transient_oom) const {
+                                                bool* out_transient_oom,
+                                                bool prewarm) const {
     if (out_transient_oom) *out_transient_oom = false;
     if (!out_cp || !ctx_ || !ctx_->device || !cs_out.ok || cs_out.spirv.empty()) {
         return false;
@@ -1488,7 +1863,7 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
     const uint64_t key = (spv_h * 0x9e3779b97f4a7c15ull) ^ (wg_key * 0xbf58476d1ce4e5b9ull) ^
                          (ssbo_sig * 0x94d049bb133111ebull) ^ 0x43533200ull;
     CompiledPipeline cp{};
-    if (!CreateComputeObjects(cs_gpu_va, cs_out, cp, out_transient_oom, false)) return false;
+    if (!CreateComputeObjects(cs_gpu_va, cs_out, cp, out_transient_oom, prewarm)) return false;
     cp.key = key;
     cp.is_compute = true;
     cp.uses_hmma = cs_out.uses_hmma;
@@ -1509,6 +1884,19 @@ bool PipelineCache::BuildSwitch2ComputePipeline(uint64_t cs_gpu_va,
         }
     }
     PopulateBindingResolveMeta(cp);
+    if (!prewarm && cs_out.disk_ref.valid) {
+        PrewarmRecipe r{};
+        r.kind = 2u;
+        r.spv_kind = 2u;
+        r.workgroup[0] = workgroup[0];
+        r.workgroup[1] = workgroup[1];
+        r.workgroup[2] = workgroup[2];
+        r.cs_gpu_va = cs_gpu_va;
+        r.spv_off = cs_out.disk_ref.payload_off;
+        r.spv_bytes = cs_out.disk_ref.payload_bytes;
+        r.spv_checksum = cs_out.disk_ref.checksum;
+        RecordRecipe(r);
+    }
     *out_cp = std::move(cp);
     return true;
 }
@@ -1656,8 +2044,10 @@ bool PipelineCache::CreateComputeObjects(uint64_t cs_gpu_va, const Switch2SpirvO
         if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
         ctx_->DestroyPipelineLayout(ctx_->device, pl, nullptr);
         ctx_->DestroyDescriptorSetLayout(ctx_->device, dsl, nullptr);
-        platform::Log("pipe_cache: Switch2 Compute RADV ACO failed: %d (cs=0x%llx)",
-                      vr, static_cast<unsigned long long>(cs_gpu_va));
+        if (!prewarm) {
+            platform::Log("pipe_cache: Switch2 Compute RADV ACO failed: %d (cs=0x%llx)",
+                          vr, static_cast<unsigned long long>(cs_gpu_va));
+        }
         return false;
     }
 
@@ -1868,7 +2258,8 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
                                              uint32_t stencil_state,
                                              VkFormat depth_fmt,
                                              CompiledPipeline* out_cp,
-                                             bool* out_transient_oom) const {
+                                             bool* out_transient_oom,
+                                             bool prewarm) const {
     if (out_transient_oom) *out_transient_oom = false;
     if (!out_cp) return false;
     const uint32_t att_cnt = (color_att_count <= 8u) ? color_att_count : 1u;
@@ -1948,8 +2339,10 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
         return false;
     };
     if (mesh_cs_pipe == VK_NULL_HANDLE || (bundle.has_task && (task_cs_pipe == VK_NULL_HANDLE || dist_cs_pipe == VK_NULL_HANDLE))) {
-        platform::Log("pipe_cache: Switch2 Mesh compute ACO failed mesh=0x%llx task=0x%llx",
-                      static_cast<unsigned long long>(mesh_gpu_va), static_cast<unsigned long long>(task_gpu_va));
+        if (!prewarm) {
+            platform::Log("pipe_cache: Switch2 Mesh compute ACO failed mesh=0x%llx task=0x%llx",
+                          static_cast<unsigned long long>(mesh_gpu_va), static_cast<unsigned long long>(task_gpu_va));
+        }
         return cleanup_fail();
     }
 
@@ -2150,14 +2543,18 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
     ctx_->DestroyShaderModule(ctx_->device, fs_mod, nullptr);
     ctx_->DestroyShaderModule(ctx_->device, vs_mod, nullptr);
     const uint64_t elapsed_ns = platform::NowNs() - t0;
-    compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
-    GlobalPsoTelemetry().mesh_aco_n.fetch_add(1u, std::memory_order_relaxed);
-    GlobalPsoTelemetry().mesh_aco_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    if (!prewarm) {
+        compile_ns_.fetch_add(elapsed_ns, std::memory_order_relaxed);
+        GlobalPsoTelemetry().mesh_aco_n.fetch_add(1u, std::memory_order_relaxed);
+        GlobalPsoTelemetry().mesh_aco_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+    }
     const double aco_us = static_cast<double>(elapsed_ns) / 1000.0;
     if (vr != VK_SUCCESS || gfx_pipe == VK_NULL_HANDLE) {
         if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
-        platform::Log("pipe_cache: Switch2 Mesh GFX ACO failed: %d (mesh=0x%llx fs=0x%llx)",
-                      vr, static_cast<unsigned long long>(mesh_gpu_va), static_cast<unsigned long long>(fs_gpu_va));
+        if (!prewarm) {
+            platform::Log("pipe_cache: Switch2 Mesh GFX ACO failed: %d (mesh=0x%llx fs=0x%llx)",
+                          vr, static_cast<unsigned long long>(mesh_gpu_va), static_cast<unsigned long long>(fs_gpu_va));
+        }
         return cleanup_fail();
     }
 
@@ -2211,6 +2608,11 @@ bool PipelineCache::BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh
         for (uint32_t i = 0; i < 4u; ++i) {
             ctx_->GetDescriptorSetLayoutBindingOffsetEXT(ctx_->device, dist_dsl, i, &cp.dist_binding_offsets[i]);
         }
+    }
+    if (!prewarm && bundle.disk_ref.valid) {
+        RecordRecipe(MakeMeshRecipe(task_gpu_va, mesh_gpu_va, fs_gpu_va, bundle, draw_flags,
+                                    color_fmt, color_att_count, color_mask_packed, color_fmts_in,
+                                    rt_blend, stencil_state, depth_fmt));
     }
     *out_cp = std::move(cp);
     return true;
@@ -3296,7 +3698,8 @@ VkPipeline PipelineCache::GetOrCreateGplFoiLib(uint32_t att_cnt, const VkFormat*
 bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                             const Switch2GraphicsSpirvPair& pair, uint32_t topology,
                                             uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
-                                            CompiledPipeline* out_cp, bool* out_transient_oom) const {
+                                            CompiledPipeline* out_cp, bool* out_transient_oom,
+                                            bool prewarm) const {
     const bool has_fs = !pair.fs_spirv.empty();
     std::vector<VkDescriptorSetLayoutBinding> vs_vk_b;
     std::vector<VkDescriptorSetLayoutBinding> fs_vk_b;
@@ -3368,16 +3771,20 @@ bool PipelineCache::BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, ui
     VkPipeline pipe = VK_NULL_HANDLE;
     const VkResult vr = ctx_->CreateGraphicsPipelines(ctx_->device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipe);
     const uint64_t link_ns = platform::NowNs() - t_link0;
-    compile_ns_.fetch_add(link_ns, std::memory_order_relaxed);
+    if (!prewarm) compile_ns_.fetch_add(link_ns, std::memory_order_relaxed);
     if (vr != VK_SUCCESS || pipe == VK_NULL_HANDLE) {
         if (out_transient_oom && TransientAllocationFailure(vr)) *out_transient_oom = true;
-        platform::Log("pipe_cache: GPL fast-link failed: %d (vs=0x%llx fs=0x%llx)",
-                      vr, static_cast<unsigned long long>(vs_gpu_va),
-                      static_cast<unsigned long long>(fs_gpu_va));
+        if (!prewarm) {
+            platform::Log("pipe_cache: GPL fast-link failed: %d (vs=0x%llx fs=0x%llx)",
+                          vr, static_cast<unsigned long long>(vs_gpu_va),
+                          static_cast<unsigned long long>(fs_gpu_va));
+        }
         return false;
     }
-    GlobalPsoTelemetry().gpl_link_n.fetch_add(1u, std::memory_order_relaxed);
-    GlobalPsoTelemetry().gpl_link_ns.fetch_add(link_ns, std::memory_order_relaxed);
+    if (!prewarm) {
+        GlobalPsoTelemetry().gpl_link_n.fetch_add(1u, std::memory_order_relaxed);
+        GlobalPsoTelemetry().gpl_link_ns.fetch_add(link_ns, std::memory_order_relaxed);
+    }
 
     CompiledPipeline cp{};
     cp.key = key;

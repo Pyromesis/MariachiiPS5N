@@ -1373,6 +1373,8 @@ def hot_clear_caches(host: str = DEFAULT_HOST, ftp_port: int = 2121,
             "reads_*_v6.idx",
             "radv_pso*_v4.bin",
             "radv_pso*_v4.tmp",
+            "pipeline_recipes_*.bin",
+            "pipeline_recipes_*.tmp",
         ]),
         ("/data/mariachii", [
             "jit_plan_*.idx",

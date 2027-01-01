@@ -87,12 +87,52 @@ struct CompiledPipeline {
     size_t mesh_aux_offsets[4]{}; // output, payload, offsets, args inside main descriptor set
 };
 
+// One recorded driver-pipeline recipe. SPIR-V payloads stay in the shader disk cache;
+// only fixed-function parameters and the record location are stored beside it.
+struct PrewarmRecipe {
+    uint8_t kind = 0;      // 1 = graphics, 2 = compute, 3 = mesh
+    uint8_t flags = 0;     // bit0 f2i_nan_indefinite, bit1 xfb_raster_discard,
+                           // bit2 has_vtx_attribs, bit3 has_vb_stride,
+                           // bit4 has_color_fmts, bit5 has_rt_blend
+    uint16_t vb_instanced_mask = 0;
+    uint16_t spv_kind = 0;
+    uint16_t reserved0 = 0;
+    uint32_t color_att_count = 0;
+    uint32_t topology = 0;
+    uint32_t draw_flags = 0;
+    VkFormat color_fmt = VK_FORMAT_UNDEFINED;
+    uint32_t color_mask_packed = 0;
+    uint32_t stencil_state = 0;
+    VkFormat depth_fmt = VK_FORMAT_UNDEFINED;
+    uint32_t tess_params = 0;
+    uint32_t patch_vertices = 0;
+    uint32_t workgroup[3]{};
+    uint64_t xfb_layout_hash = 0;
+    uint64_t vs_gpu_va = 0;
+    uint64_t tcs_gpu_va = 0;
+    uint64_t tes_gpu_va = 0;
+    uint64_t gs_gpu_va = 0;
+    uint64_t fs_gpu_va = 0;
+    uint64_t task_gpu_va = 0;
+    uint64_t mesh_gpu_va = 0;
+    uint64_t cs_gpu_va = 0;
+    VkFormat color_fmts[8]{};
+    uint32_t rt_blend[8]{};
+    uint32_t vtx_attrib_regs[32]{};
+    uint32_t vb_stride[16]{};
+    uint64_t spv_off = 0;
+    uint32_t spv_bytes = 0;
+    uint32_t reserved1 = 0;
+    uint64_t spv_checksum = 0;
+    uint64_t recipe_hash = 0;
+};
+
 // Compiles Switch 2 SM86 SASS vertex/fragment pairs -> SPIR-V 1.5 -> PS5 RADV ACO VkPipelines
 // configured for VK_EXT_descriptor_buffer + VK_KHR_dynamic_rendering.
 class PipelineCache {
 public:
     bool Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
-              uint64_t program_id = 0, bool compute_prewarm = false);
+              uint64_t program_id = 0, bool prewarm = false);
     void Shutdown();
     void SetFastComputeCompile(bool enabled) { fast_compute_compile_ = enabled; }
     VkPipelineCache DriverCache() const { return vk_pipe_cache_; }
@@ -226,7 +266,8 @@ public:
                                      const Switch2SpirvOutput& cs_out,
                                      const uint32_t workgroup[3],
                                      CompiledPipeline* out_cp,
-                                     bool* out_transient_oom = nullptr) const;
+                                     bool* out_transient_oom = nullptr,
+                                     bool prewarm = false) const;
     void EnqueuePendingAco(PendingAcoJob&& job) { pending_aco_.push_back(std::move(job)); }
     bool HasPendingAco() const { return !pending_aco_.empty(); }
     // Only the render thread can mutate the pending list. Move an early
@@ -269,7 +310,8 @@ public:
                               uint64_t tcs_gpu_va = 0ull,
                               uint64_t tes_gpu_va = 0ull,
                               uint32_t tess_params = 0u,
-                              uint32_t patch_vertices = 0u) const;
+                              uint32_t patch_vertices = 0u,
+                              bool prewarm = false) const;
     bool BuildSwitch2MeshPipeline(uint64_t task_gpu_va, uint64_t mesh_gpu_va,
                                   uint64_t fs_gpu_va,
                                   const Switch2MeshSpirvBundle& bundle,
@@ -282,7 +324,8 @@ public:
                                   uint32_t stencil_state,
                                   VkFormat depth_fmt,
                                   CompiledPipeline* out_cp,
-                                  bool* out_transient_oom = nullptr) const;
+                                  bool* out_transient_oom = nullptr,
+                                  bool prewarm = false) const;
     // Main-thread publish & cleanup helpers for async compiled pipelines.
     const CompiledPipeline* PublishCompiledPipeline(CompiledPipeline&& cp, uint64_t vs_gpu_va = 0,
                                                     uint64_t gs_gpu_va = 0, uint64_t fs_gpu_va = 0,
@@ -326,6 +369,10 @@ private:
                                    uint32_t stencil_state,
                                    VkFormat depth_fmt, bool f2i_nan_indefinite) const;
     void SaveDiskCache();
+    void LoadRecipeCache();
+    void SaveRecipeCache();
+    void PrewarmRecordedPipelines();
+    void RecordRecipe(const PrewarmRecipe& recipe) const;
     bool CreateComputeObjects(uint64_t cs_gpu_va, const Switch2SpirvOutput& cs_out,
                               CompiledPipeline& cp, bool* out_transient_oom, bool prewarm) const;
 
@@ -370,7 +417,8 @@ private:
     bool BuildSwitch2GplPipeline(uint64_t key, uint64_t vs_gpu_va, uint64_t fs_gpu_va,
                                  const Switch2GraphicsSpirvPair& pair, uint32_t topology,
                                  uint32_t att_cnt, const VkFormat* att_fmts, VkFormat eff_depth_fmt,
-                                 CompiledPipeline* out_cp, bool* out_transient_oom) const;
+                                 CompiledPipeline* out_cp, bool* out_transient_oom,
+                                 bool prewarm = false) const;
     void DestroyGplCaches();
 
     gpu::VkContext* ctx_ = nullptr;
@@ -381,6 +429,12 @@ private:
     size_t last_saved_cache_bytes_ = 0;
     std::string pso_cache_path_;
     std::string pso_cache_tmp_path_;
+    std::string recipe_cache_path_;
+    std::string recipe_cache_tmp_path_;
+    bool recipe_cache_loaded_ = false;
+    mutable pthread_mutex_t recipe_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    mutable std::vector<PrewarmRecipe> recipes_;
+    mutable std::unordered_set<uint64_t> recipe_hashes_;
     // The resolver holds entry pointers while later dispatches append pipelines.
     std::deque<CompiledPipeline> entries_;
     std::vector<PendingAcoJob> pending_aco_;

@@ -31,7 +31,7 @@ extern "C" int scePthreadSetprio(pthread_t thread, int prio);
 
 namespace mariachii::gpu {
 
-bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_prewarm) {
+bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool prewarm) {
     if (initialized_) {
         return true;
     }
@@ -86,7 +86,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool compute_pr
         fc.fp64_signed_zero_nan_preserve = (p12.shaderSignedZeroInfNanPreserveFloat64 == VK_TRUE);
         shader::SetHostFloatControls(fc);
     }
-    pipe_cache_.Init(ctx_, pipe_layout_, rt_format_, program_id, compute_prewarm);
+    pipe_cache_.Init(ctx_, pipe_layout_, rt_format_, program_id, prewarm);
     sw2_pipes_.Reset();
     const VkPipelineCache driver_cache = pipe_cache_.DriverCache();
 

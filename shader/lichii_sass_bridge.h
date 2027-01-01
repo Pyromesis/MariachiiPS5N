@@ -130,8 +130,16 @@ struct UnboundSsboSlot {
     uint32_t indirect_offset = 0xFFFFFFFFu; // ~0u = direct cbuf ptr
 };
 
+struct SpirvDiskRef {
+    uint64_t payload_off = 0;
+    uint32_t payload_bytes = 0;
+    uint64_t checksum = 0;
+    bool valid = false;
+};
+
 struct Switch2SpirvOutput {
     bool ok = false;
+    SpirvDiskRef disk_ref{};
     std::vector<uint32_t> spirv;
     std::vector<DescriptorBindingSpec> bindings;
     std::vector<std::vector<uint32_t>> handle_programs;
@@ -155,6 +163,7 @@ struct Switch2SpirvOutput {
 
 struct Switch2GraphicsSpirvPair {
     bool ok = false;
+    SpirvDiskRef disk_ref{};
     bool f2i_nan_indefinite = false;
     std::vector<uint32_t> vs_spirv;
     std::vector<uint32_t> tcs_spirv;
@@ -186,6 +195,7 @@ struct Switch2GraphicsSpirvPair {
 
 struct Switch2MeshSpirvBundle {
     bool ok = false;
+    SpirvDiskRef disk_ref{};
     bool f2i_nan_indefinite = false;
     bool has_task = false;
     std::vector<uint32_t> task_cs_spirv;
@@ -329,6 +339,10 @@ void FlushSpirvDiskCache();
 void ClearSpirvDiskCache();
 // Releases per-stage in-RAM SPIR-V caches across scene transitions (disk cache retains entries).
 void ClearStageRamCache();
+// Decodes a cached SPIR-V record by its disk location for load-time pipeline prewarm.
+bool DecodeSpirvGfxAt(const SpirvDiskRef& ref, Switch2GraphicsSpirvPair* out);
+bool DecodeSpirvMeshAt(const SpirvDiskRef& ref, Switch2MeshSpirvBundle* out);
+bool DecodeSpirvCompAt(const SpirvDiskRef& ref, Switch2SpirvOutput* out);
 
 // Evaluates a Switch 2 Shader::Info::handle_programs bytecode program to produce a 32-bit TIC/TSC handle.
 uint32_t EvalSwitch2HandleProgram(const std::vector<uint32_t>& code,

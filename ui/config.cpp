@@ -44,7 +44,7 @@ bool MariachiiConfig::Load(const char* path) {
     download_events = true;
     downloads_explained = false;
     game_language = 0;
-    compute_prewarm = false;
+    pipeline_prewarm = true;
     overlay_theme = OverlayTheme::Jardin;
     overlay_size_pct = kMinOverlaySize;
     fast_compute_compile = false;
@@ -109,8 +109,8 @@ bool MariachiiConfig::Load(const char* path) {
             anisotropy_mode = std::min(ParseU32(v, 0), 3u);
         } else if (k == "shader_disk_cache") {
             shader_disk_cache = (ParseU32(v, 1) != 0);
-        } else if (k == "compute_prewarm") {
-            compute_prewarm = (v == "1");
+        } else if (k == "pipeline_prewarm") {
+            pipeline_prewarm = (ParseU32(v, 1) != 0);
         } else if (k == "guest_mem_mode") {
             guest_mem_mode = std::min(ParseU32(v, 0), 2u);
         } else if (k == "packer_mode") {
@@ -239,7 +239,7 @@ bool MariachiiConfig::Save(const char* path) const {
     std::fprintf(fp, "fast_compute_compile=%u\n", fast_compute_compile ? 1u : 0u);
     std::fprintf(fp, "anisotropy_mode=%u\n", anisotropy_mode);
     std::fprintf(fp, "shader_disk_cache=%u\n", shader_disk_cache ? 1u : 0u);
-    std::fprintf(fp, "compute_prewarm=%u\n", compute_prewarm ? 1u : 0u);
+    std::fprintf(fp, "pipeline_prewarm=%u\n", pipeline_prewarm ? 1u : 0u);
     std::fprintf(fp, "\n[System]\n");
     std::fprintf(fp, "guest_mem_mode=%u\n", guest_mem_mode);
     std::fprintf(fp, "packer_mode=%u\n", packer_mode);

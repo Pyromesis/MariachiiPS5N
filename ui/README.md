@@ -32,11 +32,11 @@ Press **L3 + R3** during play to cycle through Off, FPS, Compact and Full. You c
 
 The shader row turns amber while compiling and shows queued work, accumulated compile time and the cache count. It holds the result for 750 ms, then turns green and keeps the last batch time visible. Frame generation adds the base rate, output rate and target.
 
-### Compute pipeline prewarming
+### Pipeline prewarming
 
-Set `compute_prewarm=1` under `[Graphics]` in the active player's `config.ini` to build compute pipelines at startup using that application's previous shader reads. This is off by default and requires the shader disk cache. A first launch has no history to replay.
+Startup builds previously recorded graphics, mesh and compute pipelines before gameplay begins. The recipes live beside the shader disk cache per application and reference cached SPIR-V records, so a title's second launch replays its pipelines at load time instead of compiling them during play. Prewarming is on by default whenever `shader_disk_cache=1`; a first launch has no recipes to replay and records them as pipelines are built.
 
-Startup tries up to 256 entries and checks a five-second budget between builds. One driver call can run past that budget. Set `compute_prewarm=0` to stop building these pipelines at startup. The usual disk caches remain available.
+Startup also replays up to 256 compute entries from the application's previous shader reads within a five-second budget. Recipe replay keeps at most 32768 entries and stops early when Direct Memory headroom falls below 2 GiB, retaining unbuilt entries for the next launch. Set `pipeline_prewarm=0` under `[Graphics]` to disable startup prewarming without touching the disk caches.
 
 ## Home and the play diary
 
