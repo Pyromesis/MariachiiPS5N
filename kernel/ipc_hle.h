@@ -1013,6 +1013,7 @@ private:
         uint32_t map_flags = 0;
         uint32_t heap_mask = 0;
         uint8_t nvmap_kind = 0;
+        uint8_t is_implicit = 0; // 1 = nx2:gpu cmd=101 identity fallback
     };
     static constexpr size_t kMaxGpuRegs = 8192;
     static constexpr size_t kMaxGpuMaps = 32768;

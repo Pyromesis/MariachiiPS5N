@@ -3760,7 +3760,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 const uint32_t h = next_nvmap_handle_++;
                 if (sz > 0) {
                     AddGpuReg(h, start, sz);
-                    AddGpuMap({start, start, sz, h, 0ull}, true);
+                    AddGpuMap({start, start, sz, h, 0ull, 0u, 0u, 0u, 0u, 1u}, true);
                     if (sz == 0x2000ull) {
                         AddSemRegion(start);
                         if (sem_region_count_ <= 16 || (sem_region_count_ % 256u) == 0u) {
@@ -3842,17 +3842,44 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 WriteTipcResponse(tls, msg_type, 0, 0, &kind, 1);
                 return kResultSuccess;
             }
-            if (tipc_cmd == 213) { // SubUnmapJob: words 3-4 first GPU VA, 5-6 last GPU VA, slot = word 8 (tipc_args[6])
+            if (tipc_cmd == 213) { // SubUnmapJob (NormalUnmapGpuMemory4K): words 3-4 first GPU VA, 5-6 last GPU VA, slot = word 8 (tipc_args[6])
                 const uint64_t gpu_first = static_cast<uint64_t>(tipc_args[1]) | (static_cast<uint64_t>(tipc_args[2]) << 32);
                 const uint64_t gpu_last = static_cast<uint64_t>(tipc_args[3]) | (static_cast<uint64_t>(tipc_args[4]) << 32);
                 pthread_mutex_unlock(&ipc_mtx_);
                 DrainGpuThread();
                 pthread_mutex_lock(&ipc_mtx_);
+                uint64_t unmapped_bytes = 0ull;
                 if (gpu_last > gpu_first) {
-                    AddGpuMap({gpu_first, 0ull, gpu_last - gpu_first + 1ull, 0u, 0ull}, true);
+                    const uint64_t end = gpu_last + 1ull;
+                    const size_t mc = gpu_map_count_.load(std::memory_order_acquire);
+                    uint64_t cur = gpu_first;
+                    while (cur < end) {
+                        const GpuVaMap* am = FindGpuMapLockFree(cur);
+                        if (am == nullptr) {
+                            uint64_t next_g = end;
+                            for (size_t j = 0; j < mc; ++j) {
+                                const uint64_t gj = gpu_maps_[j].gpu_va;
+                                if (gj > cur && gj < next_g) next_g = gj;
+                            }
+                            cur = next_g;
+                            continue;
+                        }
+                        const GpuVaMap span = MakeGpuTlbEntry(am, cur);
+                        const uint64_t span_end = (span.gpu_va + span.size > cur) ? (span.gpu_va + span.size) : (cur + 0x1000ull);
+                        const uint64_t seg_end = (span_end < end) ? span_end : end;
+                        if (span.cpu_va != 0ull && span.is_implicit == 0u) {
+                            unmapped_bytes += (seg_end - cur);
+                        }
+                        cur = seg_end;
+                    }
+                    AddGpuMap({gpu_first, 0ull, end - gpu_first, 0u, 0ull}, true);
                 }
                 if (signal_event_fn_) signal_event_fn_(signal_event_ctx_, gpu_event_for(tipc_args[6]));
-                WriteTipcResponse(tls, msg_type, 0, 0, nullptr, 0);
+                const uint32_t out[2] = {
+                    static_cast<uint32_t>(unmapped_bytes & 0xFFFFFFFFu),
+                    static_cast<uint32_t>(unmapped_bytes >> 32),
+                };
+                WriteTipcResponse(tls, msg_type, 0, 0, out, 2);
                 return kResultSuccess;
             }
             if (tipc_cmd == 214) { // SubCreateGpuOnlyRegion: slot = cmd_buf[11] = tipc_args[9]
@@ -7046,7 +7073,7 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
                 uint64_t res = kResultSuccess;
                 if (device != 1u && device != 2u) {
                     res = kAudResInvalidArg;
-                } else if (flags != (input ? 2u : 0x24u)) {
+                } else if (input ? ((flags & ~0x20u) != 2u) : ((flags & ~0x20u) != 4u)) {
                     res = kAudResNotSupported;
                 } else if (buf == 0 || (buf & 0xFFFu) != 0 || (sz & 0xFFFu) != 0 || sz < 0x2000u ||
                            buf + sz < buf || buf + sz > memory::kFastmemSize) {
@@ -7174,7 +7201,10 @@ uint64_t IpcHle::SendSyncRequest(uint32_t session_handle, uint64_t tls_guest_va)
             } else {
                 const uint64_t slots = static_cast<uint64_t>(frames) + 1ull;
                 const uint32_t fbytes = ch * (stype == 2u ? 2u : 4u);
-                const uint64_t ts_bytes = st->input_stream ? 0ull : (std::min<uint64_t>(16ull, slots) * 8ull);
+                const uint64_t ts_bytes =
+                    (!st->input_stream && (st->creation_flags & 0x20u) != 0u)
+                        ? (std::min<uint64_t>(16ull, slots) * 8ull)
+                        : 0ull;
                 const uint64_t min_sz = align_up64(0x1000ull + align_up64(0x40ull + ts_bytes, 64ull) +
                                                    align_up64(slots * fbytes, 64ull), 0x1000ull);
                 if (st->size < min_sz || kPayloadOff + slots * fbytes > st->size) {
@@ -11617,7 +11647,8 @@ size_t IpcHle::CompactGpuMapsImpl(const GpuVaMap* extra_unmap) {
                 prev.alloc_flags == cur.alloc_flags &&
                 prev.map_flags == cur.map_flags &&
                 prev.heap_mask == cur.heap_mask &&
-                prev.nvmap_kind == cur.nvmap_kind) {
+                prev.nvmap_kind == cur.nvmap_kind &&
+                prev.is_implicit == cur.is_implicit) {
                 prev.size += cur.size;
                 continue;
             }
@@ -11913,7 +11944,8 @@ IpcHle::GpuVaMap IpcHle::MakeGpuTlbEntry(const GpuVaMap* m, uint64_t gpu_va) con
         }
     }
     const uint64_t cva = (m->cpu_va != 0) ? (m->cpu_va + (lo - m->gpu_va)) : 0ull;
-    return {lo, cva, hi - lo, m->handle, m->mem_offset};
+    return {lo, cva, hi - lo, m->handle, m->mem_offset, m->alloc_flags, m->map_flags,
+            m->heap_mask, m->nvmap_kind, m->is_implicit};
 }
 
 void IpcHle::OnCpuMemoryUnmap(uint64_t cpu_va, uint64_t size) {
