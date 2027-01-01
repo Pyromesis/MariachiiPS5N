@@ -52,10 +52,10 @@ struct GeometryPlan {
         uint32_t slot;
     };
 
-    static constexpr uint32_t kSlots = 16384u;
+    static constexpr uint32_t kSlots = 32768u;
     static constexpr uint32_t kMask = kSlots - 1u;
     static uint32_t Hash(uint64_t va) {
-        return static_cast<uint32_t>((((va >> 4) * 0x9e3779b9u) >> 18) & kMask);
+        return static_cast<uint32_t>((((va >> 4) * 0x9e3779b9u) >> 17) & kMask);
     }
 
     VbDedupSlot table[kSlots]{};
@@ -90,18 +90,31 @@ struct GeometryPlan {
         }
         uint64_t last_ib_va = UINT64_MAX;
         uint16_t last_ib_sl = UINT16_MAX;
+        struct MiniDedup { uint64_t va; uint32_t sz; uint16_t slot; uint16_t pad; };
+        MiniDedup mini[128]{};
         auto reserve_vb_max = [&](uint64_t cpu_va, uint32_t sz) -> uint16_t {
             if (cpu_va > UINT64_MAX - sz) return UINT16_MAX;
+            const uint32_t mi = static_cast<uint32_t>(((cpu_va >> 4) ^ (cpu_va >> 13)) & 127u);
+            auto& ms = mini[mi];
+            if (ms.sz != 0u && ms.va == cpu_va) {
+                if (sz > ms.sz) {
+                    ms.sz = sz;
+                    if (sz > table[ms.slot].sz) table[ms.slot].sz = sz;
+                }
+                return ms.slot;
+            }
             const uint32_t slot = Hash(cpu_va);
             for (uint32_t p = 0; p < 16u; ++p) {
                 const uint32_t i = (slot + p) & kMask;
                 if (table[i].epoch == epoch && table[i].cpu_va == cpu_va) {
                     if (sz > table[i].sz) table[i].sz = sz;
+                    ms = {cpu_va, table[i].sz, static_cast<uint16_t>(i), 0u};
                     return static_cast<uint16_t>(i);
                 }
                 if (table[i].epoch != epoch) {
                     table[i] = {cpu_va, 0ull, sz, 0u, epoch, kNoParent, 0u, 0u};
                     unique.push_back(i);
+                    ms = {cpu_va, sz, static_cast<uint16_t>(i), 0u};
                     return static_cast<uint16_t>(i);
                 }
             }
@@ -109,8 +122,30 @@ struct GeometryPlan {
         };
         const size_t n_draws = draws.size();
         for (size_t di = 0; di < n_draws; ++di) {
+            if (di + 8u < n_draws) {
+                __builtin_prefetch(&draws[di + 8u], 0, 1);
+            }
             if (di + 4u < n_draws) {
-                __builtin_prefetch(&records[di + 4u], 0, 1);
+                const char* rp = reinterpret_cast<const char*>(&records[di + 4u]);
+                __builtin_prefetch(rp, 0, 1);
+                __builtin_prefetch(rp + 64, 0, 1);
+                __builtin_prefetch(rp + 128, 0, 1);
+            }
+            if (di + 2u < n_draws && draws[di + 2u].pipeline_id != 0) {
+                const auto& nc = records[di + 2u];
+                uint32_t nvm = nc.vb_mask & static_cast<uint16_t>(~(nc.vb_split_mask | nc.vb_presnap_mask));
+                if (nvm != 0u) {
+                    const uint32_t s0 = static_cast<uint32_t>(__builtin_ctz(nvm));
+                    __builtin_prefetch(&table[Hash(nc.vb_cpu[s0])], 1, 1);
+                    nvm &= nvm - 1u;
+                    if (nvm != 0u) {
+                        const uint32_t s1 = static_cast<uint32_t>(__builtin_ctz(nvm));
+                        __builtin_prefetch(&table[Hash(nc.vb_cpu[s1])], 1, 1);
+                    }
+                }
+                if (nc.ib_bytes > 0u && nc.ib_presnap == 0u) {
+                    __builtin_prefetch(&table[Hash(nc.ib_cpu_off)], 1, 1);
+                }
             }
             if (draws[di].pipeline_id == 0) continue;
             auto& cdv = records[di];
@@ -174,7 +209,12 @@ struct GeometryPlan {
         if (unique.size() >= 2u) {
             uint64_t first_va = 0ull;
             uint64_t diff_bits = 0ull;
-            for (uint32_t sl : unique) {
+            const size_t n_uniq = unique.size();
+            for (size_t ui = 0u; ui < n_uniq; ++ui) {
+                if (ui + 8u < n_uniq) {
+                    __builtin_prefetch(&table[unique[ui + 8u]], 0, 1);
+                }
+                const uint32_t sl = unique[ui];
                 const auto& ds = table[sl];
                 if (ds.sz > 0u) {
                     if (spans.empty()) first_va = ds.cpu_va;
@@ -190,7 +230,10 @@ struct GeometryPlan {
                 VbSpan* src = spans.data();
                 VbSpan* dst = spans_tmp.data();
                 uint32_t passes_done = 0u;
-                for (uint32_t shift = 0u; shift < 64u; shift += 10u) {
+                const uint32_t start_shift = (diff_bits != 0ull)
+                                                 ? static_cast<uint32_t>(__builtin_ctzll(diff_bits))
+                                                 : 0u;
+                for (uint32_t shift = start_shift; shift < 64u; shift += 10u) {
                     if (((diff_bits >> shift) & 1023ull) == 0ull) continue;
                     uint32_t counts[1024]{};
                     for (size_t k = 0; k < n_spans; ++k) {
@@ -221,6 +264,7 @@ struct GeometryPlan {
                 uint64_t cur_lo = spans[0].cpu_va;
                 uint64_t cur_hi = spans[0].cpu_va + spans[0].sz;
                 uint32_t cur_root = spans[0].slot;
+                bool cur_merged = false;
                 for (size_t k = 1; k < n_spans; ++k) {
                     const auto& sp = spans[k];
                     const uint64_t sp_end = sp.cpu_va + sp.sz;
@@ -229,16 +273,22 @@ struct GeometryPlan {
                         cur_hi = cand_hi;
                         table[sp.slot].parent_slot = static_cast<uint16_t>(cur_root);
                         table[sp.slot].parent_off = static_cast<uint32_t>(sp.cpu_va - cur_lo);
+                        cur_merged = true;
                         ++merged;
                     } else {
-                        table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                        if (__builtin_expect(cur_merged, 0)) {
+                            table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                        }
                         roots.push_back(cur_root);
                         cur_lo = sp.cpu_va;
                         cur_hi = sp_end;
                         cur_root = sp.slot;
+                        cur_merged = false;
                     }
                 }
-                table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                if (__builtin_expect(cur_merged, 0)) {
+                    table[cur_root].sz = static_cast<uint32_t>(cur_hi - cur_lo);
+                }
                 roots.push_back(cur_root);
             }
         } else {

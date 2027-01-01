@@ -1653,14 +1653,15 @@ void IpcHle::RenderSealedFrame() {
         bool defer_promotion = vtx_ring.IsSparse() && platform::GetCachedDmStats(nullptr, &largest_dm) &&
                                largest_dm < gpu::DeviceBumpBuffer::kSparseChunkBytes;
         auto try_static_vb = [&](uint64_t cpu_va, uint64_t sz, uint64_t* out_off,
-                                 const gpu::GeometryResidency::Samples* pre_samples = nullptr) -> bool {
+                                 const gpu::GeometryResidency::Samples* pre_samples = nullptr,
+                                 bool known_not_in_table = false) -> bool {
             if (dbg_state_ && dbg_state_->flag_vtx_static.load(std::memory_order_relaxed) == 0u) return false;
             if (sz < 64u || sz > 33554432ull) return false;
             const bool page_dirty = pre_samples ? false : recorder_->IsDirtyPageRange(cpu_va, sz);
             const uint32_t slot0 = gpu::GeometryResidency::Hash(cpu_va);
             if (page_dirty) {
                 for (uint32_t w = 0; w < 2u; ++w) {
-                    const uint32_t idx = (slot0 + w) & 16383u;
+                    const uint32_t idx = (slot0 + w) & (gpu::GeometryResidency::kSlots - 1u);
                     auto& e = s_static_vb[idx];
                     if (e.cpu_va == cpu_va) {
                         e.host_off = UINT64_MAX;
@@ -1687,8 +1688,8 @@ void IpcHle::RenderSealedFrame() {
                 std::memcpy(&h3, ptr + sz - 8, 8);
             }
             // 2-way probe prevents hash collisions from evicting active static VBs
-            for (uint32_t w = 0; w < 2u; ++w) {
-                const uint32_t idx = (slot0 + w) & 16383u;
+            if (!known_not_in_table) for (uint32_t w = 0; w < 2u; ++w) {
+                const uint32_t idx = (slot0 + w) & (gpu::GeometryResidency::kSlots - 1u);
                 auto& e = s_static_vb[idx];
                 if (e.cpu_va == cpu_va) {
                     const uint32_t lf_s = s_static_vb_last_frame[idx].load(std::memory_order_relaxed);
@@ -1738,7 +1739,7 @@ void IpcHle::RenderSealedFrame() {
                 }
             }
             for (uint32_t w = 0; w < 2u; ++w) {
-                const uint32_t idx = (slot0 + w) & 16383u;
+                const uint32_t idx = (slot0 + w) & (gpu::GeometryResidency::kSlots - 1u);
                 auto& e = s_static_vb[idx];
                 const uint32_t lf = s_static_vb_last_frame[idx].load(std::memory_order_relaxed);
                 const uint32_t eff_lf = lf > e.last_frame ? lf : e.last_frame;
@@ -2256,9 +2257,12 @@ void IpcHle::RenderSealedFrame() {
                 if (!root.copied && root.sz > 0u) {
                     uint64_t roff = 0;
                     const uint8_t ms = residency_probed ? residency.miss_state[ri] : gpu::GeometryResidency::kMissNone;
+                    const bool has_pre = (ms == gpu::GeometryResidency::kMissCleanSampled ||
+                                          ms == gpu::GeometryResidency::kMissCleanNotInTable);
                     if (ms != gpu::GeometryResidency::kMissSkipStatic &&
                         try_static_vb(root.cpu_va, root.sz, &roff,
-                                      (ms == gpu::GeometryResidency::kMissCleanSampled) ? &residency.miss_samples[ri] : nullptr)) {
+                                      has_pre ? &residency.miss_samples[ri] : nullptr,
+                                      ms == gpu::GeometryResidency::kMissCleanNotInTable)) {
                         root.host_off = roff;
                         root.copied = true;
                         root.static_hit = true;

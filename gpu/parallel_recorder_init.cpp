@@ -193,8 +193,8 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id, bool prewarm) {
     ssbo_hash_.assign(kSsboCacheBuckets, -1);
     sw2_compute_pipes_.Reset();
     draw_bound_arena_.reserve(262144u); // 4 MiB flat arena up-front (avoids late flex RAM reallocs!)
-    draw_bound_off_.reserve(16384u);
-    draw_bound_cnt_.reserve(16384u);
+    draw_bound_off_.reserve(32768u);
+    draw_bound_cnt_.reserve(32768u);
     vol_pool_active_ = 0;
 
     // Double-buffered primary command pools, CBs, query pools, fences, and semaphores

@@ -162,7 +162,7 @@ public:
         uint32_t pass_count = 0;
     };
     using DrawPrefixFn = void (*)(DrawPrefix, void*);
-    static constexpr uint32_t kDrawCapacity = 16384;
+    static constexpr uint32_t kDrawCapacity = 32768;
     static constexpr uint32_t kBatchDraws = 256;
     void SetDrawPrefixCallback(DrawPrefixFn fn, void* user) {
         draw_prefix_fn_ = fn;

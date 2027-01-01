@@ -27,7 +27,7 @@ inline uint32_t ConstantExtent(uint32_t bound, uint32_t need) {
 struct ConstantPlan {
     static constexpr uint32_t kSlots = 16384u;
     static constexpr uint32_t kReferences = 131072u;
-    static constexpr uint32_t kDraws = 16384u;
+    static constexpr uint32_t kDraws = 32768u;
     struct Slot {
         uint64_t gva, cpu;
         uint32_t bytes, epoch;

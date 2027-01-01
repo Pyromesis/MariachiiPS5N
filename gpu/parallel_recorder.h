@@ -3424,7 +3424,7 @@ private:
         size_t host_off = 0;
     };
     std::vector<RbChunk> rb_chunks_;
-    static constexpr uint32_t kMaxIndirectDraws = 16384u; // Stage1FrontEnd draw limit
+    static constexpr uint32_t kMaxIndirectDraws = 32768u; // Stage1FrontEnd draw limit
     uint32_t indirect_draw_buf_[kMaxIndirectDraws]{};
     std::atomic<uint32_t> indirect_draw_count_{0};
     std::atomic<uint32_t> job_def_cb_cnt_{0};
