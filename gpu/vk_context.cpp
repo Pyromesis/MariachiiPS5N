@@ -23,6 +23,7 @@ namespace mariachii::gpu {
 
 [[noreturn]] void VkContext::StopOnGpuError(const char* operation, VkResult error) {
     platform::Log("gpu: %s failed (%d), cannot safely release GPU resources", operation, static_cast<int>(error));
+    platform::SaveCrashLog("gpu_error");
 #ifndef MARIACHII_HOST_BUILD
     catchReturnFromMain(1);
 #endif

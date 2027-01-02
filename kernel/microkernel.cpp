@@ -5082,6 +5082,7 @@ bool Microkernel::HandleSvc(cpu::CpuState& state) {
             tmp.exit_reason = cpu::HaltReason::Return;
             RecordExitedThread(0xFFFFu, 0x28001u, tmp, reason, res_word, true, false);
         }
+        platform::SaveCrashLog("svcBreak");
         return false;
     }
 

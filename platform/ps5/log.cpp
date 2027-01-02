@@ -12,7 +12,10 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef MARIACHII_HOST_BUILD
 extern "C" {
@@ -23,6 +26,9 @@ int sceKernelUsleep(uint32_t microseconds);
 // Called by app_crt.cpp after main() returns; cleanly requests shell exit
 // so the console does not flag a normal return as a crash.
 void catchReturnFromMain(int status) {
+    if (status != 0) {
+        mariachii::platform::SaveCrashLog("non-zero exit");
+    }
     mariachii::platform::Log("exit status %d: asking shell to close title", status);
     std::fflush(nullptr);
     sceKernelUsleep(300000); // Allow stderr->klog pipe thread to drain before LoadExec kills process
@@ -100,6 +106,64 @@ void Log(const char* fmt, ...) {
     std::fputc('\n', stderr);
     std::fflush(stderr);
     pthread_mutex_unlock(&g_log_mtx);
+}
+
+void SaveCrashLog(const char* reason) {
+    static uint32_t g_crash_saved = 0u;
+    if (__atomic_exchange_n(&g_crash_saved, 1u, __ATOMIC_ACQ_REL) != 0u) return;
+
+#ifndef MARIACHII_HOST_BUILD
+    const char* dir = "/data/mariachii/log";
+    (void)::mkdir("/data/mariachii", 0755);
+    (void)::mkdir(dir, 0755);
+
+    char path[160];
+    time_t now = ::time(nullptr);
+    struct tm tm_buf {};
+    if (now > 0 && ::gmtime_r(&now, &tm_buf) != nullptr) {
+        std::snprintf(path, sizeof(path),
+                      "%s/crash_%04d%02d%02d_%02d%02d%02d.log",
+                      dir, tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
+                      tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    } else {
+        std::snprintf(path, sizeof(path), "%s/crash_%llu.log",
+                      dir, static_cast<unsigned long long>(NowNs()));
+    }
+
+    const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+
+    char header[256];
+    const int hlen = std::snprintf(
+        header, sizeof(header),
+        "=== Mariachii Crash Log ===\nreason: %s\nmono_ns: %llu\n---\n",
+        (reason && reason[0] != '\0') ? reason : "unknown",
+        static_cast<unsigned long long>(NowNs()));
+    if (hlen > 0) {
+        const size_t n = static_cast<size_t>(hlen < static_cast<int>(sizeof(header)) ? hlen : static_cast<int>(sizeof(header)) - 1);
+        (void)::write(fd, header, n);
+    }
+
+    const int locked = pthread_mutex_trylock(&g_log_mtx);
+    const uint64_t cur = g_log_seq;
+    if (cur > 0u) {
+        const uint64_t oldest = (cur > kLogRingLines) ? (cur - kLogRingLines + 1u) : 1u;
+        for (uint64_t s = oldest; s <= cur; ++s) {
+            const auto& e = g_log_ring[s & (kLogRingLines - 1u)];
+            if (e.seq != s) continue;
+            const size_t len = strnlen(e.text, kLogLineCap);
+            if (len > 0u) (void)::write(fd, e.text, len);
+            const char nl = '\n';
+            (void)::write(fd, &nl, 1);
+        }
+    }
+    if (locked == 0) pthread_mutex_unlock(&g_log_mtx);
+    (void)::close(fd);
+    std::fprintf(stderr, "[Mariachii] crash log saved to %s\n", path);
+    std::fflush(stderr);
+#else
+    (void)reason;
+#endif
 }
 
 uint64_t CurrentLogSeq() {

@@ -12,6 +12,7 @@ namespace mariachii::platform {
 
 void Init(const char* title_name);
 void Log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+void SaveCrashLog(const char* reason);
 uint64_t NowNs();
 double NowSeconds();
 
