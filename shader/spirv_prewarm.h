@@ -23,9 +23,9 @@ public:
         uint32_t payload_bytes;
         uint64_t checksum;
     };
-    static constexpr size_t kCount = 2048;
+    static constexpr size_t kCount = 4096;
     static constexpr size_t kPayloadLimit = 2u << 20;
-    static constexpr size_t kBudget = 24u << 20;
+    static constexpr size_t kBudget = 48u << 20;
 
     bool Load(const char* path) {
         if (count_ || observed_) return false;
@@ -48,10 +48,22 @@ public:
         return count_ != 0;
     }
 
-    void Validate(const Location& loc, uint64_t end) {
+    void Validate(const Location& loc, uint64_t end, bool compute = false) {
         if (loc.payload_off >= end || !loc.payload_bytes || loc.payload_bytes > kPayloadLimit ||
             loc.payload_bytes > end - loc.payload_off) return;
-        if (auto* s = Find(loc.payload_off)) s->loc = loc;
+        if (auto* s = Find(loc.payload_off)) {
+            s->loc = loc;
+            s->compute = compute;
+        }
+    }
+
+    // Call before starting the background prefetch thread.
+    template<class Visit>
+    void VisitCompute(Visit visit) const {
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& s = slots_[i];
+            if (s.compute && !visit(s.loc)) break;
+        }
     }
 
     // Single producer. It never takes the foreground cache lock. A demand
@@ -137,6 +149,7 @@ private:
         Location loc{};
         std::vector<uint8_t> data;
         std::atomic<unsigned> state{Empty};
+        bool compute = false;
     };
     static constexpr uint64_t kMagic = 0x000100065650534dull;
     static constexpr size_t kMask = 2 * kCount - 1;

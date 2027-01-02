@@ -316,7 +316,8 @@ public:
     void ResetForTests();
 
     void Preload();
-    void StartWarmup(uint64_t program_id);
+    void StartWarmup(uint64_t program_id, PrewarmComputeFn compile_fn = nullptr,
+                     void* compile_user = nullptr);
     void Flush();
     bool FlushIfPending(size_t min_records = 32u);
 
@@ -371,7 +372,8 @@ Switch2MeshSpirvBundle CachedCompileMeshBundle(
     CompileMeshFn compile_fn);
 
 void PreloadSpirvDiskCache();
-void PrewarmSpirvDiskCache(uint64_t program_id);
+void PrewarmSpirvDiskCache(uint64_t program_id, PrewarmComputeFn compile_fn = nullptr,
+                           void* compile_user = nullptr);
 void FlushSpirvDiskCache();
 bool FlushSpirvDiskCacheIfPending(size_t min_records = 32u);
 void ClearStageRamCache();

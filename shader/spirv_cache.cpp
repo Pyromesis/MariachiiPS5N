@@ -2250,7 +2250,8 @@ void SpirvDiskCache::Preload() {
     impl_->EnsureLoadedLocked();
 }
 
-void SpirvDiskCache::StartWarmup(uint64_t program_id) {
+void SpirvDiskCache::StartWarmup(uint64_t program_id, PrewarmComputeFn compile_fn,
+                                 void* compile_user) {
     MutexGuard lk(impl_->mtx);
     if (!program_id || impl_->warm) return;
 #ifndef MARIACHII_HOST_BUILD
@@ -2263,16 +2264,47 @@ void SpirvDiskCache::StartWarmup(uint64_t program_id) {
                   "%s/reads_%016llx_v6.idx", impl_->cache_dir.c_str(),
                   static_cast<unsigned long long>(program_id));
     if (!impl_->warm || !impl_->warm->Load(impl_->warm_path)) return;
-    const auto bind = [&](const auto& index) {
+    const auto bind = [&](const auto& index, bool compute) {
         for (const auto& bucket : index) {
             for (const auto& loc : bucket.second) {
-                impl_->warm->Validate(loc, impl_->write_end);
+                impl_->warm->Validate(loc, impl_->write_end, compute);
             }
         }
     };
-    bind(impl_->gfx_idx);
-    bind(impl_->comp_idx);
-    bind(impl_->mesh_idx);
+    bind(impl_->gfx_idx, false);
+    bind(impl_->comp_idx, true);
+    bind(impl_->mesh_idx, false);
+    if (compile_fn) {
+        const uint64_t pre_t0 = platform::NowNs();
+        size_t visited = 0u, prebuilt = 0u;
+        std::vector<uint8_t> buf;
+        impl_->warm->VisitCompute([&](const DiskIndexLoc& loc) {
+#ifndef MARIACHII_HOST_BUILD
+            uint64_t avail = 0;
+            if (!HOT_PARAM(spirv_prewarm) ||
+                (platform::GetCachedDmStats(&avail) && avail < (2048ull << 20))) {
+                return false;
+            }
+#endif
+            if (visited >= 512u || platform::NowNs() - pre_t0 >= 8'000'000'000ull) {
+                return false;
+            }
+            ++visited;
+            if (!Impl::ReadPayload(loc, buf, impl_->rw_fd, nullptr, SpirvPrewarm::kPayloadLimit)) {
+                return true;
+            }
+            Reader rd{buf.data(), buf.size()};
+            std::vector<CachedEnvProbe> probes;
+            if (!rd.ReadVec(probes, 1024u)) return true;
+            Switch2SpirvOutput res{};
+            if (Impl::DecodeCompRest(rd, res) && !res.spirv.empty()) {
+                if (compile_fn(compile_user, res)) ++prebuilt;
+            }
+            return true;
+        });
+        platform::Log("spirv_cache: load-time compute precompile built=%zu/%zu in %.1f ms",
+                      prebuilt, visited, static_cast<double>(platform::NowNs() - pre_t0) / 1e6);
+    }
     impl_->warm_running = pthread_create(&impl_->warm_thread, nullptr, [](void* opaque) -> void* {
         auto& self = *static_cast<Impl*>(opaque);
 #ifndef MARIACHII_HOST_BUILD
@@ -2649,7 +2681,10 @@ Switch2MeshSpirvBundle CachedCompileMeshBundle(
 }
 
 void PreloadSpirvDiskCache() { SpirvDiskCache::Instance().Preload(); }
-void PrewarmSpirvDiskCache(uint64_t program_id) { SpirvDiskCache::Instance().StartWarmup(program_id); }
+void PrewarmSpirvDiskCache(uint64_t program_id, PrewarmComputeFn compile_fn,
+                           void* compile_user) {
+    SpirvDiskCache::Instance().StartWarmup(program_id, compile_fn, compile_user);
+}
 void FlushSpirvDiskCache() { SpirvDiskCache::Instance().Flush(); }
 bool FlushSpirvDiskCacheIfPending(size_t min_records) {
     return SpirvDiskCache::Instance().FlushIfPending(min_records);
@@ -2696,8 +2731,9 @@ void PreloadSpirvDiskCache() {
     native_cache::PreloadSpirvDiskCache();
 }
 
-void PrewarmSpirvDiskCache(uint64_t program_id) {
-    native_cache::PrewarmSpirvDiskCache(program_id);
+void PrewarmSpirvDiskCache(uint64_t program_id, PrewarmComputeFn compile_fn,
+                           void* compile_user) {
+    native_cache::PrewarmSpirvDiskCache(program_id, compile_fn, compile_user);
 }
 
 void FlushSpirvDiskCache() {

@@ -28,7 +28,8 @@ extern "C" int scePthreadSetprio(pthread_t thread, int prio);
 
 namespace mariachii::gpu {
 
-bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
+bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id,
+                            PrewarmProgressFn progress_fn, void* progress_user) {
     if (initialized_) {
         return true;
     }
@@ -63,7 +64,7 @@ bool ParallelRecorder::Init(VkContext* ctx, uint64_t program_id) {
                                  ctx_->has_maximal_reconvergence,
                                  ctx_->props.limits.maxComputeSharedMemorySize);
     shader::SetHostFloatControls(shader::FloatControlsFor(ctx_->vk12_props));
-    pipe_cache_.Init(ctx_, pipe_layout_, rt_format_, program_id);
+    pipe_cache_.Init(ctx_, pipe_layout_, rt_format_, program_id, progress_fn, progress_user);
     pipe_cache_.SetBindlessHeapLayouts(empty_set_dsl_, bindless_heap_dsl_);
     sw2_pipes_.Reset();
     const VkPipelineCache driver_cache = pipe_cache_.DriverCache();

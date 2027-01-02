@@ -315,7 +315,33 @@ bool RunLiveTitleBringUp(memory::GuestMemory& mem, const char* title_name, const
     }
     bool gpu_ready = false;
     if (vk_ctx && vk_ctx->device) {
-        if (recorder->Init(vk_ctx, pso_program_id)) {
+        struct ShaderPrewarmUiCtx {
+            ui::UiRenderer* ui_ren;
+            const ui::LaunchSelection* sel;
+            uint64_t load_t0;
+        } shader_ui{ui_ren, active_sel, load_t0};
+        const auto on_shader_progress = [](void* user, size_t done, size_t total, const char* phase) {
+            auto* ctx = static_cast<ShaderPrewarmUiCtx*>(user);
+            if (!ctx || !ctx->ui_ren || !ctx->ui_ren->IsReady() || !ctx->sel) return;
+            const float elapsed = static_cast<float>(platform::NowNs() - ctx->load_t0) / 1e9f;
+            const bool is_compute = phase && std::strcmp(phase, "compute") == 0;
+            const float frac = (total > 0u)
+                                   ? (0.55f + 0.25f * (static_cast<float>(done) / static_cast<float>(total)))
+                                   : 0.50f;
+            char detail[96]{};
+            if (is_compute) {
+                std::snprintf(detail, sizeof(detail), "Compute shaders: %zu", done);
+            } else if (total > 0u) {
+                std::snprintf(detail, sizeof(detail), "Pipelines: %zu / %zu", done, total);
+            }
+            ui::MariachiiFrontend::PresentLoadingFrame(
+                ctx->ui_ren, *ctx->sel,
+                is_compute ? "Compiling shaders" : "Compiling pipelines",
+                frac, elapsed, nullptr, detail);
+        };
+        if (recorder->Init(vk_ctx, pso_program_id,
+                           (ui_ren && ui_ren->IsReady() && active_sel) ? on_shader_progress : nullptr,
+                           &shader_ui)) {
             recorder->SetDebugState(debug_server->State());
             if (ui_cfg) {
                 recorder->SetTextureDetail(ui_cfg->anisotropy_mode);

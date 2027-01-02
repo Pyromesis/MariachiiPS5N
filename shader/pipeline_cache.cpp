@@ -164,7 +164,8 @@ constexpr const char* kPsoCacheTmpPath = "/data/mariachii/spirv_cache/radv_pso_v
 using namespace pipeline_cache_detail;
 
 bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
-                         uint64_t program_id) {
+                         uint64_t program_id, PrewarmProgressFn progress_fn,
+                         void* progress_user) {
     ctx_ = ctx;
     pipe_layout_ = pipe_layout;
     color_format_ = color_format;
@@ -267,7 +268,39 @@ bool PipelineCache::Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFo
 #endif
     }
     const bool ok = ctx_ != nullptr && pipe_layout_ != VK_NULL_HANDLE;
-    if (ok) PrewarmSpirvDiskCache(program_id);
+    if (ok && program_id != 0ull && vk_pipe_cache_ != VK_NULL_HANDLE) {
+        struct CompPrewarmCtx {
+            PipelineCache* self;
+            PrewarmProgressFn progress_fn;
+            void* progress_user;
+            size_t built = 0u;
+        } pctx{this, progress_fn, progress_user, 0u};
+        const auto start = platform::NowNs();
+        PrewarmSpirvDiskCache(
+            program_id,
+            [](void* u, const Switch2SpirvOutput& cs) -> bool {
+                auto* pc = static_cast<CompPrewarmCtx*>(u);
+                CompiledPipeline cp{};
+                const uint32_t wg[3]{1u, 1u, 1u};
+                if (!pc->self->BuildSwitch2ComputePipeline(0ull, cs, wg, &cp, nullptr, /*allow_tier0=*/false)) {
+                    return false;
+                }
+                pc->self->DestroyCompiledPipeline(cp);
+                ++pc->built;
+                if (pc->progress_fn && (pc->built == 1u || (pc->built & 7u) == 0u)) {
+                    pc->progress_fn(pc->progress_user, pc->built, 0u, "compute");
+                }
+                return true;
+            },
+            &pctx);
+        if (progress_fn && pctx.built > 0u) {
+            progress_fn(progress_user, pctx.built, pctx.built, "compute");
+        }
+        platform::Log("pipe_cache: compute prewarm built=%zu elapsed=%.1f ms",
+                      pctx.built, static_cast<double>(platform::NowNs() - start) / 1e6);
+    } else if (ok) {
+        PrewarmSpirvDiskCache(program_id);
+    }
     return ok;
 }
 

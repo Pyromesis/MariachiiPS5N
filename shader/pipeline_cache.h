@@ -107,8 +107,10 @@ struct CompiledPipeline {
 // configured for VK_EXT_descriptor_buffer + VK_KHR_dynamic_rendering.
 class PipelineCache {
 public:
+    using PrewarmProgressFn = void (*)(void* user, size_t done, size_t total, const char* phase);
     bool Init(gpu::VkContext* ctx, VkPipelineLayout pipe_layout, VkFormat color_format,
-              uint64_t program_id = 0);
+              uint64_t program_id = 0, PrewarmProgressFn progress_fn = nullptr,
+              void* progress_user = nullptr);
     void SetHasSharedMeshDistPipe(bool has_shared) { has_shared_dist_pipe_ = has_shared; }
     void SetBindlessHeapLayouts(VkDescriptorSetLayout empty_dsl, VkDescriptorSetLayout heap_dsl) {
         empty_set_dsl_ = empty_dsl;
