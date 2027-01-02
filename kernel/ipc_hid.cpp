@@ -598,16 +598,23 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va, bool try_only) {
         slot_src[8] = 0;
         connected_mask |= (1u << 8);
     } else {
+        const bool both_lr = (docked_cfg.style == 8u) && ((hid_supported_styles_ & 0x10u) != 0u);
+        const NpadStyleCfg joy_left_cfg{8u, 0x10u, 6u, 0x5u, 0xA18u};
+        const NpadStyleCfg joy_right_cfg{16u, 0x20u, 7u, 0x9u, 0xD68u};
         const NpadStyleCfg eff = (docked_cfg.style != 0u) ? docked_cfg : NpadStyleCfg{1u, 0x1u, 12u, 0x3u, 0x28u};
+        uint32_t assigned = 0u;
         for (uint32_t p = 0u; p < platform::kMaxControllers; ++p) {
             if ((hid_supported_npad_ids_ & (1u << p)) == 0u) continue;
             // Keep Player 1 always active for headless/scripted/single-player compatibility;
             // Players 2..8 activate dynamically whenever physically connected or remotely driven.
             const bool active = (p == 0u) || pad_connected[p] || p_remote_active[p];
             if (!active) continue;
-            slot_cfg[p] = eff;
+            // When a title requests single Joy-Con L+R without FullKey/JoyDual, assign
+            // alternating Left and Right Joy-Con styles across connected controllers.
+            slot_cfg[p] = both_lr ? ((assigned & 1u) == 0u ? joy_left_cfg : joy_right_cfg) : eff;
             slot_src[p] = static_cast<int32_t>(p);
             connected_mask |= (1u << p);
+            ++assigned;
         }
     }
     hid_connected_player_mask_ = connected_mask;
@@ -768,15 +775,19 @@ void IpcHle::UpdateHidSharedMemory(uint64_t guest_va, bool try_only) {
             std::memcpy(e + 0x20, &body_col, 4);
             std::memcpy(e + 0x24, &btn_col, 4);
         }
+        // For single JoyRight, mirror the DualSense left stick into the right stick
+        // slot when the right stick is idle so player 2 can move with the primary stick.
+        const int32_t out_rx = (st == 16u && p_rx[src_p] == 0 && p_ry[src_p] == 0) ? p_lx[src_p] : p_rx[src_p];
+        const int32_t out_ry = (st == 16u && p_rx[src_p] == 0 && p_ry[src_p] == 0) ? p_ly[src_p] : p_ry[src_p];
         for (size_t loff : kBtnLifos) {
             if (loff == slot_cfg[idx].lifo_off) {
-                write_lifo(e + loff, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], p_rx[src_p], p_ry[src_p],
+                write_lifo(e + loff, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], out_rx, out_ry,
                            slot_cfg[idx].attrs);
             } else {
                 write_empty_btn_lifo(e + loff);
             }
         }
-        write_lifo(e + 0x1408u, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], p_rx[src_p], p_ry[src_p],
+        write_lifo(e + 0x1408u, sn, p_nx_btn[src_p], p_lx[src_p], p_ly[src_p], out_rx, out_ry,
                    slot_cfg[idx].attrs); // system_ext_lifo
         const auto& sample = pad_samples[src_p];
         motion_sample = pad_features_.motion[src_p].Update(sample, pad_features_.settings, monotonic_now_ns,

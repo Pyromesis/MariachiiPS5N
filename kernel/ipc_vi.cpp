@@ -1167,8 +1167,8 @@ uint64_t IpcHle::HandleViRequest(uint32_t slot, uint32_t* tls, uint32_t cmd_id,
                 WriteCmifResponse(tls, kResultSuccess, 0, out, 2, is_domain);
                 return kResultSuccess;
             }
-            if (cmd_id == 1102) { // GetDisplayResolution -> 1280x720 (s64, s64)
-                const uint32_t out[4] = {1280u, 0u, 720u, 0u};
+            if (cmd_id == 1102) { // GetDisplayResolution (s64, s64)
+                const uint32_t out[4] = {display_width_, 0u, display_height_, 0u};
                 WriteCmifResponse(tls, kResultSuccess, 0, out, 4, is_domain);
                 return kResultSuccess;
             }

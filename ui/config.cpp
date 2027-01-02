@@ -85,6 +85,8 @@ bool MariachiiConfig::Load(const char* path) {
             tex_cache_mib = (mb >= 2048 && mb <= 3200) ? mb : 2750u;
         } else if (k == "anisotropy_mode") {
             anisotropy_mode = std::min(ParseU32(v, 0), 3u);
+        } else if (k == "display_resolution") {
+            display_resolution = std::min(ParseU32(v, 0), kDisplayResolutionCount - 1u);
         } else if (k == "shader_disk_cache") {
             shader_disk_cache = (ParseU32(v, 1) != 0);
         } else if (k == "guest_mem_mode") {
@@ -211,6 +213,7 @@ bool MariachiiConfig::Save(const char* path) const {
     std::fprintf(fp, "vsync_locked_60=%u\n", vsync_locked_60 ? 1u : 0u);
     std::fprintf(fp, "tex_cache_mib=%u\n", tex_cache_mib);
     std::fprintf(fp, "anisotropy_mode=%u\n", anisotropy_mode);
+    std::fprintf(fp, "display_resolution=%u\n", std::min(display_resolution, kDisplayResolutionCount - 1u));
     std::fprintf(fp, "shader_disk_cache=%u\n", shader_disk_cache ? 1u : 0u);
     std::fprintf(fp, "\n[System]\n");
     std::fprintf(fp, "guest_mem_mode=%u\n", guest_mem_mode);

@@ -396,8 +396,8 @@ uint64_t IpcHle::HandleAmRequest(uint32_t in_dom_obj_id, uint32_t* tls, uint32_t
                 WriteCmifResponse(tls, kResultSuccess, 0, val, 2, true);
                 return kResultSuccess;
             }
-            if (cmd_id == 60) { // GetDefaultDisplayResolution -> 1920x1080
-                const uint32_t res[2] = {1920u, 1080u};
+            if (cmd_id == 60) { // GetDefaultDisplayResolution
+                const uint32_t res[2] = {display_width_, display_height_};
                 WriteCmifResponse(tls, kResultSuccess, 0, res, 2, true);
                 return kResultSuccess;
             }

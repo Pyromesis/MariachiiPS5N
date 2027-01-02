@@ -93,7 +93,46 @@ struct MariachiiConfig {
     bool vsync_locked_60 = true;
     uint32_t tex_cache_mib = 2750;     // 2500 (Base PS5), 2750 (PS5 Pro), 3000 (High)
     uint32_t anisotropy_mode = 0;      // 0=Auto, 1=4x, 2=8x, 3=16x
+    uint32_t display_resolution = 0;   // 0=1080p, 1=720p, 2=900p, 3=1440p
     bool shader_disk_cache = true;
+
+    static constexpr uint32_t kTexCachePresets[] = {2500u, 2750u, 3000u};
+    static constexpr uint32_t kTexCachePresetCount = 3u;
+    static constexpr uint32_t kDisplayResolutionCount = 4u;
+
+    static void DisplayResolutionSize(uint32_t mode, uint32_t& out_w, uint32_t& out_h) {
+        switch (mode) {
+            case 1: out_w = 1280u; out_h = 720u; return;
+            case 2: out_w = 1600u; out_h = 900u; return;
+            case 3: out_w = 2560u; out_h = 1440u; return;
+            default: out_w = 1920u; out_h = 1080u; return;
+        }
+    }
+
+    static const char* DisplayResolutionName(uint32_t mode) {
+        switch (mode) {
+            case 1: return "720p (1280x720)";
+            case 2: return "900p (1600x900)";
+            case 3: return "1440p (2560x1440)";
+            default: return "1080p (1920x1080)";
+        }
+    }
+
+    static const char* AnisotropyName(uint32_t mode) {
+        switch (mode) {
+            case 1: return "4x";
+            case 2: return "8x";
+            case 3: return "16x";
+            default: return "Auto";
+        }
+    }
+
+    static uint32_t TexCachePresetIndex(uint32_t mib) {
+        for (uint32_t i = 0; i < kTexCachePresetCount; ++i) {
+            if (kTexCachePresets[i] == mib) return i;
+        }
+        return 1u; // 2750 MiB
+    }
 
     // Memory & System
     uint32_t guest_mem_mode = 0;       // 0=9809 MiB (NX2 Default), 1=Auto Fit, 2=8192 MiB (Base PS5)

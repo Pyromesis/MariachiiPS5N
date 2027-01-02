@@ -72,6 +72,12 @@ public:
     }
     void SetSupportedLanguages(uint32_t mask) { supported_languages_ = mask; }
     void SetSystemLanguage(unsigned slot);
+    void SetDisplayResolution(uint32_t width, uint32_t height) {
+        if (width >= 640u && height >= 360u) {
+            display_width_ = width;
+            display_height_ = height;
+        }
+    }
     static uint64_t ResolveDesiredLanguageCode(uint32_t supported_languages, unsigned preferred = 0);
     void SetProgramId(uint64_t program_id);
     void SetSdmcDir(const char* path);

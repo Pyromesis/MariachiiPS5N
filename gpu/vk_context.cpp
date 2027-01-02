@@ -25,6 +25,7 @@ namespace mariachii::gpu {
 
 [[noreturn]] void VkContext::StopOnGpuError(const char* operation, VkResult error) {
     platform::Log("gpu: %s failed (%d), cannot safely release GPU resources", operation, static_cast<int>(error));
+    platform::SaveCrashLog("gpu_error");
 #ifndef MARIACHII_PUBLIC_BUILD
     platform::mcrash::SignalFaultContext sctx{};
     sctx.fault_kind = (error == VK_TIMEOUT) ? platform::mcrash::FaultKind::GpuHang

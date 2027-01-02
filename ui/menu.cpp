@@ -271,7 +271,7 @@ int Menu::RowCount() const {
         case Page::Overlay: return 6;
         case Page::Audio: return 5;
         case Page::Songs: return static_cast<int>(kMenuSongs.size());
-        case Page::Display: return MariachiiConfig::OfflineModeAllowed() ? 8 : 7;
+        case Page::Display: return (MariachiiConfig::OfflineModeAllowed() ? 8 : 7) + 4;
         case Page::Controls: return 6;
         case Page::Sort: return 4;
         case Page::Decision: return 2;
@@ -333,6 +333,17 @@ void Menu::ChangeOption(int step) {
                 sound_ = cfg_.offline ? MenuSound::Enable : MenuSound::Disable;
             else Notify("Couldn't save settings");
         }
+        const int gfx_base = MariachiiConfig::OfflineModeAllowed() ? 8 : 7;
+        if (row_ == gfx_base + 0)
+            cfg_.display_resolution = cycle(cfg_.display_resolution, static_cast<int>(MariachiiConfig::kDisplayResolutionCount));
+        if (row_ == gfx_base + 1)
+            cfg_.anisotropy_mode = cycle(cfg_.anisotropy_mode, 4);
+        if (row_ == gfx_base + 2) {
+            const uint32_t idx = cycle(MariachiiConfig::TexCachePresetIndex(cfg_.tex_cache_mib),
+                                       static_cast<int>(MariachiiConfig::kTexCachePresetCount));
+            cfg_.tex_cache_mib = MariachiiConfig::kTexCachePresets[idx];
+        }
+        if (row_ == gfx_base + 3) toggle(cfg_.shader_disk_cache);
         if (row_ == 1 || row_ == 2) {
             artwork_key_.clear();
             scene_ = outgoing_ = {};
