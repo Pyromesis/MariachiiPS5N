@@ -129,7 +129,7 @@ jobs:
           kit_dir="$RUNNER_TEMP/source-kit"
           mkdir -p "$kit_dir"
           gh release download "$SOURCE_KIT_TAG" \
-            --repo "${{ github.repository }}" \
+            --repo "mihawk-99/PS5_Mariachii" \
             --pattern "Mariachii-Source.tar.gz" \
             --pattern "SHA256SUMS" \
             --dir "$kit_dir"
@@ -222,7 +222,7 @@ jobs:
 
           ## Source, Downloads & Licenses
           - **Offline / Downloads:** See [DOWNLOADS.md](https://github.com/${{ github.repository }}/blob/${FULL_SHA}/DOWNLOADS.md) for Home network behavior and how to start offline (\`/data/mariachii/offline.mode\`).
-          - **License (GPL-3.0-only + Sec. 7(b)/(c)):** Copyright © 2026 Mihawk (\`https://github.com/mihawk-99\`) — PS5_Mariachii. Corresponding source: [this commit](https://github.com/${{ github.repository }}/tree/${FULL_SHA}), [PS5_Mesa \`${PS5_MESA_REF:0:12}\`](https://github.com/mihawk-99/PS5_Mesa/tree/${PS5_MESA_REF}), and the companion platform source kit in release [\`${SOURCE_KIT_TAG}\`](https://github.com/${{ github.repository }}/releases/tag/${SOURCE_KIT_TAG}) (\`Mariachii-Source.tar.gz\`).
+          - **License (GPL-3.0-only + Sec. 7(b)/(c)):** Copyright © 2026 Mihawk (\`https://github.com/mihawk-99\`) — PS5_Mariachii. Corresponding source: [this commit](https://github.com/${{ github.repository }}/tree/${FULL_SHA}), [PS5_Mesa \`${PS5_MESA_REF:0:12}\`](https://github.com/mihawk-99/PS5_Mesa/tree/${PS5_MESA_REF}), and the companion platform source kit in release [\`${SOURCE_KIT_TAG}\`](https://github.com/mihawk-99/PS5_Mariachii/releases/tag/${SOURCE_KIT_TAG}) (\`Mariachii-Source.tar.gz\`).
           - **FFmpeg (LGPL-2.1+):** Mariachii uses [FFmpeg](https://ffmpeg.org/) under the GNU LGPL v2.1 or later; its source and relinking instructions are included in \`Mariachii-Source.tar.gz\`.
           EOF
 
